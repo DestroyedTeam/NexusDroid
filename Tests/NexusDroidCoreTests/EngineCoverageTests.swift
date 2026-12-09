@@ -633,7 +633,7 @@ final class EngineCoverageTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(InstanceMetadata.self, from: codec.encode(roundTripMetadata)), roundTripMetadata)
         XCTAssertEqual(try decoder.decode(HardwareSpec.self, from: codec.encode(spec)), spec)
         XCTAssertEqual(try decoder.decode(AVDCreationRequest.self, from: codec.encode(AVDCreationRequest(name: "matrix", hardware: spec))).name, "matrix")
-        XCTAssertEqual(NexusDroidVersion.current, "0.1.1")
+        XCTAssertNotNil(NexusDroidVersion.current.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression))
         XCTAssertEqual(NexusDroidVersion.build, "1")
         XCTAssertEqual(EgressStatus(ip: "1.2.3.4", country: "KR", city: "Seoul").summary, "1.2.3.4 (Seoul, KR)")
         XCTAssertTrue(VPNLeakCheckResult(tun0Up: true, ipv6Blocked: true, tunnelDNSActive: true, details: "ok").allPassed)

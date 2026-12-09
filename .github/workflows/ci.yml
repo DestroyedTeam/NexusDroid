@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
 
 concurrency:
   group: "ci-${{ github.workflow }}-${{ github.ref }}"
@@ -54,6 +56,7 @@ jobs:
 
           cd "${FRESH_CLONE_DIR}"
           test -f Package.swift
+          python3 scripts/auto-version.py --self-test
           swift build
           swift test --enable-code-coverage
 
