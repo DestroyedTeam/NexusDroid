@@ -1,0 +1,103 @@
+name: Auto Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump strategy (auto reads merged PR labels, then Conventional Commits)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      force:
+        description: "Force a release even when skip-release label or chore/ci commit prefix is present"
+        type: boolean
+        default: false
+
+concurrency:
+  group: auto-release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  decide-and-tag:
+    name: "Compute version, bump files & push tag"
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!startsWith(github.event.head_commit.message, 'chore(release):') &&
+       !contains(github.event.head_commit.message, '[skip release]'))
+    outputs:
+      should_release: ${{ steps.version.outputs.should_release }}
+      next_version: ${{ steps.version.outputs.next_version }}
+      tag: ${{ steps.version.outputs.tag }}
+      reason: ${{ steps.version.outputs.reason }}
+
+    steps:
+      - name: Checkout main with full tag history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide version bump & apply files
+        id: version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${{ inputs.force }}" == "true" ]]; then
+            EXTRA_ARGS+=(--force)
+          fi
+          python3 scripts/auto-version.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --sha "${GITHUB_SHA}" \
+            --bump "${{ inputs.bump || 'auto' }}" \
+            --apply \
+            --github-output "${GITHUB_OUTPUT}" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Commit version bump, tag & push
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          NEXT_VERSION: ${{ steps.version.outputs.next_version }}
+          REASON: ${{ steps.version.outputs.reason }}
+        run: |
+          set -euo pipefail
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::Tag ${TAG} already exists; refusing to overwrite."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Sources/NexusDroidCore/Models/DroidModels.swift scripts/build-and-install.sh
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${TAG} [skip ci]"
+            git push origin HEAD:main
+          fi
+
+          git tag -a "${TAG}" -m "Nexus Droid ${TAG} (${REASON})"
+          git push origin "${TAG}"
+          echo "Created and pushed annotated tag ${TAG} for version ${NEXT_VERSION}."
+
+  publish-release:
+    name: "Build & publish GitHub Release"
+    needs: decide-and-tag
+    if: needs.decide-and-tag.outputs.should_release == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.decide-and-tag.outputs.tag }}
+    secrets: inherit

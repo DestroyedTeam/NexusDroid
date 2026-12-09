@@ -482,7 +482,7 @@ final class DroidViewModel {
         errorBanner = nil
     }
 
-    private func withBusy<T>(avdName: String? = nil, message: String? = nil, _ operation: () async throws -> T) async -> T? {
+    private func withBusy<T: Sendable>(avdName: String? = nil, message: String? = nil, _ operation: @MainActor () async throws -> T) async -> T? {
         if let avdName { busyAVDs.insert(avdName) }
         if let message { busyMessage = message }
         defer {
