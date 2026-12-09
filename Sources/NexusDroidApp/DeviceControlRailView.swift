@@ -307,6 +307,7 @@ struct DeviceControlRailView: View {
                     )
                     .labelsHidden()
                     .toggleStyle(NexusSwitchStyle(showsLabel: false))
+                    .disabled(instance.isProtected)
                 }
 
                 if let warning = viewModel.accessibilityNotice {

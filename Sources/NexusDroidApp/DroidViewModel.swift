@@ -415,7 +415,7 @@ final class DroidViewModel {
                 if let targetInst = merged.first(where: { $0.name == target }), targetInst.state == .running {
                     // still active
                 } else {
-                    service.clipboard.stopSync()
+                    service.stopClipboardSync()
                     clipboardSyncTargetAVD = nil
                 }
             }
@@ -528,7 +528,7 @@ final class DroidViewModel {
         bootingAVDs.remove(instance.name)
         setOptimisticState(.stopping, for: instance.name)
         if clipboardSyncTargetAVD == instance.name {
-            service.clipboard.stopSync()
+            service.stopClipboardSync()
             clipboardSyncTargetAVD = nil
         }
         defer { stoppingAVDs.remove(instance.name) }
@@ -637,7 +637,7 @@ final class DroidViewModel {
             recordingAVDs.remove(inst.name)
             recordingRemotePathsByAVD.removeValue(forKey: inst.name)
         }
-        service.clipboard.stopSync()
+        service.stopClipboardSync()
         clipboardSyncTargetAVD = nil
         await refreshInstances(silent: true)
         showToast(L10n.tr("已停止所有运行中的实例", "Stopped all running instances"), kind: .info)
@@ -1018,22 +1018,30 @@ final class DroidViewModel {
 
     func toggleClipboardSync(for instance: AVDInstance) {
         if clipboardSyncTargetAVD == instance.name {
-            service.clipboard.stopSync()
+            service.stopClipboardSync()
             clipboardSyncTargetAVD = nil
             showToast(L10n.tr("已停止剪贴板自动同步", "Clipboard auto-sync stopped"), kind: .info)
+            return
+        }
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
             return
         }
         guard let serial = instance.adbSerial, instance.state == .running else {
             reportError(NexusDroidError.avdNotRunning(instance.name))
             return
         }
-        service.clipboard.startSync(serial: serial)
-        clipboardSyncTargetAVD = instance.name
-        showToast(L10n.tr("已开启单目标双向剪贴板同步：\(instance.name)", "Single-target clipboard sync active: \(instance.name)"), kind: .success)
+        do {
+            try service.startClipboardSync(avdName: instance.name, serial: serial)
+            clipboardSyncTargetAVD = instance.name
+            showToast(L10n.tr("已开启单目标双向剪贴板同步：\(instance.name)", "Single-target clipboard sync active: \(instance.name)"), kind: .success)
+        } catch {
+            reportError(error)
+        }
     }
 
     func stopClipboardSync() {
-        service.clipboard.stopSync()
+        service.stopClipboardSync()
         clipboardSyncTargetAVD = nil
         showToast(L10n.tr("已关闭剪贴板自动同步", "Clipboard auto-sync off"), kind: .info)
     }

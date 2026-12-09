@@ -535,6 +535,15 @@ public final class NexusDroidService: @unchecked Sendable {
         return try await clipboard.pullAndroidClipboard(serial: serial)
     }
 
+    public func startClipboardSync(avdName: String, serial: String, interval: TimeInterval = 0.75) throws {
+        try assertMutable(avdName)
+        clipboard.startSync(serial: serial, interval: interval)
+    }
+
+    public func stopClipboardSync() {
+        clipboard.stopSync()
+    }
+
     // MARK: - UX Control Center: Hardware, Keyboard, Recording & Clipboard
 
     public func sendHardwareAction(avdName: String, action: DeviceHardwareAction) async throws {
@@ -687,12 +696,7 @@ public final class NexusDroidService: @unchecked Sendable {
         try config.validated()
         let serial = try await runningSerial(for: avdName)
         return try await withProtectedBaselineGate {
-            let egress = try await clash.provisionManualProxyVPN(serial: serial, config: config, lockdown: lockdown)
-            if let password = config.password, !password.isEmpty {
-                try ProxyCredentialKeychain.save(password: password, avdName: avdName)
-            } else {
-                try ProxyCredentialKeychain.delete(avdName: avdName)
-            }
+            let egress = try await clash.provisionManualProxyVPN(serial: serial, avdName: avdName, config: config, lockdown: lockdown)
 
             var meta = metadataStore.load(avdName: avdName)
             meta.boundProxyNode = config.displayName

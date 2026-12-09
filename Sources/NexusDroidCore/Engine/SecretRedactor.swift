@@ -14,7 +14,7 @@ public enum SecretRedactor {
     )
 
     private static let keyValueRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?i)\b(password|passwd|pwd|uuid|secret|client[-_]?secret|x-api-key|x-auth-token|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|token|authorization|bearer|auth|private[-_]?key|ageSecretKey)\b(\s*[:=]\s*)([^"'\s,;}\]\n]+)"#,
+        pattern: #"(?i)\b(password|passwd|pwd|uuid|secret|client[-_]?secret|x-api-key|x-auth-token|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|token|authorization|bearer|auth|private[-_]?key|ageSecretKey)\b(\s*[:=]\s*)([^"'\r\n,;}\]]+)"#,
         options: []
     )
 

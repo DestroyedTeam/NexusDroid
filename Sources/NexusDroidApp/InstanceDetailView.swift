@@ -257,6 +257,7 @@ struct InstanceDetailView: View {
                                 ) {
                                     viewModel.toggleClipboardSync(for: instance)
                                 }
+                                .disabled(instance.isProtected)
 
                                 NexusActionButton(s.actionRestart, systemImage: "arrow.triangle.2.circlepath", variant: .secondary, size: .compact) {
                                     Task { await viewModel.restartInstance(instance, coldBoot: false) }
@@ -666,7 +667,7 @@ private struct InstanceOverviewTab: View {
                     ) {
                         viewModel.toggleClipboardSync(for: instance)
                     }
-                    .disabled(!isRunning)
+                    .disabled(!isRunning || instance.isProtected)
                 }
 
                 HStack(spacing: 6) {

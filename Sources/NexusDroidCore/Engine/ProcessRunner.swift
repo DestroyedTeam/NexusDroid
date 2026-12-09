@@ -195,18 +195,15 @@ public final class SystemProcessRunner: ProcessRunning, @unchecked Sendable {
             let logPipe = Pipe()
             process.standardOutput = logPipe
             process.standardError = logPipe
+            let lineBuffer = RedactingLineBuffer(handle: handle)
             logPipe.fileHandleForReading.readabilityHandler = { reader in
                 let chunk = reader.availableData
                 if chunk.isEmpty {
                     reader.readabilityHandler = nil
-                    try? handle.close()
+                    lineBuffer.finishAndClose()
                     return
                 }
-                let text = String(decoding: chunk, as: UTF8.self)
-                let redacted = SecretRedactor.redact(text)
-                if let safeData = redacted.data(using: .utf8) {
-                    try? handle.write(contentsOf: safeData)
-                }
+                lineBuffer.append(chunk)
             }
         } else {
             process.standardOutput = FileHandle.nullDevice
@@ -224,5 +221,61 @@ public final class SystemProcessRunner: ProcessRunning, @unchecked Sendable {
             )
         }
         return process.processIdentifier
+    }
+}
+
+/// Thread-safe line-buffered redactor for streaming detached process stdout/stderr pipes (R8-P1-05).
+/// Prevents secrets split across arbitrary OS pipe read chunks from escaping `SecretRedactor.redact`.
+private final class RedactingLineBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let handle: FileHandle
+    private var buffer = Data()
+    private var closed = false
+    private static let maxBufferedLineBytes = 64 * 1024
+
+    init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        buffer.append(chunk)
+        flushCompleteLinesLocked()
+    }
+
+    func finishAndClose() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        flushCompleteLinesLocked()
+        if !buffer.isEmpty {
+            writeRedactedLocked(buffer)
+            buffer.removeAll(keepingCapacity: false)
+        }
+        try? handle.close()
+        closed = true
+    }
+
+    private func flushCompleteLinesLocked() {
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let lineEnd = buffer.index(after: nl)
+            let lineData = buffer[..<lineEnd]
+            writeRedactedLocked(lineData)
+            buffer.removeSubrange(..<lineEnd)
+        }
+        if buffer.count >= Self.maxBufferedLineBytes {
+            writeRedactedLocked(buffer)
+            buffer.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func writeRedactedLocked<D: DataProtocol>(_ data: D) {
+        let text = String(decoding: data, as: UTF8.self)
+        let redacted = SecretRedactor.redact(text)
+        if let safeData = redacted.data(using: .utf8) {
+            try? handle.write(contentsOf: safeData)
+        }
     }
 }

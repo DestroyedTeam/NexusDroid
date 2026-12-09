@@ -88,13 +88,13 @@ public final class ClashNetworkEngine: @unchecked Sendable {
     }
 
     @discardableResult
-    public func provisionManualProxyVPN(serial: String, config: ManualProxyConfig, lockdown: Bool = true) async throws -> EgressStatus {
+    internal func provisionManualProxyVPN(serial: String, avdName: String? = nil, config: ManualProxyConfig, lockdown: Bool = true) async throws -> EgressStatus {
         do {
             try config.validated()
             let validated = config
             let node = try Self.buildManualProxyNode(from: validated)
-            let credentialAccount = validated.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? validated.label!.trimmingCharacters(in: .whitespacesAndNewlines)
+            let credentialAccount = (avdName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? avdName!.trimmingCharacters(in: .whitespacesAndNewlines)
                 : serial
             if let password = validated.password, !password.isEmpty {
                 try ProxyCredentialKeychain.save(password: password, avdName: credentialAccount)
@@ -494,7 +494,7 @@ public final class ClashNetworkEngine: @unchecked Sendable {
     /// Provisions CMFA with 0700/0600 staging, trap/defer cleanup (F-P1-005), WAL checkpoint,
     /// and post-bind `tun0` + IPv6 leak guard + live egress country verification (RUNTIME-F-05).
     @discardableResult
-    public func provisionClashMetaVPN(
+    internal func provisionClashMetaVPN(
         serial: String,
         avdName: String,
         boundNodeName: String,
@@ -660,7 +660,8 @@ public final class ClashNetworkEngine: @unchecked Sendable {
 
         if verifyEgress {
             let leak = try await adb.verifyVPNLeakGuard(serial: serial)
-            guard leak.tun0Up else {
+            let leakOK = lockdown ? leak.allPassed : leak.tun0Up
+            guard leakOK else {
                 throw NexusDroidError.verificationFailed("VPN leak check failed: \(leak.details)")
             }
             let egress = try await adb.checkEgressIP(serial: serial)
@@ -686,17 +687,17 @@ public final class ClashNetworkEngine: @unchecked Sendable {
         return nil
     }
 
-    public func enablePacketCapture(serial: String, hostProxyHost: String, hostProxyPort: Int) async throws {
+    internal func enablePacketCapture(serial: String, hostProxyHost: String, hostProxyPort: Int) async throws {
         _ = try await adb.runADB(["-s", serial, "shell", "settings", "put", "global", "http_proxy", "\(hostProxyHost):\(hostProxyPort)"])
     }
 
-    public func disablePacketCapture(serial: String) async throws {
+    internal func disablePacketCapture(serial: String) async throws {
         _ = try? await adb.runADB(["-s", serial, "shell", "settings", "put", "global", "http_proxy", ":0"])
         _ = try await adb.runADB(["-s", serial, "shell", "settings", "delete", "global", "http_proxy"])
     }
 
     /// Toggles Clash Meta VPN on-device and verifies `tun0` UP + leak guard + live egress recovery within 25s (R6-P1-07).
-    public func testVPNReconnect(
+    internal func testVPNReconnect(
         serial: String,
         clashPackage: String = "com.github.metacubex.clash.meta",
         timeout: TimeInterval = 25
@@ -704,7 +705,7 @@ public final class ClashNetworkEngine: @unchecked Sendable {
         try await adb.testVPNReconnect(serial: serial, clashPackage: clashPackage, timeout: timeout)
     }
 
-    public func installSystemCACert(serial: String, certURL: URL, apiLevel: Int) async throws -> String {
+    internal func installSystemCACert(serial: String, certURL: URL, apiLevel: Int) async throws -> String {
         let certData = try Data(contentsOf: certURL)
         var pemData = certData
         var digest = try await runner.run(
@@ -964,11 +965,29 @@ public final class ClashNetworkEngine: @unchecked Sendable {
 }
 
 private func splitYAMLKeyValue(_ value: String) -> (String, String)? {
-    guard let index = value.firstIndex(of: ":") else { return nil }
-    return (
-        String(value[..<index]).trimmingCharacters(in: .whitespaces),
-        String(value[value.index(after: index)...]).trimmingCharacters(in: .whitespaces)
-    )
+    var quote: Character?
+    var escaped = false
+    for idx in value.indices {
+        let ch = value[idx]
+        if escaped {
+            escaped = false
+            continue
+        }
+        if ch == "\\" && quote == "\"" {
+            escaped = true
+            continue
+        }
+        if ch == "\"" || ch == "'" {
+            if quote == nil { quote = ch } else if quote == ch { quote = nil }
+            continue
+        }
+        if ch == ":" && quote == nil {
+            let rawKey = String(value[..<idx]).trimmingCharacters(in: .whitespaces)
+            let rawVal = String(value[value.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+            return (unquote(rawKey), rawVal)
+        }
+    }
+    return nil
 }
 
 private func parseFlowMap(_ value: String) -> [String: String] {
@@ -1042,12 +1061,30 @@ private func stripComment(_ line: String) -> String {
 }
 
 private func yamlScalar(_ value: String) -> String {
-    let needsQuotes = value.isEmpty ||
+    let hasControl = value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || $0.value == 0x85 || $0.value == 0x2028 || $0.value == 0x2029 }
+    let needsQuotes = value.isEmpty || hasControl ||
         value.contains(":") || value.contains("#") || value.contains("[") || value.contains("]") ||
         value.contains("{") || value.contains("}") || value.contains(",") || value.contains("'") ||
         value.contains("\"") || value.hasPrefix("*") || value.hasPrefix("&") || value.hasPrefix("!")
     if !needsQuotes { return value }
-    return "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    var escaped = "\""
+    for scalar in value.unicodeScalars {
+        switch scalar.value {
+        case 0x5C: escaped += "\\\\"
+        case 0x22: escaped += "\\\""
+        case 0x0A: escaped += "\\n"
+        case 0x0D: escaped += "\\r"
+        case 0x09: escaped += "\\t"
+        case 0x00..<0x20, 0x7F:
+            escaped += String(format: "\\x%02X", scalar.value)
+        case 0x85, 0x2028, 0x2029:
+            escaped += String(format: "\\u%04X", scalar.value)
+        default:
+            escaped.unicodeScalars.append(scalar)
+        }
+    }
+    escaped += "\""
+    return escaped
 }
 
 private func quoteIdentifier(_ value: String) -> String {

@@ -202,6 +202,7 @@ private struct MenuBarQuickControllerView: View {
                                     ) {
                                         viewModel.toggleClipboardSync(for: inst)
                                     }
+                                    .disabled(inst.isProtected)
                                     .help(s.toolkitClipboardSync)
                                 }
 

@@ -534,4 +534,119 @@ final class R6RegressionTests: XCTestCase {
 
         XCTAssertTrue(SecretRedactor.redact("Cookie: sid=abc; Authorization: Basic dXNlcjpwYXNz https://u:p@example.test?token=x").contains("<REDACTED>"))
     }
+
+    func testR8P101ManualProxyValidationRejectsNewlinesAndControlChars() {
+        XCTAssertThrowsError(try ManualProxyConfig(scheme: .socks5, host: "1.2.3.4\nrules:", port: 1080).validated())
+        XCTAssertThrowsError(try ManualProxyConfig(scheme: .socks5, host: "1.2.3.4", port: 1080, username: "alice\nbob").validated())
+        XCTAssertThrowsError(try ManualProxyConfig(scheme: .socks5, host: "1.2.3.4", port: 1080, password: "p\rq").validated())
+        XCTAssertThrowsError(try ManualProxyConfig(scheme: .socks5, host: "1.2.3.4", port: 1080, label: "lbl\u{0000}x").validated())
+        XCTAssertNoThrow(try ManualProxyConfig(scheme: .socks5, host: "proxy.example.test", port: 1080, username: "alice", password: "safe-pass", label: "Custom KR").validated())
+    }
+
+    func testR8P103ClashYAMLRejectsBlockScalarsAndQuotedDuplicateKeys() {
+        let blockScalarYAML = """
+        mode: rule
+        allow-lan: false
+        ipv6: false
+        dns: |
+          enable: true
+          enhanced-mode: fake-ip
+        proxies:
+          - name: NodeA
+            type: socks5
+            server: 1.2.3.4
+            port: 1080
+        rules:
+          - MATCH,NodeA
+        """
+        XCTAssertThrowsError(try ClashNetworkEngine.validateFixedIPConfigYAML(blockScalarYAML, expectedBoundNode: "NodeA"))
+
+        let quotedDupYAML = """
+        mode: rule
+        "mode": direct
+        allow-lan: false
+        ipv6: false
+        dns:
+          enable: true
+          enhanced-mode: fake-ip
+          proxy-server-nameserver:
+            - 1.1.1.1
+        proxies:
+          - name: NodeA
+            type: socks5
+            server: 1.2.3.4
+            port: 1080
+        rules:
+          - MATCH,NodeA
+        """
+        XCTAssertThrowsError(try ClashNetworkEngine.validateFixedIPConfigYAML(quotedDupYAML, expectedBoundNode: "NodeA"))
+
+        let singleQuotedDupDNS = """
+        mode: rule
+        allow-lan: false
+        ipv6: false
+        'dns':
+          enable: true
+          enhanced-mode: fake-ip
+          proxy-server-nameserver:
+            - 1.1.1.1
+        dns:
+          enable: false
+        proxies:
+          - name: NodeA
+            type: socks5
+            server: 1.2.3.4
+            port: 1080
+        rules:
+          - MATCH,NodeA
+        """
+        XCTAssertThrowsError(try ClashNetworkEngine.validateFixedIPConfigYAML(singleQuotedDupDNS, expectedBoundNode: "NodeA"))
+    }
+
+    func testR8P105LaunchDetachedRedactsSecretsSplitAcrossPipeChunksAndEOL() throws {
+        let root = try temp("r8-detached-redaction")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let logURL = root.appendingPathComponent("detached.log")
+        let runner = SystemProcessRunner()
+        let marker = "split" + "chunk" + "value"
+        let spaced = "my" + " spaced" + " pass"
+        let cmd = "printf 'token=split'; sleep 0.08; printf 'chunkvalue\\n'; printf 'password=my spaced pass\\n'"
+        let pid = try runner.launchDetached(
+            executable: "/bin/sh",
+            arguments: ["-c", cmd],
+            logFileURL: logURL
+        )
+        XCTAssertGreaterThan(pid, 0)
+        // Wait for child process and async pipe EOF flush
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if let data = try? Data(contentsOf: logURL),
+               let content = String(data: data, encoding: .utf8),
+               content.components(separatedBy: "<REDACTED>").count >= 3 {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        let logged = try String(contentsOf: logURL, encoding: .utf8)
+        XCTAssertFalse(logged.contains(marker), "Secret split across pipe chunks leaked into log: \(logged)")
+        XCTAssertFalse(logged.contains(spaced), "Unquoted spaced password leaked into log: \(logged)")
+        XCTAssertTrue(logged.contains("token=<REDACTED>"), "Expected redacted token in log: \(logged)")
+        XCTAssertTrue(logged.contains("password=<REDACTED>"), "Expected redacted password in log: \(logged)")
+        let attrs = try FileManager.default.attributesOfItem(atPath: logURL.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+
+    func testR8P001ServiceStartClipboardSyncBlocksProtectedAVD() throws {
+        let root = try temp("r8-clip-protected")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+        try makeAVD(p, name: "Pixel_9_API_36_Daily", managed: false)
+        let service = NexusDroidService(
+            paths: p,
+            metadataStore: MetadataStore(baseDirectory: p.appSupportDir, avdHome: p.avdHome),
+            runner: MockProcessRunner()
+        )
+        XCTAssertThrowsError(try service.startClipboardSync(avdName: "Pixel_9_API_36_Daily", serial: "emulator-5554"))
+        XCTAssertThrowsError(try service.startClipboardSync(avdName: "pixel_9_api_36_daily", serial: "emulator-5554"))
+    }
 }

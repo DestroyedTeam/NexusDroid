@@ -168,7 +168,7 @@ public final class MagiskRootEngine: @unchecked Sendable {
         )
     }
 
-    public func ensureRamdiskBackup(systemImageDir: URL) throws -> (backupURL: URL, sha256: String) {
+    internal func ensureRamdiskBackup(systemImageDir: URL) throws -> (backupURL: URL, sha256: String) {
         let ramdisk = systemImageDir.appendingPathComponent("ramdisk.img")
         let backup = systemImageDir.appendingPathComponent("ramdisk.img.orig")
         guard FileManager.default.fileExists(atPath: ramdisk.path) else {
@@ -184,7 +184,7 @@ public final class MagiskRootEngine: @unchecked Sendable {
     /// Patches the system image ramdisk into an isolated SHA-256-keyed cache under `RollbackJournal` protection,
     /// restores SDK `ramdisk.img` from `ramdisk.img.orig`, and hard-verifies post-restore SHA-256 equality (RELEASE-P1-02 / RUNTIME-F-07).
     @discardableResult
-    public func rootAVD(avdName: String, serial: String, hardware: HardwareSpec) async throws -> URL {
+    internal func rootAVD(avdName: String, serial: String, hardware: HardwareSpec) async throws -> URL {
         try ProtectedAVDGuard.validateAVDName(avdName)
         guard !ProtectedAVDGuard.isProtected(avdName) else {
             throw NexusDroidError.protectedAVD(avdName)
@@ -286,7 +286,7 @@ public final class MagiskRootEngine: @unchecked Sendable {
         return cachedRamdisk
     }
 
-    public func grantShellPermanentRoot(serial: String) async throws {
+    internal func grantShellPermanentRoot(serial: String) async throws {
         let quickCheck = try? await adb.runRootScript(serial: serial, script: "id", timeout: 10)
         if quickCheck?.stdout.contains("uid=0") != true {
             let installed = try await adb.listThirdPartyPackages(serial: serial).contains { $0.packageName == "com.topjohnwu.magisk" }
@@ -341,7 +341,7 @@ public final class MagiskRootEngine: @unchecked Sendable {
         }
     }
 
-    public func setZygiskEnabled(serial: String, enabled: Bool) async throws {
+    internal func setZygiskEnabled(serial: String, enabled: Bool) async throws {
         let value = enabled ? "1" : "0"
         _ = try await adb.runRootScript(
             serial: serial,
@@ -350,7 +350,7 @@ public final class MagiskRootEngine: @unchecked Sendable {
         )
     }
 
-    public func installMagiskModule(serial: String, zipURL: URL) async throws {
+    internal func installMagiskModule(serial: String, zipURL: URL) async throws {
         let remote = "/data/local/tmp/\(zipURL.lastPathComponent)"
         try await adb.pushFile(serial: serial, localURL: zipURL, remotePath: remote)
         _ = try await adb.runRootScript(
@@ -360,7 +360,7 @@ public final class MagiskRootEngine: @unchecked Sendable {
         )
     }
 
-    public func installFridaServer(serial: String, binaryURL: URL, startNow: Bool = true) async throws {
+    internal func installFridaServer(serial: String, binaryURL: URL, startNow: Bool = true) async throws {
         let remote = "/data/local/tmp/frida-server"
         try await adb.pushFile(serial: serial, localURL: binaryURL, remotePath: remote)
         var script = "set -e\nchmod 755 \(shellQuoteForRoot(remote))"

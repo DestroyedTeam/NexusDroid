@@ -752,12 +752,20 @@ public struct ManualProxyConfig: Equatable, Sendable {
     }
 
     public func validated() throws {
+        let isControlScalar: (UnicodeScalar) -> Bool = { scalar in
+            scalar.value < 0x20 || scalar.value == 0x7F || scalar.value == 0x85 || scalar.value == 0x2028 || scalar.value == 0x2029
+        }
         guard !host.isEmpty,
-              !host.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 || $0.value == 0x7F }) else {
+              !host.unicodeScalars.contains(where: { $0.properties.isWhitespace || isControlScalar($0) }) else {
             throw NexusDroidError.invalidConfig("Manual proxy host must be non-empty and contain no whitespace, newlines, or control characters")
         }
         guard (1...65535).contains(port) else {
             throw NexusDroidError.invalidConfig("Manual proxy port must be between 1 and 65535")
+        }
+        for (fieldName, value) in [("username", username), ("password", password), ("label", label)] {
+            if let value, value.unicodeScalars.contains(where: isControlScalar) {
+                throw NexusDroidError.invalidConfig("Manual proxy \(fieldName) must not contain newlines or control characters")
+            }
         }
     }
 }

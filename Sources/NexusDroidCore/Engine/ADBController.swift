@@ -105,7 +105,7 @@ public final class ADBController: @unchecked Sendable {
     }
 
     @discardableResult
-    public func runADB(_ arguments: [String], stdin: String? = nil, timeout: TimeInterval = 60) async throws -> ProcessResult {
+    internal func runADB(_ arguments: [String], stdin: String? = nil, timeout: TimeInterval = 60) async throws -> ProcessResult {
         let result = try await runner.run(
             executable: paths.adbURL.path,
             arguments: arguments,
@@ -182,7 +182,7 @@ public final class ADBController: @unchecked Sendable {
     }
 
     /// Always pipes multi-command scripts to `adb shell su` stdin — NEVER `su -c "cmd1; cmd2"` (Red Line #5).
-    public func runRootScript(serial: String, script: String, timeout: TimeInterval = 60) async throws -> ProcessResult {
+    internal func runRootScript(serial: String, script: String, timeout: TimeInterval = 60) async throws -> ProcessResult {
         let payload = script.hasSuffix("\n") ? script + "exit\n" : script + "\nexit\n"
         return try await runADB(["-s", serial, "shell", "su"], stdin: payload, timeout: timeout)
     }
@@ -198,13 +198,13 @@ public final class ADBController: @unchecked Sendable {
         throw NexusDroidError.verificationFailed("Could not parse MemTotal from /proc/meminfo on \(serial)")
     }
 
-    public func disableAnimations(serial: String) async throws {
+    internal func disableAnimations(serial: String) async throws {
         _ = try await runADB(["-s", serial, "shell", "settings", "put", "global", "window_animation_scale", "0"])
         _ = try await runADB(["-s", serial, "shell", "settings", "put", "global", "transition_animation_scale", "0"])
         _ = try await runADB(["-s", serial, "shell", "settings", "put", "global", "animator_duration_scale", "0"])
     }
 
-    public func installAPK(serial: String, paths apkPaths: [URL]) async throws {
+    internal func installAPK(serial: String, paths apkPaths: [URL]) async throws {
         guard !apkPaths.isEmpty else { throw NexusDroidError.assetMissing("No APK supplied") }
         var apks = apkPaths
         if apkPaths.count == 1, apkPaths[0].pathExtension.lowercased() == "xapk" {
@@ -239,7 +239,7 @@ public final class ADBController: @unchecked Sendable {
 
     /// Launches a package's main launcher activity with strict single-quote shell escaping (preserving `$` inner classes
     /// like `Shell$HomeActivity`) and fail-closed inspection of `am start` stdout/stderr (R6-P0-01).
-    public func launchApp(serial: String, package: String) async throws {
+    internal func launchApp(serial: String, package: String) async throws {
         let resolved = try? await runADB(["-s", serial, "shell", "cmd", "package", "resolve-activity", "--brief", package], timeout: 15)
         if let component = resolved?.stdout
             .split(whereSeparator: \.isNewline)
@@ -280,15 +280,15 @@ public final class ADBController: @unchecked Sendable {
             || lower.contains("permission denial")
     }
 
-    public func forceStopApp(serial: String, package: String) async throws {
+    internal func forceStopApp(serial: String, package: String) async throws {
         _ = try await runADB(["-s", serial, "shell", "am", "force-stop", package])
     }
 
-    public func uninstallApp(serial: String, package: String) async throws {
+    internal func uninstallApp(serial: String, package: String) async throws {
         _ = try await runADB(["-s", serial, "uninstall", package])
     }
 
-    public func pushFile(serial: String, localURL: URL, remotePath: String) async throws {
+    internal func pushFile(serial: String, localURL: URL, remotePath: String) async throws {
         _ = try await runADB(["-s", serial, "push", localURL.path, remotePath], timeout: 120)
     }
 
@@ -303,7 +303,7 @@ public final class ADBController: @unchecked Sendable {
 
     // MARK: - Hardware Control Rail, Host Keyboard Input & Screen Recording
 
-    public func sendHardwareAction(serial: String, action: DeviceHardwareAction) async throws {
+    internal func sendHardwareAction(serial: String, action: DeviceHardwareAction) async throws {
         switch action {
         case .back:
             _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "4"], timeout: 10)
@@ -397,7 +397,7 @@ public final class ADBController: @unchecked Sendable {
         !text.isEmpty && text.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E }
     }
 
-    public func inputHostText(serial: String, text: String) async throws {
+    internal func inputHostText(serial: String, text: String) async throws {
         guard !text.isEmpty else {
             throw NexusDroidError.invalidConfig("Input text must not be empty.")
         }
@@ -412,7 +412,7 @@ public final class ADBController: @unchecked Sendable {
         _ = try await runADB(["-s", serial, "shell", "input", "text", quotedPayload], timeout: 30)
     }
 
-    public func startScreenRecording(
+    internal func startScreenRecording(
         serial: String,
         remotePath: String = "/sdcard/Download/nexus_droid_rec.mp4",
         timeLimitSeconds: Int = 180
@@ -434,7 +434,7 @@ public final class ADBController: @unchecked Sendable {
         return pid
     }
 
-    public func stopScreenRecording(
+    internal func stopScreenRecording(
         serial: String,
         remotePath: String = "/sdcard/Download/nexus_droid_rec.mp4",
         saveTo localURL: URL
@@ -495,18 +495,18 @@ public final class ADBController: @unchecked Sendable {
         return trimmed
     }
 
-    public func setGPS(serial: String, latitude: Double, longitude: Double, altitude: Double? = nil) async throws {
+    internal func setGPS(serial: String, latitude: Double, longitude: Double, altitude: Double? = nil) async throws {
         var args = ["-s", serial, "emu", "geo", "fix", String(longitude), String(latitude)]
         if let altitude { args.append(String(altitude)) }
         _ = try await runADB(args)
     }
 
-    public func setNetworkProfile(serial: String, profile: NetworkThrottleProfile) async throws {
+    internal func setNetworkProfile(serial: String, profile: NetworkThrottleProfile) async throws {
         _ = try await runADB(["-s", serial, "emu", "network", "speed", profile.emulatorSpeedArg])
         _ = try await runADB(["-s", serial, "emu", "network", "delay", profile.emulatorDelayArg])
     }
 
-    public func setBatteryLevel(serial: String, level: Int, charging: Bool = false) async throws {
+    internal func setBatteryLevel(serial: String, level: Int, charging: Bool = false) async throws {
         let clamped = max(0, min(100, level))
         _ = try await runADB(["-s", serial, "shell", "dumpsys", "battery", "set", "level", String(clamped)])
         _ = try await runADB(["-s", serial, "shell", "dumpsys", "battery", "set", "ac", charging ? "1" : "0"])
@@ -714,7 +714,7 @@ public final class ADBController: @unchecked Sendable {
     }
 
     /// Toggles/stops Clash Meta on-device, restarts the VPN service, and waits up to 25s for `tun0` UP + leak guard + live egress recovery (R6-P1-07 / V5).
-    public func testVPNReconnect(
+    internal func testVPNReconnect(
         serial: String,
         clashPackage: String = "com.github.metacubex.clash.meta",
         timeout: TimeInterval = 25

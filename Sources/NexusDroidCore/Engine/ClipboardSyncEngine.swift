@@ -295,7 +295,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
         self.runner = runner
     }
 
-    public func pushMacTextToAndroid(serial: String, text: String) async throws {
+    internal func pushMacTextToAndroid(serial: String, text: String) async throws {
         guard ClipboardPrivacyFilter.isAndroidOriginTextAllowed(text, allowEmpty: true) else {
             throw NexusDroidError.invalidConfig("Clipboard payload blocked by privacy filter or exceeds 256 KB limit")
         }
@@ -396,7 +396,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
 
     /// Executes one real Android → macOS `NSPasteboard` poll/sync cycle (used by both live `startSync` and `verifyBidirectionalClipboard`).
     @discardableResult
-    public func syncAndroidToMacOnce(serial: String, pasteboardName: String? = nil) async throws -> Bool {
+    internal func syncAndroidToMacOnce(serial: String, pasteboardName: String? = nil) async throws -> Bool {
         let (lastMac, lastAndroid) = await state.snapshot()
         let android = try await pullAndroidClipboard(serial: serial)
         guard lastAndroid != android, lastMac != android,
@@ -414,7 +414,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
 
     /// End-to-end verification covering Chinese UTF-8 + Emoji, empty string, 64 KB UTF-8 long text,
     /// and real Android → macOS `NSPasteboard` reverse sync with lossless Mac pasteboard restoration (R6-P1-05 / V7).
-    public func verifyBidirectionalClipboard(
+    internal func verifyBidirectionalClipboard(
         serial: String,
         pasteboardName: String? = nil
     ) async throws -> BidirectionalClipboardVerificationResult {
@@ -505,7 +505,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
 
     /// Starts single-target bidirectional clipboard sync for the explicitly selected/focused AVD.
     /// Supports empty-string `""` round-trip by tracking optional last values (F-P2-001).
-    public func startSync(serial: String, interval: TimeInterval = 0.75) {
+    internal func startSync(serial: String, interval: TimeInterval = 0.75) {
         stopSync()
         syncTask = Task { [weak self] in
             guard let self else { return }
@@ -528,7 +528,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
         }
     }
 
-    public func stopSync() {
+    internal func stopSync() {
         syncTask?.cancel()
         syncTask = nil
     }
