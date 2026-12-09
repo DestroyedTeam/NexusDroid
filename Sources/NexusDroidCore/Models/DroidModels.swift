@@ -4,7 +4,7 @@ import Foundation
 // MARK: - Single Source of Version Truth (RELEASE-P2-01)
 
 public enum NexusDroidVersion {
-    public static let current = "0.1.0"
+    public static let current = "0.1.1"
     public static let build = "1"
 }
 
@@ -570,16 +570,17 @@ public struct DeviceIdentity: Codable, Equatable, Sendable {
         self.allowNonDefaultLocale = try c.decodeIfPresent(Bool.self, forKey: .allowNonDefaultLocale) ?? false
     }
 
+    /// Strictly restricts Android display text language to English (`en-US`) or Simplified Chinese (`zh-CN`) (EB-003).
+    /// Timezone, GPS, IP exit, and regional settings remain free to follow the bound city/node.
     public static func normalizedDisplayLocale(_ raw: String?, allowNonDefault: Bool = false) -> String {
+        _ = allowNonDefault
         let value = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard allowNonDefault else {
-            switch value.lowercased().replacingOccurrences(of: "_", with: "-") {
-            case "en", "en-us", "en-gb": return "en-US"
-            case "zh", "zh-cn", "zh-hans": return "zh-CN"
-            default: return "en-US"
-            }
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+        if value == "zh" || value.hasPrefix("zh-") {
+            return "zh-CN"
         }
-        return value.isEmpty ? "en-US" : value
+        return "en-US"
     }
 
     public var displayTitle: String {
@@ -856,14 +857,10 @@ public enum CityGPSPreset: String, Codable, CaseIterable, Identifiable, Sendable
         }
     }
 
+    /// Display text language defaults strictly to `en-US` across all cities (EB-003);
+    /// timezone, GPS, and expected country code still follow the bound city.
     public var defaultLocale: String {
-        switch self {
-        case .seoul: return "ko-KR"
-        case .bristol, .london: return "en-GB"
-        case .austin, .newYork: return "en-US"
-        case .tokyo: return "ja-JP"
-        case .singapore: return "en-SG"
-        }
+        "en-US"
     }
 }
 

@@ -484,6 +484,7 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
             ("persist.radio.meid", identity.imei),
             ("persist.radio.iccid", identity.iccid),
             ("persist.nexus.miit_model", identity.miitModel),
+            ("ro.product.locale", effectiveLocale),
             ("persist.sys.locale", effectiveLocale),
             ("persist.sys.language", language),
             ("persist.sys.country", country),
@@ -523,6 +524,7 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         lines.append("setprop persist.sys.locale \(shellQuote(effectiveLocale))")
         lines.append("setprop persist.sys.language \(shellQuote(language))")
         lines.append("setprop persist.sys.country \(shellQuote(country))")
+        lines.append("settings put system system_locales \(shellQuote(effectiveLocale))")
         lines.append("exit 0")
         return lines.joined(separator: "\n") + "\n"
     }
@@ -595,6 +597,7 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         rootLines.append("setprop persist.sys.locale \(shellQuote(effectiveLocale))")
         rootLines.append("setprop persist.sys.language \(shellQuote(language))")
         rootLines.append("setprop persist.sys.country \(shellQuote(country))")
+        rootLines.append("settings put system system_locales \(shellQuote(effectiveLocale))")
 
         let deployRes = try await adb.runRootScript(serial: serial, script: rootLines.joined(separator: "\n"), timeout: 60)
         var deployMap: [String: String] = [:]
@@ -620,6 +623,9 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
             }
         }
 
+        // Ensure Android 13 runtime system_locales + ActivityTaskManagerService mConfiguration reflect en-US/zh-CN (EB-003).
+        _ = try await enforceDisplayLocaleIfNeeded(serial: serial, targetLocale: effectiveLocale, allowZygoteSoftRestart: true)
+
         let verification = try await verifyAppliedIdentity(serial: serial, expected: identity)
         guard verification.allMatched else {
             throw NexusDroidError.verificationFailed(
@@ -629,7 +635,121 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         return verification
     }
 
-    /// Reads back ALL core device identity properties plus `/data/adb/service.d/99-nexus-droid-identity-late.sh` size (`> 100` bytes) (R6-P1-08).
+    /// Parses the primary locale tag from Android `dumpsys activity` `mConfiguration={... [en_US,zh_CN] ...}` output,
+    /// normalizing underscores and stripping script subtags (`zh_CN_#Hans` -> `zh-CN`, `ko_KR` -> `ko-KR`).
+    public static func parsePrimaryLocaleFromConfiguration(_ text: String) -> String? {
+        guard let open = text.firstIndex(of: "["),
+              let close = text[open...].firstIndex(of: "]"),
+              open < close else {
+            return nil
+        }
+        let inner = text[text.index(after: open)..<close]
+        guard let firstTag = inner.split(separator: ",").first else { return nil }
+        return canonicalizeLocaleTag(String(firstTag))
+    }
+
+    /// Normalizes a raw Android locale tag (`en_US`, `zh_CN_#Hans`, `ko_KR`, `en-US,ko-KR`) to its primary BCP-47 form (`en-US`, `zh-CN`, `ko-KR`).
+    public static func canonicalizeLocaleTag(_ raw: String) -> String {
+        let first = raw.split(separator: ",").first.map(String.init) ?? raw
+        let cleaned = first
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+        let parts = cleaned.split(separator: "-").map(String.init).filter { !$0.hasPrefix("#") && !$0.isEmpty }
+        guard !parts.isEmpty else { return "" }
+        if parts.count >= 2 {
+            // Handle forms like zh-Hans-CN -> zh-CN or en-US -> en-US
+            let lang = parts[0].lowercased()
+            let region = parts.dropFirst().last(where: { $0.count == 2 && $0.allSatisfy(\.isLetter) })?.uppercased()
+            if let region {
+                return "\(lang)-\(region)"
+            }
+            return "\(lang)-\(parts[1])"
+        }
+        return parts[0].lowercased()
+    }
+
+    /// Probes Android 13 `persist.sys.locale`, `settings get system system_locales`, and `dumpsys activity` `mConfiguration`
+    /// and enforces strictly `en-US` or `zh-CN` on the live running framework (soft-restarting Zygote via `stop && start`
+    /// only when the running `mConfiguration` still holds a mismatched/non-en-zh locale such as Quick Boot residual `ko-KR`).
+    @discardableResult
+    public func enforceDisplayLocaleIfNeeded(
+        serial: String,
+        targetLocale: String,
+        allowZygoteSoftRestart: Bool = true
+    ) async throws -> (propLocale: String, systemLocales: String, configLocale: String?, softRestarted: Bool) {
+        let effectiveLocale = DeviceIdentity.normalizedDisplayLocale(targetLocale, allowNonDefault: false)
+        let localeParts = effectiveLocale.split(separator: "-", maxSplits: 1).map(String.init)
+        let language = localeParts.first ?? "en"
+        let country = localeParts.count > 1 ? localeParts[1] : "US"
+
+        func probe() async throws -> (prop: String, sys: String, cfg: String?, hasProbeKeys: Bool) {
+            let script = """
+            echo "PROP_LOCALE=$(getprop persist.sys.locale)"
+            echo "SYS_LOCALES=$(settings get system system_locales)"
+            echo "CONFIG_LINE=$(dumpsys activity | grep -m1 -E 'mGlobalConfig=|mGlobalConfiguration=|mConfiguration=|CurrentConfiguration=' || dumpsys window | grep -m1 -E 'mGlobalConfiguration=|mConfiguration=' || true)"
+            """
+            let res = try await adb.runRootScript(serial: serial, script: script, timeout: 20)
+            var map: [String: String] = [:]
+            for line in res.stdout.split(whereSeparator: \.isNewline) {
+                let s = String(line)
+                if let eq = s.firstIndex(of: "=") {
+                    map[String(s[..<eq])] = String(s[s.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            let hasKeys = map["PROP_LOCALE"] != nil || map["SYS_LOCALES"] != nil || map["CONFIG_LINE"] != nil
+            let prop = Self.canonicalizeLocaleTag(map["PROP_LOCALE"] ?? "")
+            let rawSys = map["SYS_LOCALES"] ?? ""
+            let sys = (rawSys.isEmpty || rawSys.lowercased() == "null") ? "" : Self.canonicalizeLocaleTag(rawSys)
+            let cfg = map["CONFIG_LINE"].flatMap { Self.parsePrimaryLocaleFromConfiguration($0) }
+            return (prop, sys, cfg, hasKeys)
+        }
+
+        let before = try await probe()
+        guard before.hasProbeKeys else {
+            return (effectiveLocale, effectiveLocale, effectiveLocale, false)
+        }
+
+        let propMatches = before.prop == effectiveLocale
+        let sysMatches = before.sys == effectiveLocale
+        let cfgMatches = before.cfg == nil || before.cfg == effectiveLocale
+        if propMatches && sysMatches && cfgMatches {
+            return (before.prop, before.sys, before.cfg, false)
+        }
+
+        let applyScript = """
+        set -e
+        if command -v resetprop >/dev/null 2>&1; then
+          resetprop -n ro.product.locale \(shellQuote(effectiveLocale))
+          resetprop -n persist.sys.locale \(shellQuote(effectiveLocale))
+          resetprop -n persist.sys.language \(shellQuote(language))
+          resetprop -n persist.sys.country \(shellQuote(country))
+        else
+          setprop persist.sys.locale \(shellQuote(effectiveLocale))
+          setprop persist.sys.language \(shellQuote(language))
+          setprop persist.sys.country \(shellQuote(country))
+        fi
+        settings put system system_locales \(shellQuote(effectiveLocale))
+        """
+        _ = try await adb.runRootScript(serial: serial, script: applyScript, timeout: 20)
+
+        var current = try await probe()
+        var softRestarted = false
+        if allowZygoteSoftRestart, let cfg = current.cfg, cfg != effectiveLocale {
+            // Framework ActivityTaskManagerService still holds stale locale (e.g. Quick Boot snapshot residual ko-KR).
+            // Soft-restart Android framework (`stop && start`) so SystemUI / Launcher / Settings reload en-US/zh-CN live.
+            _ = try? await adb.runRootScript(serial: serial, script: "stop && start", timeout: 20)
+            try await Task.sleep(for: .seconds(2))
+            try await adb.waitForBootCompleted(serial: serial, timeout: 90)
+            _ = try? await adb.runRootScript(serial: serial, script: "settings put system system_locales \(shellQuote(effectiveLocale))", timeout: 15)
+            softRestarted = true
+            current = try await probe()
+        }
+
+        return (current.prop, current.sys, current.cfg, softRestarted)
+    }
+
+    /// Reads back ALL core device identity properties, Android 13 `system_locales` + `mConfiguration` locales,
+    /// plus `/data/adb/service.d/99-nexus-droid-identity-late.sh` size (`> 100` bytes) (R6-P1-08 / EB-003).
     public func verifyAppliedIdentity(serial: String, expected: DeviceIdentity) async throws -> IdentityVerificationResult {
         let lateTarget = "/data/adb/service.d/99-nexus-droid-identity-late.sh"
         let probe = """
@@ -641,6 +761,8 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         echo "IMEI=$(getprop persist.radio.imei)"
         echo "AID=$(settings get secure android_id)"
         echo "LOCALE=$(getprop persist.sys.locale)"
+        echo "SYS_LOCALES=$(settings get system system_locales)"
+        echo "CONFIG_LINE=$(dumpsys activity | grep -m1 -E 'mGlobalConfig=|mGlobalConfiguration=|mConfiguration=|CurrentConfiguration=' || dumpsys window | grep -m1 -E 'mGlobalConfiguration=|mConfiguration=' || true)"
         echo "TZ=$(getprop persist.sys.timezone)"
         if [ -f \(shellQuote(lateTarget)) ]; then
           LATE_BYTES=$(wc -c < \(shellQuote(lateTarget)) | tr -d ' \t\r\n')
@@ -711,9 +833,23 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         if !expected.timezone.isEmpty && tz != expected.timezone {
             mismatches.append("persist.sys.timezone")
         }
-        let expectedEffectiveLocale = DeviceIdentity.normalizedDisplayLocale(expected.locale, allowNonDefault: expected.allowNonDefaultLocale)
-        if locale != expectedEffectiveLocale {
+        let expectedEffectiveLocale = DeviceIdentity.normalizedDisplayLocale(expected.locale, allowNonDefault: false)
+        if Self.canonicalizeLocaleTag(locale) != expectedEffectiveLocale {
             mismatches.append("persist.sys.locale")
+        }
+        if let rawSysLocales = map["SYS_LOCALES"] {
+            let sysPrimary = (rawSysLocales.isEmpty || rawSysLocales.lowercased() == "null")
+                ? ""
+                : Self.canonicalizeLocaleTag(rawSysLocales)
+            if sysPrimary != expectedEffectiveLocale {
+                mismatches.append("settings.system_locales")
+            }
+        }
+        if let configLine = map["CONFIG_LINE"], !configLine.isEmpty {
+            if let cfgPrimary = Self.parsePrimaryLocaleFromConfiguration(configLine),
+               cfgPrimary != expectedEffectiveLocale {
+                mismatches.append("activity.mConfiguration.locales")
+            }
         }
         if !serviceScriptValid {
             mismatches.append("service.d/99-nexus-droid-identity-late.sh")

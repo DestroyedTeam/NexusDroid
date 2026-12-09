@@ -649,4 +649,298 @@ final class R6RegressionTests: XCTestCase {
         XCTAssertThrowsError(try service.startClipboardSync(avdName: "Pixel_9_API_36_Daily", serial: "emulator-5554"))
         XCTAssertThrowsError(try service.startClipboardSync(avdName: "pixel_9_api_36_daily", serial: "emulator-5554"))
     }
+
+    func testV011StopInstanceWaitsForQEMUExitAfterADBDisappears() async throws {
+        let root = try temp("v011-stop-waits-qemu")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+        try makeAVD(p, name: "AVD_Stop_Wait", managed: true)
+
+        final class SharedState: @unchecked Sendable {
+            let lock = NSLock()
+            var adbKilled = false
+            var qemuPollsAfterKill = 0
+            var signals: [(Int32, Int32)] = []
+        }
+        let shared = SharedState()
+
+        let runner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "", stderr: ""))
+        runner.dynamicHandler = { executable, arguments, _ in
+            guard executable == p.adbURL.path else { return nil }
+            if arguments == ["devices"] {
+                let killed = shared.lock.withLock { shared.adbKilled }
+                let out = killed ? "List of devices attached\n" : "List of devices attached\nemulator-5554\tdevice\n"
+                return ProcessResult(exitCode: 0, stdout: out, stderr: "")
+            }
+            if arguments == ["-s", "emulator-5554", "emu", "avd", "name"] {
+                return ProcessResult(exitCode: 0, stdout: "AVD_Stop_Wait\nOK\n", stderr: "")
+            }
+            if arguments == ["-s", "emulator-5554", "emu", "kill"] {
+                shared.lock.withLock { shared.adbKilled = true }
+                return ProcessResult(exitCode: 0, stdout: "OK\n", stderr: "")
+            }
+            return nil
+        }
+
+        let manager = AVDManager(
+            paths: p,
+            metadata: MetadataStore(baseDirectory: p.appSupportDir, avdHome: p.avdHome),
+            runner: runner
+        )
+        manager.stopPollIntervalMilliseconds = 20
+        manager.stopGracefulTimeoutSeconds = 2
+        manager.liveTelemetryOverride = {
+            shared.lock.withLock {
+                if shared.adbKilled {
+                    shared.qemuPollsAfterKill += 1
+                    if shared.qemuPollsAfterKill >= 3 {
+                        return [:]
+                    }
+                }
+                return ["AVD_Stop_Wait": HostProcessTelemetry(pid: 41414, rssMB: 1200, physFootprintMB: 1400, cpuPercent: 5)]
+            }
+        }
+        manager.processSignalHandler = { pid, sig in
+            shared.lock.withLock { shared.signals.append((pid, sig)) }
+            return 0
+        }
+
+        try await manager.stopInstance(avdName: "AVD_Stop_Wait")
+
+        let (polls, signals) = shared.lock.withLock { (shared.qemuPollsAfterKill, shared.signals) }
+        XCTAssertGreaterThanOrEqual(polls, 3, "stopInstance returned before QEMU exited")
+        XCTAssertTrue(signals.isEmpty, "Graceful QEMU exit should not require SIGTERM/SIGKILL, got: \(signals)")
+    }
+
+    func testV011StopInstanceStopsBootingAVDViaPIDAndEscalatesToSIGKILL() async throws {
+        let root = try temp("v011-stop-booting-pid")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+        try makeAVD(p, name: "AVD_Booting_Stop", managed: true)
+
+        final class SharedState: @unchecked Sendable {
+            let lock = NSLock()
+            var alive = true
+            var signals: [(Int32, Int32)] = []
+        }
+        let shared = SharedState()
+
+        let runner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "List of devices attached\n", stderr: ""))
+        let manager = AVDManager(
+            paths: p,
+            metadata: MetadataStore(baseDirectory: p.appSupportDir, avdHome: p.avdHome),
+            runner: runner
+        )
+        manager.stopPollIntervalMilliseconds = 20
+        manager.stopGracefulTimeoutSeconds = 0.08
+        manager.stopSignalTimeoutSeconds = 0.08
+        manager.liveTelemetryOverride = {
+            let alive = shared.lock.withLock { shared.alive }
+            return alive
+                ? ["AVD_Booting_Stop": HostProcessTelemetry(pid: 42424, rssMB: 800, physFootprintMB: 900, cpuPercent: 20)]
+                : [:]
+        }
+        manager.processSignalHandler = { pid, sig in
+            shared.lock.withLock {
+                shared.signals.append((pid, sig))
+                if sig == SIGKILL {
+                    shared.alive = false
+                }
+            }
+            return 0
+        }
+
+        try await manager.stopInstance(avdName: "AVD_Booting_Stop")
+
+        let signals = shared.lock.withLock { shared.signals }
+        XCTAssertTrue(signals.contains { $0.0 == 42424 && $0.1 == SIGTERM }, "Expected SIGTERM for booting QEMU PID: \(signals)")
+        XCTAssertTrue(signals.contains { $0.0 == 42424 && $0.1 == SIGKILL }, "Expected SIGKILL escalation when SIGTERM ignored: \(signals)")
+    }
+
+    func testV011ExternalShutdownNeverRegressesRunningAVDToBooting() async throws {
+        let root = try temp("v011-shutdown-no-booting")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+        try makeAVD(p, name: "AVD_Lifecycle", managed: true)
+
+        final class PhaseState: @unchecked Sendable {
+            let lock = NSLock()
+            var adbOnline = true
+            var bootCompleted = true
+            var qemuPID: Int32? = 55555
+        }
+        let phase = PhaseState()
+
+        let runner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "", stderr: ""))
+        runner.dynamicHandler = { executable, arguments, _ in
+            guard executable == p.adbURL.path else { return nil }
+            let (online, booted) = phase.lock.withLock { (phase.adbOnline, phase.bootCompleted) }
+            if arguments == ["devices"] {
+                return ProcessResult(
+                    exitCode: 0,
+                    stdout: online ? "List of devices attached\nemulator-5554\tdevice\n" : "List of devices attached\n",
+                    stderr: ""
+                )
+            }
+            if arguments == ["-s", "emulator-5554", "emu", "avd", "name"] {
+                return ProcessResult(exitCode: 0, stdout: "AVD_Lifecycle\nOK\n", stderr: "")
+            }
+            if arguments.contains("sys.boot_completed") {
+                return ProcessResult(exitCode: 0, stdout: booted ? "1\n" : "0\n", stderr: "")
+            }
+            return nil
+        }
+
+        let manager = AVDManager(
+            paths: p,
+            metadata: MetadataStore(baseDirectory: p.appSupportDir, avdHome: p.avdHome),
+            runner: runner
+        )
+        manager.liveTelemetryOverride = {
+            guard let pid = phase.lock.withLock({ phase.qemuPID }) else { return [:] }
+            return ["AVD_Lifecycle": HostProcessTelemetry(pid: pid, rssMB: 1500, physFootprintMB: 1800, cpuPercent: 12)]
+        }
+
+        let p1 = try await manager.listInstances().first { $0.name == "AVD_Lifecycle" }
+        XCTAssertEqual(p1?.state, .running)
+
+        phase.lock.withLock { phase.adbOnline = false }
+        let p2 = try await manager.listInstances().first { $0.name == "AVD_Lifecycle" }
+        XCTAssertEqual(p2?.state, .stopping, "Previously running QEMU flushing snapshot must report .stopping, NEVER .booting")
+
+        phase.lock.withLock { phase.qemuPID = nil }
+        let p3 = try await manager.listInstances().first { $0.name == "AVD_Lifecycle" }
+        XCTAssertEqual(p3?.state, .stopped)
+
+        phase.lock.withLock { phase.qemuPID = 66666 }
+        let p4 = try await manager.listInstances().first { $0.name == "AVD_Lifecycle" }
+        XCTAssertEqual(p4?.state, .booting)
+    }
+
+    func testV011WaitForBootCompletedAbortsOnQEMUExitAndTaskCancellation() async throws {
+        let root = try temp("v011-wait-boot-cancel")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+        let runner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "0\n", stderr: ""))
+        let adb = ADBController(paths: p, runner: runner)
+
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var checks = 0
+        }
+        let counter = Counter()
+        let t0 = Date()
+        do {
+            try await adb.waitForBootCompleted(serial: "emulator-5554", timeout: 60) {
+                counter.lock.withLock {
+                    counter.checks += 1
+                    return counter.checks == 1
+                }
+            }
+            XCTFail("waitForBootCompleted should abort when QEMU process exits")
+        } catch let error as NexusDroidError {
+            XCTAssertTrue(error.localizedDescription.contains("exited before boot completed"))
+            XCTAssertLessThan(Date().timeIntervalSince(t0), 3.0)
+        }
+
+        let t1 = Date()
+        let bootTask = Task {
+            try await adb.waitForBootCompleted(serial: "emulator-5554", timeout: 60) { true }
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        bootTask.cancel()
+        do {
+            try await bootTask.value
+            XCTFail("waitForBootCompleted should throw CancellationError on cancel")
+        } catch is CancellationError {
+            XCTAssertLessThan(Date().timeIntervalSince(t1), 3.0)
+        }
+    }
+
+    func testV011DisplayLocaleEnforcesStrictEnZhAndSystemLocalesAndConfig() async throws {
+        XCTAssertEqual(DeviceIdentityEngine.parsePrimaryLocaleFromConfiguration("mConfiguration={1.0 310mcc260mnc [ko_KR,en_US] ldltr}"), "ko-KR")
+        XCTAssertEqual(DeviceIdentityEngine.parsePrimaryLocaleFromConfiguration("mConfiguration={1.0 310mcc260mnc [zh_CN_#Hans] ldltr}"), "zh-CN")
+        XCTAssertEqual(DeviceIdentityEngine.parsePrimaryLocaleFromConfiguration("mConfiguration={1.0 310mcc260mnc [en_US] ldltr}"), "en-US")
+
+        let root = try temp("v011-display-locale")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+
+        // 1. Verify verifyAppliedIdentity rejects residual ko-KR in system_locales or mConfiguration
+        let staleRunner = MockProcessRunner(defaultResult: ProcessResult(
+            exitCode: 0,
+            stdout: """
+            BRAND=Redmi
+            MANUFACTURER=Redmi
+            MODEL=K60 Ultra
+            DEVICE=corot
+            SERIAL=S123
+            IMEI=355386113615557
+            AID=abcdef0123456789
+            LOCALE=en-US
+            SYS_LOCALES=ko-KR
+            CONFIG_LINE=mConfiguration={1.0 [ko_KR] ldltr}
+            TZ=Asia/Seoul
+            LATE_BYTES=360
+            """,
+            stderr: ""
+        ))
+        let engine = DeviceIdentityEngine(adb: ADBController(paths: p, runner: staleRunner))
+        let id = DeviceIdentity(
+            brand: "Redmi", manufacturer: "Redmi", model: "K60 Ultra",
+            device: "corot", product: "corot", imei: "355386113615557",
+            serialNo: "S123", androidID: "abcdef0123456789",
+            locale: "ko-KR", timezone: "Asia/Seoul"
+        )
+        let badCheck = try await engine.verifyAppliedIdentity(serial: "emulator-5554", expected: id)
+        XCTAssertFalse(badCheck.allMatched)
+        XCTAssertTrue(badCheck.mismatchedFields.contains("settings.system_locales"))
+        XCTAssertTrue(badCheck.mismatchedFields.contains("activity.mConfiguration.locales"))
+
+        // 2. Verify enforceDisplayLocaleIfNeeded heals ko-KR -> en-US (with system_locales + stop&&start soft restart)
+        final class LocaleState: @unchecked Sendable {
+            let lock = NSLock()
+            var prop = "ko-KR"
+            var sys = "ko-KR"
+            var cfg = "[ko_KR]"
+            var softRestarted = false
+        }
+        let state = LocaleState()
+        let healRunner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "", stderr: ""))
+        healRunner.dynamicHandler = { executable, arguments, stdinData in
+            guard executable == p.adbURL.path else { return nil }
+            let stdinText = stdinData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            if arguments.contains("sys.boot_completed") {
+                return ProcessResult(exitCode: 0, stdout: "1\n", stderr: "")
+            }
+            if arguments.contains("pm") && arguments.contains("path") {
+                return ProcessResult(exitCode: 0, stdout: "package:/system/framework/framework-res.apk\n", stderr: "")
+            }
+            if stdinText.contains("PROP_LOCALE=") {
+                let (pr, sy, cf) = state.lock.withLock { (state.prop, state.sys, state.cfg) }
+                return ProcessResult(exitCode: 0, stdout: "PROP_LOCALE=\(pr)\nSYS_LOCALES=\(sy)\nCONFIG_LINE=mConfiguration={1.0 \(cf) ldltr}\n", stderr: "")
+            }
+            if stdinText.contains("settings put system system_locales 'en-US'") {
+                state.lock.withLock {
+                    state.prop = "en-US"
+                    state.sys = "en-US"
+                }
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            if stdinText.contains("stop && start") {
+                state.lock.withLock {
+                    state.cfg = "[en_US]"
+                    state.softRestarted = true
+                }
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            return nil
+        }
+        let healEngine = DeviceIdentityEngine(adb: ADBController(paths: p, runner: healRunner))
+        let result = try await healEngine.enforceDisplayLocaleIfNeeded(serial: "emulator-5554", targetLocale: "ko-KR", allowZygoteSoftRestart: true)
+        XCTAssertEqual(result.propLocale, "en-US")
+        XCTAssertEqual(result.systemLocales, "en-US")
+        XCTAssertEqual(result.configLocale, "en-US")
+        XCTAssertTrue(result.softRestarted)
+    }
 }

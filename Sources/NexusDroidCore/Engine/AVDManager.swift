@@ -81,6 +81,14 @@ public final class AVDManager: @unchecked Sendable {
     public let portAllocator: PortAllocator
     private let stateLock = NSLock()
     private var stoppingAVDs: Set<String> = []
+    private var seenRunningPIDs: [String: Int32] = [:]
+
+    /// Internal seams for deterministic lifecycle unit tests (default to real Darwin/ps probes in production).
+    internal var liveTelemetryOverride: (@Sendable () async -> [String: HostProcessTelemetry])?
+    internal var processSignalHandler: (@Sendable (Int32, Int32) -> Int32)?
+    internal var stopGracefulTimeoutSeconds: TimeInterval = 15
+    internal var stopSignalTimeoutSeconds: TimeInterval = 3
+    internal var stopPollIntervalMilliseconds: UInt64 = 250
 
     public init(
         paths: SDKPaths = SDKLocator.detect(),
@@ -98,8 +106,8 @@ public final class AVDManager: @unchecked Sendable {
     public func listInstances() async throws -> [AVDInstance] {
         let fm = FileManager.default
         let running = (try? await adb.mapRunningAVDs()) ?? [:]
-        let isLiveHostCheck = runner is SystemProcessRunner
-        let telemetry = isLiveHostCheck ? await hostTelemetry() : [:]
+        let isLiveHostCheck = liveTelemetryOverride != nil || (runner is SystemProcessRunner)
+        let telemetry = isLiveHostCheck ? await currentHostTelemetry() : [:]
         guard let iniURLs = try? fm.contentsOfDirectory(at: paths.avdHome, includingPropertiesForKeys: nil)
             .filter({ $0.pathExtension == "ini" && $0.lastPathComponent != "repositories.cfg" }) else {
             return []
@@ -115,18 +123,28 @@ public final class AVDManager: @unchecked Sendable {
             let runtime = running[name]
             let instanceMetadata = metadata.load(avdName: name)
             let rootStatus = await awaitRootStatus(avdDir: avdDir, config: config, metadata: instanceMetadata, runtime: runtime)
-            let hasLiveQEMU = telemetry[name] != nil
+            let liveTelemetry = telemetry[name]
             let state: InstanceState
-            if isStopping(name) {
+            if isStopping(name, livePID: liveTelemetry?.pid) {
                 state = .stopping
             } else if isLiveHostCheck {
-                if let runtime, hasLiveQEMU {
+                if let runtime, let liveTelemetry {
                     let bootCompleted = (try? await adb.runADB(["-s", runtime.serial, "shell", "getprop", "sys.boot_completed"], timeout: 3))?
                         .stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-                    state = bootCompleted ? .running : .booting
-                } else if hasLiveQEMU {
-                    state = .booting
+                    if bootCompleted {
+                        markSeenRunning(name, pid: liveTelemetry.pid)
+                        state = .running
+                    } else if wasSeenRunning(name, pid: liveTelemetry.pid) {
+                        state = .stopping
+                    } else {
+                        state = .booting
+                    }
+                } else if let liveTelemetry {
+                    // If this exact QEMU PID was already booted and adbd has now dropped,
+                    // QEMU is flushing its Quick Boot snapshot on shutdown — NEVER regress to .booting.
+                    state = wasSeenRunning(name, pid: liveTelemetry.pid) ? .stopping : .booting
                 } else {
+                    clearSeenRunning(name)
                     state = .stopped
                 }
             } else {
@@ -317,18 +335,58 @@ public final class AVDManager: @unchecked Sendable {
             }
         }
 
+        clearSeenRunning(avdName)
         let log = try metadata.logFileURL(for: avdName)
+        var launchedPID: Int32?
         if let systemRunner = runner as? SystemProcessRunner {
-            _ = try systemRunner.launchDetached(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, logFileURL: log)
+            launchedPID = try systemRunner.launchDetached(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, logFileURL: log)
         } else {
             _ = try await runner.run(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, stdinData: nil, timeout: 10)
         }
 
         let serial = "emulator-\(port)"
         if waitForBoot {
-            try await adb.waitForBootCompleted(serial: serial)
-            if !metadata.isProtected(avdName, avdHome: paths.avdHome), hardware.disableAnimations {
-                try? await adb.disableAnimations(serial: serial)
+            let aliveProbe: (@Sendable () async -> Bool)?
+            if let pid = launchedPID {
+                aliveProbe = { [weak self] in
+                    if kill(pid, 0) == 0 || errno == EPERM {
+                        return true
+                    }
+                    // On macOS, `emulator` wrapper spawns `qemu-system-*` and may exec/reparent; double-check telemetry.
+                    if let self, await self.currentHostTelemetry()[avdName] != nil {
+                        return true
+                    }
+                    return false
+                }
+            } else if liveTelemetryOverride != nil {
+                aliveProbe = { [weak self] in
+                    guard let self else { return false }
+                    return await self.currentHostTelemetry()[avdName] != nil
+                }
+            } else {
+                aliveProbe = nil
+            }
+            try await adb.waitForBootCompleted(serial: serial, isProcessAlive: aliveProbe)
+            if !metadata.isProtected(avdName, avdHome: paths.avdHome) {
+                if hardware.disableAnimations {
+                    try? await adb.disableAnimations(serial: serial)
+                }
+                // Quick Boot snapshot self-healing (EB-003): verify display text language is strictly en-US or zh-CN
+                // without disturbing timezone, GPS, or VPN node settings.
+                let desiredLocale = DeviceIdentity.normalizedDisplayLocale(instanceMetadata.deviceIdentity?.locale, allowNonDefault: false)
+                _ = try? await identityEngine.enforceDisplayLocaleIfNeeded(
+                    serial: serial,
+                    targetLocale: desiredLocale,
+                    allowZygoteSoftRestart: true
+                )
+                if var id = instanceMetadata.deviceIdentity,
+                   id.locale != desiredLocale || id.allowNonDefaultLocale {
+                    var updatedMeta = instanceMetadata
+                    id.locale = desiredLocale
+                    id.allowNonDefaultLocale = false
+                    updatedMeta.deviceIdentity = id
+                    try? metadata.save(updatedMeta)
+                }
             }
         }
         return try await listInstances().first { $0.name == avdName }
@@ -338,23 +396,77 @@ public final class AVDManager: @unchecked Sendable {
     public func stopInstance(avdName: String) async throws {
         try ProtectedAVDGuard.validateAVDName(avdName)
         guard !metadata.isProtected(avdName, avdHome: paths.avdHome) else { throw NexusDroidError.protectedAVD(avdName) }
-        guard let running = try await adb.mapRunningAVDs()[avdName] else { throw NexusDroidError.avdNotRunning(avdName) }
-        setStopping(avdName, true)
-        defer { setStopping(avdName, false) }
-        _ = try await adb.runADB(["-s", running.serial, "emu", "kill"])
-        let deadline = Date().addingTimeInterval(15)
-        while Date() < deadline {
-            if try await adb.mapRunningAVDs()[avdName] == nil { return }
-            try await Task.sleep(for: .milliseconds(250))
+
+        let isLiveHostCheck = liveTelemetryOverride != nil || (runner is SystemProcessRunner)
+        let running = (try? await adb.mapRunningAVDs())?[avdName]
+        let initialTelemetry = isLiveHostCheck ? await currentHostTelemetry()[avdName] : nil
+        guard running != nil || initialTelemetry != nil else {
+            clearSeenRunning(avdName)
+            throw NexusDroidError.avdNotRunning(avdName)
         }
-        if let pid = await hostTelemetry()[avdName]?.pid {
-            _ = kill(pid, SIGTERM)
-            try await Task.sleep(for: .seconds(1))
+
+        setStopping(avdName, true, pid: initialTelemetry?.pid)
+        defer {
+            setStopping(avdName, false)
+            clearSeenRunning(avdName)
         }
+
+        let isStillAlive: () async -> Bool = {
+            let adbAlive = ((try? await self.adb.mapRunningAVDs())?[avdName]) != nil
+            let qemuAlive = isLiveHostCheck ? (await self.currentHostTelemetry()[avdName] != nil) : false
+            return adbAlive || qemuAlive
+        }
+
+        let waitForExit: (TimeInterval) async throws -> Bool = { timeout in
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if !(await isStillAlive()) {
+                    return true
+                }
+                try await Task.sleep(for: .milliseconds(self.stopPollIntervalMilliseconds))
+            }
+            return !(await isStillAlive())
+        }
+
+        let commandLabel: String
+        if let running {
+            commandLabel = "adb -s \(running.serial) emu kill"
+            _ = try? await adb.runADB(["-s", running.serial, "emu", "kill"])
+        } else if let pid = initialTelemetry?.pid {
+            // Booting instance whose ADB daemon is not yet online: terminate QEMU cleanly via SIGTERM.
+            commandLabel = "kill -TERM \(pid)"
+            _ = sendSignal(pid, SIGTERM)
+        } else {
+            commandLabel = "stop \(avdName)"
+        }
+
+        if try await waitForExit(stopGracefulTimeoutSeconds) {
+            if isLiveHostCheck { cleanupStalePIDFiles() }
+            return
+        }
+
+        // Graceful shutdown exceeded timeout: escalate to SIGTERM on remaining QEMU PID.
+        if let pid = (isLiveHostCheck ? await currentHostTelemetry()[avdName]?.pid : nil) ?? initialTelemetry?.pid {
+            _ = sendSignal(pid, SIGTERM)
+            if try await waitForExit(stopSignalTimeoutSeconds) {
+                if isLiveHostCheck { cleanupStalePIDFiles() }
+                return
+            }
+        }
+
+        // Still alive after SIGTERM: force-terminate via SIGKILL.
+        if let pid = (isLiveHostCheck ? await currentHostTelemetry()[avdName]?.pid : nil) ?? initialTelemetry?.pid {
+            _ = sendSignal(pid, SIGKILL)
+            if try await waitForExit(stopSignalTimeoutSeconds) {
+                if isLiveHostCheck { cleanupStalePIDFiles() }
+                return
+            }
+        }
+
         throw NexusDroidError.commandFailed(
-            command: "adb -s \(running.serial) emu kill",
+            command: commandLabel,
             exitCode: 124,
-            stderr: "emulator '\(avdName)' did not terminate within 15 seconds"
+            stderr: "emulator '\(avdName)' did not terminate within \(Int(stopGracefulTimeoutSeconds)) seconds"
         )
     }
 
@@ -683,15 +795,98 @@ public final class AVDManager: @unchecked Sendable {
         }
     }
 
-    private func isStopping(_ name: String) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return stoppingAVDs.contains(name)
+    private func currentHostTelemetry() async -> [String: HostProcessTelemetry] {
+        if let override = liveTelemetryOverride {
+            return await override()
+        }
+        return await hostTelemetry()
     }
 
-    private func setStopping(_ name: String, _ stopping: Bool) {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        if stopping { stoppingAVDs.insert(name) } else { stoppingAVDs.remove(name) }
+    @discardableResult
+    private func sendSignal(_ pid: Int32, _ sig: Int32) -> Int32 {
+        if let handler = processSignalHandler {
+            return handler(pid, sig)
+        }
+        return kill(pid, sig)
+    }
+
+    private var runtimeStateDir: URL {
+        paths.appSupportDir.appendingPathComponent("state", isDirectory: true)
+    }
+
+    private func markerURL(prefix: String, avdName: String) -> URL {
+        runtimeStateDir.appendingPathComponent("\(prefix)-\(avdName).pid")
+    }
+
+    private func writePIDMarker(prefix: String, avdName: String, pid: Int32?) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: runtimeStateDir.path) {
+            try? fm.createDirectory(at: runtimeStateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let url = markerURL(prefix: prefix, avdName: avdName)
+        let content = pid.map(String.init) ?? ""
+        try? Data(content.utf8).write(to: url, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func readPIDMarker(prefix: String, avdName: String) -> (exists: Bool, pid: Int32?) {
+        let url = markerURL(prefix: prefix, avdName: avdName)
+        guard FileManager.default.fileExists(atPath: url.path) else { return (false, nil) }
+        let raw = (try? String(contentsOf: url, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (true, Int32(raw))
+    }
+
+    private func removePIDMarker(prefix: String, avdName: String) {
+        try? FileManager.default.removeItem(at: markerURL(prefix: prefix, avdName: avdName))
+    }
+
+    private func isStopping(_ name: String, livePID: Int32? = nil) -> Bool {
+        let inMem = stateLock.withLock { stoppingAVDs.contains(name) }
+        if inMem { return true }
+        let marker = readPIDMarker(prefix: "stopping", avdName: name)
+        guard marker.exists else { return false }
+        if let markerPID = marker.pid, markerPID > 0 {
+            if let livePID {
+                if markerPID == livePID { return true }
+                // A brand-new QEMU PID replaced an old crashed stop marker; clean stale marker.
+                removePIDMarker(prefix: "stopping", avdName: name)
+                return false
+            }
+            if liveTelemetryOverride == nil && kill(markerPID, 0) != 0 && errno == ESRCH {
+                removePIDMarker(prefix: "stopping", avdName: name)
+                return false
+            }
+            return true
+        }
+        return livePID != nil
+    }
+
+    private func setStopping(_ name: String, _ stopping: Bool, pid: Int32? = nil) {
+        stateLock.withLock {
+            if stopping { stoppingAVDs.insert(name) } else { stoppingAVDs.remove(name) }
+        }
+        if stopping {
+            writePIDMarker(prefix: "stopping", avdName: name, pid: pid)
+        } else {
+            removePIDMarker(prefix: "stopping", avdName: name)
+        }
+    }
+
+    private func markSeenRunning(_ name: String, pid: Int32) {
+        stateLock.withLock { seenRunningPIDs[name] = pid }
+        writePIDMarker(prefix: "running", avdName: name, pid: pid)
+    }
+
+    private func wasSeenRunning(_ name: String, pid: Int32) -> Bool {
+        if stateLock.withLock({ seenRunningPIDs[name] == pid }) {
+            return true
+        }
+        let marker = readPIDMarker(prefix: "running", avdName: name)
+        return marker.exists && marker.pid == pid
+    }
+
+    private func clearSeenRunning(_ name: String) {
+        stateLock.withLock { _ = seenRunningPIDs.removeValue(forKey: name) }
+        removePIDMarker(prefix: "running", avdName: name)
     }
 }

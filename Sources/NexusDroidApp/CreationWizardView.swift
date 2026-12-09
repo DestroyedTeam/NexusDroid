@@ -436,27 +436,6 @@ struct CreationWizardView: View {
                                     }
                                 }
                             )
-                            .disabled(identity.allowNonDefaultLocale)
-                            .opacity(identity.allowNonDefaultLocale ? 0.55 : 1.0)
-                        }
-
-                        HStack(spacing: 10) {
-                            Toggle(s.identityOverrideLocale, isOn: $identity.allowNonDefaultLocale)
-                                .toggleStyle(NexusSwitchStyle())
-                                .font(.system(size: 11))
-                                .onChange(of: identity.allowNonDefaultLocale) { _, allowCustom in
-                                    if !allowCustom {
-                                        identity.locale = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: false)
-                                    }
-                                }
-
-                            if identity.allowNonDefaultLocale {
-                                TextField(s.identityCustomLocalePlaceholder, text: $identity.locale)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(NexusTokens.monoCaption)
-                                    .frame(maxWidth: 200)
-                            }
-                            Spacer()
                         }
                     }
                 }

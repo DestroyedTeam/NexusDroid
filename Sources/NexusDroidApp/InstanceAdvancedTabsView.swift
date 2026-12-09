@@ -148,27 +148,6 @@ struct IdentityTabView: View {
                                     }
                                 }
                             )
-                            .disabled(identity.allowNonDefaultLocale)
-                            .opacity(identity.allowNonDefaultLocale ? 0.55 : 1.0)
-                        }
-
-                        HStack(spacing: 12) {
-                            Toggle(s.identityOverrideLocale, isOn: $identity.allowNonDefaultLocale)
-                                .toggleStyle(NexusSwitchStyle())
-                                .font(.system(size: 11.5))
-                                .onChange(of: identity.allowNonDefaultLocale) { _, allowCustom in
-                                    if !allowCustom {
-                                        identity.locale = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: false)
-                                    }
-                                }
-
-                            if identity.allowNonDefaultLocale {
-                                TextField(s.identityCustomLocalePlaceholder, text: $identity.locale)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(NexusTokens.monoCaption)
-                                    .frame(maxWidth: 220)
-                            }
-                            Spacer()
                         }
                     }
 

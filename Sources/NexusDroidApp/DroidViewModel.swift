@@ -154,6 +154,9 @@ final class DroidViewModel {
     @ObservationIgnored
     private var refreshInFlight: Bool = false
 
+    @ObservationIgnored
+    private var startTasksByAVD: [String: Task<AVDInstance?, Error>] = [:]
+
     var appVersion: String {
         NexusDroidVersion.current
     }
@@ -312,7 +315,10 @@ final class DroidViewModel {
             guard let self else { return }
             await self.refreshAll()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(1500))
+                let hasActive = self.instances.contains {
+                    $0.state == .running || $0.state == .booting || $0.state == .stopping
+                } || !self.busyAVDs.isEmpty
+                try? await Task.sleep(for: .milliseconds(hasActive ? 1500 : 3000))
                 if Task.isCancelled { break }
                 await self.refreshInstances(silent: true)
             }
@@ -381,7 +387,9 @@ final class DroidViewModel {
                 }
                 return copy
             }
-            self.instances = merged
+            if self.instances != merged {
+                self.instances = merged
+            }
 
             // Synchronize running emulator PIDs with MacShortcutBridge
             var pidMap: [pid_t: String] = [:]
@@ -498,54 +506,88 @@ final class DroidViewModel {
     }
 
     func startInstance(_ instance: AVDInstance, coldBoot: Bool = false, headless: Bool? = nil) async {
+        let avdName = instance.name
         let useHeadless = headless ?? instance.hardware.headless
-        let label = L10n.tr("正在启动 \(instance.name)…", "Starting \(instance.name)…")
-        bootingAVDs.insert(instance.name)
-        stoppingAVDs.remove(instance.name)
-        setOptimisticState(.booting, for: instance.name)
-        defer { bootingAVDs.remove(instance.name) }
+        let label = L10n.tr("正在启动 \(avdName)…", "Starting \(avdName)…")
 
-        let started = await withBusy(avdName: instance.name, message: label) {
+        // Cancel any previous in-flight start wait for the same AVD
+        startTasksByAVD[avdName]?.cancel()
+        bootingAVDs.insert(avdName)
+        stoppingAVDs.remove(avdName)
+        busyAVDs.insert(avdName)
+        busyMessage = label
+        setOptimisticState(.booting, for: avdName)
+
+        let task = Task<AVDInstance?, Error> { [service] in
             try await service.startInstance(
-                avdName: instance.name,
+                avdName: avdName,
                 coldBoot: coldBoot,
                 headless: useHeadless,
                 waitForBoot: true,
                 useIsolatedRamdisk: true
             )
         }
-        bootingAVDs.remove(instance.name)
+        startTasksByAVD[avdName] = task
+
+        var started: AVDInstance?
+        var wasCancelled = false
+        do {
+            started = try await task.value
+        } catch is CancellationError {
+            wasCancelled = true
+        } catch {
+            // If stopInstance intentionally cancelled this start wait, suppress spurious failure toasts
+            if Task.isCancelled || task.isCancelled || stoppingAVDs.contains(avdName) {
+                wasCancelled = true
+            } else {
+                reportError(error)
+            }
+        }
+
+        if startTasksByAVD[avdName] == task {
+            startTasksByAVD.removeValue(forKey: avdName)
+        }
+        bootingAVDs.remove(avdName)
+        busyAVDs.remove(avdName)
+        if busyMessage == label { busyMessage = nil }
+
         await refreshInstances(silent: true)
-        if started != nil {
-            showToast(L10n.tr("\(instance.name) 已启动", "\(instance.name) is running"), kind: .success)
-            await inspectRootStatus(for: instance.name, hardware: instance.hardware, silent: true)
+        if !wasCancelled, started != nil {
+            showToast(L10n.tr("\(avdName) 已启动", "\(avdName) is running"), kind: .success)
+            await inspectRootStatus(for: avdName, hardware: instance.hardware, silent: true)
         }
     }
 
     func stopInstance(_ instance: AVDInstance) async {
-        let label = L10n.tr("正在停止 \(instance.name)…", "Stopping \(instance.name)…")
-        stoppingAVDs.insert(instance.name)
-        bootingAVDs.remove(instance.name)
-        setOptimisticState(.stopping, for: instance.name)
-        if clipboardSyncTargetAVD == instance.name {
+        let avdName = instance.name
+        let label = L10n.tr("正在停止 \(avdName)…", "Stopping \(avdName)…")
+
+        // Immediately cancel any in-flight start wait so stop doesn't stall behind a 180s boot poll
+        startTasksByAVD[avdName]?.cancel()
+        startTasksByAVD.removeValue(forKey: avdName)
+
+        stoppingAVDs.insert(avdName)
+        bootingAVDs.remove(avdName)
+        setOptimisticState(.stopping, for: avdName)
+        if clipboardSyncTargetAVD == avdName {
             service.stopClipboardSync()
             clipboardSyncTargetAVD = nil
         }
-        defer { stoppingAVDs.remove(instance.name) }
+        defer { stoppingAVDs.remove(avdName) }
 
-        let ok = await withBusy(avdName: instance.name, message: label) {
-            try await service.stopInstance(avdName: instance.name)
+        let ok = await withBusy(avdName: avdName, message: label) {
+            try await service.stopInstance(avdName: avdName)
             return true
         }
-        stoppingAVDs.remove(instance.name)
-        egressByAVD.removeValue(forKey: instance.name)
-        snapshotsByAVD.removeValue(forKey: instance.name)
-        installedAppsByAVD.removeValue(forKey: instance.name)
-        recordingAVDs.remove(instance.name)
-        recordingRemotePathsByAVD.removeValue(forKey: instance.name)
+        stoppingAVDs.remove(avdName)
+        egressByAVD.removeValue(forKey: avdName)
+        snapshotsByAVD.removeValue(forKey: avdName)
+        installedAppsByAVD.removeValue(forKey: avdName)
+        recordingAVDs.remove(avdName)
+        recordingRemotePathsByAVD.removeValue(forKey: avdName)
         await refreshInstances(silent: true)
         if ok == true {
-            showToast(L10n.tr("\(instance.name) 已停止", "\(instance.name) stopped"), kind: .info)
+            showToast(L10n.tr("\(avdName) 已停止", "\(avdName) stopped"), kind: .info)
         }
     }
 

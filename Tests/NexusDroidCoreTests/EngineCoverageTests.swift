@@ -27,6 +27,7 @@ final class MockProcessRunner: ProcessRunning, @unchecked Sendable {
     var ramdiskPatchData = Data("patched-ramdisk".utf8)
     var simulatedRunningSerial: String?
     var simulatedRunningAVDName: String?
+    var dynamicHandler: (@Sendable (String, [String], Data?) -> ProcessResult?)?
 
     private func withLock<T>(_ body: () -> T) -> T {
         lock.lock()
@@ -59,14 +60,17 @@ final class MockProcessRunner: ProcessRunning, @unchecked Sendable {
         stdinData: Data?,
         timeout: TimeInterval
     ) async throws -> ProcessResult {
-        let (matched, fallback) = withLock { () -> (ProcessResult?, ProcessResult) in
+        let (matched, fallback, handler) = withLock { () -> (ProcessResult?, ProcessResult, (@Sendable (String, [String], Data?) -> ProcessResult?)?) in
             recorded.append(Invocation(executable: executable, arguments: arguments, stdin: stdinData))
             let command = arguments.joined(separator: " ")
             let matched = rules.first { rule in
                 (rule.executableContains == nil || executable.contains(rule.executableContains!))
                     && (rule.argumentContains == nil || command.contains(rule.argumentContains!))
             }?.result
-            return (matched, defaultResult)
+            return (matched, defaultResult, dynamicHandler)
+        }
+        if let custom = handler?(executable, arguments, stdinData) {
+            return custom
         }
 
         if executable.contains("adb"), arguments == ["devices"], let serial = simulatedRunningSerial {
@@ -389,16 +393,18 @@ final class EngineCoverageTests: XCTestCase {
     }
 
     func testIdentityScriptsAndReadBackVerification() async throws {
-        let identity = DeviceIdentity(brand: "Acme'Brand", manufacturer: "Acme", model: "A", device: "dev", product: "prod", imei: "355386113615557", serialNo: "serial", androidID: "abcdef0123456789", locale: "en-SG", timezone: "Asia/Singapore", allowNonDefaultLocale: true)
+        let identity = DeviceIdentity(brand: "Acme'Brand", manufacturer: "Acme", model: "A", device: "dev", product: "prod", imei: "355386113615557", serialNo: "serial", androidID: "abcdef0123456789", locale: "en-US", timezone: "Asia/Singapore")
         let engine = DeviceIdentityEngine()
         let reset = engine.generateResetpropScript(for: identity)
         XCTAssertTrue(reset.contains("exit 1"))
+        XCTAssertTrue(reset.contains("ro.product.locale"))
         XCTAssertTrue(reset.contains("persist.sys.locale"))
         XCTAssertTrue(reset.contains("persist.sys.timezone"))
         XCTAssertTrue(reset.contains("'\\''"))
         let late = engine.generateLateServiceScript(for: identity)
         XCTAssertTrue(late.contains("sys.boot_completed"))
         XCTAssertTrue(late.contains("android_id"))
+        XCTAssertTrue(late.contains("settings put system system_locales"))
 
         let root = try temp("identity")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -407,14 +413,14 @@ final class EngineCoverageTests: XCTestCase {
         runner.addRule(executableContains: p.adbURL.path, argumentContains: "getprop ro.product.brand", result: ProcessResult(exitCode: 0, stdout: "Acme\n", stderr: ""))
         runner.addRule(executableContains: p.adbURL.path, argumentContains: "getprop ro.product.model", result: ProcessResult(exitCode: 0, stdout: "A\n", stderr: ""))
         runner.addRule(executableContains: p.adbURL.path, argumentContains: "settings get secure android_id", result: ProcessResult(exitCode: 0, stdout: "abcdef0123456789\n", stderr: ""))
-        runner.addRule(executableContains: p.adbURL.path, argumentContains: "persist.sys.locale", result: ProcessResult(exitCode: 0, stdout: "en-SG\n", stderr: ""))
+        runner.addRule(executableContains: p.adbURL.path, argumentContains: "persist.sys.locale", result: ProcessResult(exitCode: 0, stdout: "en-US\n", stderr: ""))
         runner.addRule(executableContains: p.adbURL.path, argumentContains: "persist.sys.timezone", result: ProcessResult(exitCode: 0, stdout: "Asia/Singapore\n", stderr: ""))
-        runner.addRule(executableContains: p.adbURL.path, argumentContains: "shell su", result: ProcessResult(exitCode: 0, stdout: "BRAND=Acme'Brand\nMODEL=A\nIMEI=355386113615557\nAID=abcdef0123456789\nLOCALE=en-SG\nTZ=Asia/Singapore\n", stderr: ""))
+        runner.addRule(executableContains: p.adbURL.path, argumentContains: "shell su", result: ProcessResult(exitCode: 0, stdout: "BRAND=Acme'Brand\nMODEL=A\nIMEI=355386113615557\nAID=abcdef0123456789\nLOCALE=en-US\nTZ=Asia/Singapore\n", stderr: ""))
         let passing = DeviceIdentityEngine(adb: ADBController(paths: p, runner: runner))
         let verified = try await passing.verifyAppliedIdentity(serial: "emulator-5554", expected: identity)
         XCTAssertTrue(verified.allMatched)
         let mismatch = MockProcessRunner()
-        mismatch.addRule(executableContains: p.adbURL.path, argumentContains: "shell su", result: ProcessResult(exitCode: 0, stdout: "BRAND=Wrong\nMODEL=A\nIMEI=355386113615557\nAID=abcdef0123456789\nLOCALE=en-SG\nTZ=Asia/Singapore\n", stderr: ""))
+        mismatch.addRule(executableContains: p.adbURL.path, argumentContains: "shell su", result: ProcessResult(exitCode: 0, stdout: "BRAND=Wrong\nMODEL=A\nIMEI=355386113615557\nAID=abcdef0123456789\nLOCALE=en-US\nTZ=Asia/Singapore\n", stderr: ""))
         do {
             _ = try await DeviceIdentityEngine(adb: ADBController(paths: p, runner: mismatch)).applyIdentity(serial: "emulator-5554", identity: identity)
             XCTFail("mismatch unexpectedly passed")
@@ -627,7 +633,7 @@ final class EngineCoverageTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(InstanceMetadata.self, from: codec.encode(roundTripMetadata)), roundTripMetadata)
         XCTAssertEqual(try decoder.decode(HardwareSpec.self, from: codec.encode(spec)), spec)
         XCTAssertEqual(try decoder.decode(AVDCreationRequest.self, from: codec.encode(AVDCreationRequest(name: "matrix", hardware: spec))).name, "matrix")
-        XCTAssertEqual(NexusDroidVersion.current, "0.1.0")
+        XCTAssertEqual(NexusDroidVersion.current, "0.1.1")
         XCTAssertEqual(NexusDroidVersion.build, "1")
         XCTAssertEqual(EgressStatus(ip: "1.2.3.4", country: "KR", city: "Seoul").summary, "1.2.3.4 (Seoul, KR)")
         XCTAssertTrue(VPNLeakCheckResult(tun0Up: true, ipv6Blocked: true, tunnelDNSActive: true, details: "ok").allPassed)

@@ -4,32 +4,59 @@ import SwiftUI
 
 /// Transparent full-size window chrome helper so the sidebar runs smoothly
 /// beneath macOS traffic lights without an orphaned titlebar strip.
+/// Idempotent per NSWindow instance to prevent continuous NSDisplayCycleFlush / layoutIfNeeded CPU loops.
 private struct WindowChromeConfigurator: NSViewRepresentable {
+    final class Coordinator {
+        weak var configuredWindow: NSWindow?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        DispatchQueue.main.async {
-            if let window = view.window {
-                configure(window)
-            }
+        let coordinator = context.coordinator
+        DispatchQueue.main.async { [weak view] in
+            guard let window = view?.window, coordinator.configuredWindow !== window else { return }
+            configure(window)
+            coordinator.configuredWindow = window
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            if let window = nsView.window {
-                configure(window)
-            }
+        if let window = nsView.window {
+            guard context.coordinator.configuredWindow !== window else { return }
+            configure(window)
+            context.coordinator.configuredWindow = window
+            return
+        }
+        let coordinator = context.coordinator
+        DispatchQueue.main.async { [weak nsView] in
+            guard let window = nsView?.window, coordinator.configuredWindow !== window else { return }
+            configure(window)
+            coordinator.configuredWindow = window
         }
     }
 
     private func configure(_ window: NSWindow) {
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.titlebarSeparatorStyle = .none
-        window.styleMask.insert(.fullSizeContentView)
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
         // CRITICAL: Never allow window background dragging to hijack SwiftUI controls or split dividers
-        window.isMovableByWindowBackground = false
+        if window.isMovableByWindowBackground {
+            window.isMovableByWindowBackground = false
+        }
     }
 }
 

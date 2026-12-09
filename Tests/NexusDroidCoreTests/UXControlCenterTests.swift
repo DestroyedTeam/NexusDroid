@@ -81,19 +81,25 @@ final class UXControlCenterTests: XCTestCase {
         XCTAssertEqual(DeviceIdentity.normalizedDisplayLocale("ko-KR"), "en-US")
         XCTAssertEqual(DeviceIdentity.normalizedDisplayLocale("ja-JP"), "en-US")
         XCTAssertEqual(DeviceIdentity.normalizedDisplayLocale("zh-CN"), "zh-CN")
-        XCTAssertEqual(DeviceIdentity.normalizedDisplayLocale("ko-KR", allowNonDefault: true), "ko-KR")
+        XCTAssertEqual(DeviceIdentity.normalizedDisplayLocale("zh-Hans"), "zh-CN")
+        XCTAssertEqual(DeviceIdentity.normalizedDisplayLocale("ko-KR", allowNonDefault: true), "en-US")
+
+        for city in CityGPSPreset.allCases {
+            XCTAssertEqual(city.defaultLocale, "en-US")
+        }
 
         let aligned = DeviceIdentityEngine.alignIdentity(identity(locale: "ko-KR"), to: .seoul)
         XCTAssertEqual(aligned.timezone, "Asia/Seoul")
         XCTAssertEqual(aligned.region, "KR")
         XCTAssertEqual(aligned.locale, "en-US")
 
-        let custom = DeviceIdentityEngine.alignIdentity(
-            identity(locale: "ko-KR", allowNonDefaultLocale: true),
-            to: .seoul,
-            allowNonDefaultLocale: true
+        let chinese = DeviceIdentityEngine.alignIdentity(
+            identity(locale: "zh-CN"),
+            to: .seoul
         )
-        XCTAssertEqual(custom.locale, "ko-KR")
+        XCTAssertEqual(chinese.timezone, "Asia/Seoul")
+        XCTAssertEqual(chinese.region, "KR")
+        XCTAssertEqual(chinese.locale, "zh-CN")
     }
 
     func testHardwareConfigAndAllControlActions() {

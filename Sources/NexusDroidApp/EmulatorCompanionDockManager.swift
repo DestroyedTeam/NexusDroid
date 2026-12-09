@@ -96,12 +96,28 @@ final class EmulatorCompanionDockManager {
         self.localization = localization
     }
 
+    private var hasActiveManagedEmulators: Bool {
+        guard let viewModel else { return false }
+        return viewModel.instances.contains { !$0.isProtected && ($0.state == .running || $0.state == .booting) }
+    }
+
     func startTracking() {
         guard trackingTask == nil else { return }
         trackingTask = Task { [weak self] in
             while !Task.isCancelled {
-                self?.syncNow()
-                try? await Task.sleep(for: .milliseconds(180))
+                guard let self else { break }
+                if self.isEnabled && self.hasActiveManagedEmulators {
+                    self.syncNow()
+                    try? await Task.sleep(for: .milliseconds(180))
+                } else {
+                    // Idle mode (0 managed emulators running): hide any stale panels without calling
+                    // CGWindowListCopyWindowInfo at all, keeping host idle CPU near 0%.
+                    if !self.panelsByAVD.isEmpty || self.quickInputPanel != nil {
+                        self.hideAllPanels()
+                        self.panelsByAVD.removeAll()
+                    }
+                    try? await Task.sleep(for: .milliseconds(2000))
+                }
             }
         }
     }
@@ -159,8 +175,11 @@ final class EmulatorCompanionDockManager {
     }
 
     func syncNow() {
-        guard isEnabled, let viewModel else {
-            hideAllPanels()
+        guard isEnabled, let viewModel, hasActiveManagedEmulators else {
+            if !panelsByAVD.isEmpty || quickInputPanel != nil {
+                hideAllPanels()
+                panelsByAVD.removeAll()
+            }
             return
         }
 
@@ -174,6 +193,10 @@ final class EmulatorCompanionDockManager {
             || frontApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
 
         let managedByName = Dictionary(uniqueKeysWithValues: viewModel.instances.map { ($0.name, $0) })
+        // If quick-input popover targets an AVD that was just re-locked as protected, close it immediately (R9-P2-01).
+        if let qName = quickInputAVDName, managedByName[qName]?.isProtected != false {
+            closeQuickInputPopover()
+        }
         let tracked = Self.discoverVisibleEmulatorWindows(managedInstances: managedByName)
 
         // Close panels for AVDs no longer running/visible

@@ -199,9 +199,10 @@ struct InstanceSidebarView: View {
             .padding(.horizontal, NexusTokens.spaceMD)
             .padding(.bottom, NexusTokens.spaceSM)
 
-            // Instance Cards List
+            // Instance Cards List (non-lazy VStack + composite state identity avoids macOS SwiftUI
+            // LazyVStack stale view caching when an AVD migrates across running/stopped/protected sections).
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: NexusTokens.spaceSM) {
+                VStack(alignment: .leading, spacing: NexusTokens.spaceSM) {
                     if viewModel.instances.isEmpty && !viewModel.isLoading {
                         emptyStateView
                     } else if filteredInstances.isEmpty {
@@ -215,6 +216,7 @@ struct InstanceSidebarView: View {
                             sectionLabel(localization.tr("运行中", "Running"), count: runningFiltered.count)
                             ForEach(runningFiltered) { inst in
                                 cardView(for: inst)
+                                    .id(cardIdentity(for: inst, section: "running"))
                             }
                         }
 
@@ -222,6 +224,7 @@ struct InstanceSidebarView: View {
                             sectionLabel(localization.tr("已停止", "Stopped"), count: stoppedManagedFiltered.count)
                             ForEach(stoppedManagedFiltered) { inst in
                                 cardView(for: inst)
+                                    .id(cardIdentity(for: inst, section: "stopped"))
                             }
                         }
 
@@ -229,6 +232,7 @@ struct InstanceSidebarView: View {
                             sectionLabel(localization.tr("受保护的外部 AVD", "Protected External AVDs"), count: protectedStoppedFiltered.count)
                             ForEach(protectedStoppedFiltered) { inst in
                                 cardView(for: inst)
+                                    .id(cardIdentity(for: inst, section: "protected"))
                             }
                         }
                     }
@@ -383,6 +387,11 @@ struct InstanceSidebarView: View {
         .padding(.horizontal, 2)
     }
 
+    private func cardIdentity(for instance: AVDInstance, section: String) -> String {
+        let busy = viewModel.isBusy(instance.name)
+        return "\(section)|\(instance.name)|\(instance.state.rawValue)|\(instance.isProtected)|\(busy)"
+    }
+
     private func cardView(for instance: AVDInstance) -> some View {
         InstanceSidebarCard(
             instance: instance,
@@ -403,7 +412,7 @@ struct InstanceSidebarView: View {
             },
             onPlayStop: {
                 Task {
-                    if instance.state == .running {
+                    if instance.state == .running || instance.state == .booting {
                         await viewModel.stopInstance(instance)
                     } else if instance.state == .stopped || instance.state == .error {
                         await viewModel.startInstance(instance)
@@ -415,25 +424,28 @@ struct InstanceSidebarView: View {
             }
         )
         .contextMenu {
-            if instance.state == .running {
+            if instance.state == .running || instance.state == .booting {
                 Button(s.actionStop) {
                     Task { await viewModel.stopInstance(instance) }
                 }
-                Button(s.actionRestart) {
-                    Task { await viewModel.restartInstance(instance, coldBoot: false) }
-                }
-                Button(localization.tr("快速快照 (Quick Snapshot)", "Quick Snapshot")) {
-                    Task { await viewModel.quickSnapshot(for: instance) }
-                }
                 .disabled(instance.isProtected)
-                Button(s.toolkitADBTerminal) {
-                    viewModel.openADBTerminal(for: instance)
+                if instance.state == .running {
+                    Button(s.actionRestart) {
+                        Task { await viewModel.restartInstance(instance, coldBoot: false) }
+                    }
+                    Button(localization.tr("快速快照 (Quick Snapshot)", "Quick Snapshot")) {
+                        Task { await viewModel.quickSnapshot(for: instance) }
+                    }
+                    .disabled(instance.isProtected)
+                    Button(s.toolkitADBTerminal) {
+                        viewModel.openADBTerminal(for: instance)
+                    }
+                    .disabled(instance.isProtected)
+                    Button(s.toolkitClipboardSync) {
+                        viewModel.toggleClipboardSync(for: instance)
+                    }
+                    .disabled(instance.isProtected)
                 }
-                .disabled(instance.isProtected)
-                Button(s.toolkitClipboardSync) {
-                    viewModel.toggleClipboardSync(for: instance)
-                }
-                .disabled(instance.isProtected)
             } else {
                 Button(s.actionStart) {
                     Task { await viewModel.startInstance(instance, coldBoot: false) }

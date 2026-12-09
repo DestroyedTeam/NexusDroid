@@ -168,14 +168,34 @@ public final class ADBController: @unchecked Sendable {
         return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     }
 
-    public func waitForBootCompleted(serial: String, timeout: TimeInterval = 180) async throws {
+    public func waitForBootCompleted(
+        serial: String,
+        timeout: TimeInterval = 180,
+        isProcessAlive: (@Sendable () async -> Bool)? = nil
+    ) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
+            try Task.checkCancellation()
+            if let isProcessAlive, !(await isProcessAlive()) {
+                throw NexusDroidError.commandFailed(
+                    command: "adb -s \(serial) wait-for-boot",
+                    exitCode: 1,
+                    stderr: "Emulator process exited before boot completed"
+                )
+            }
             let boot = try? await runADB(["-s", serial, "shell", "getprop", "sys.boot_completed"], timeout: 10)
                 .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            try Task.checkCancellation()
             let pm = try? await runADB(["-s", serial, "shell", "pm", "path", "android"], timeout: 10)
                 .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             if boot == "1", let pm, !pm.isEmpty { return }
+            if let isProcessAlive, !(await isProcessAlive()) {
+                throw NexusDroidError.commandFailed(
+                    command: "adb -s \(serial) wait-for-boot",
+                    exitCode: 1,
+                    stderr: "Emulator process exited before boot completed"
+                )
+            }
             try await Task.sleep(for: .milliseconds(500))
         }
         throw NexusDroidError.processTimedOut(command: "adb -s \(serial) wait-for-boot", seconds: timeout)

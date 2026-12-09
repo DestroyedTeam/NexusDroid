@@ -267,7 +267,12 @@ struct InstanceDetailView: View {
                                 NexusActionButton(s.actionStop, systemImage: "stop.fill", variant: .subtleWarning, size: .compact) {
                                     Task { await viewModel.stopInstance(instance) }
                                 }
-                                .disabled(isBusy)
+                                .disabled(isBusy || instance.isProtected)
+                            } else if instance.state == .booting {
+                                NexusActionButton(s.actionStop, systemImage: "stop.fill", variant: .subtleWarning, size: .compact) {
+                                    Task { await viewModel.stopInstance(instance) }
+                                }
+                                .disabled(instance.isProtected)
                             } else {
                                 NexusActionButton(s.actionStart, systemImage: "play.fill", variant: .primary, size: .compact) {
                                     Task { await viewModel.startInstance(instance, coldBoot: false) }

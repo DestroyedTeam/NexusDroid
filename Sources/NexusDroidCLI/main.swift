@@ -854,10 +854,13 @@ enum CLI {
             let muMuKey = args.option(["--import-mumu"])
             let imei = args.option(["--imei"])
             let localeRaw = args.option(["--locale"])
-            let allowCustomLocale = args.flag("--allow-custom-locale")
-
-            if let localeRaw, !["en-US", "zh-CN"].contains(localeRaw), !allowCustomLocale {
-                throw CLIError.usage("Non-default locale '\(localeRaw)' requires --allow-custom-locale.")
+            if let localeRaw {
+                let norm = localeRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .replacingOccurrences(of: "_", with: "-")
+                guard ["en", "en-us", "zh", "zh-cn", "zh-hans"].contains(norm) else {
+                    throw CLIError.usage("Display text language is strictly limited to 'en-US' or 'zh-CN' (got '\(localeRaw)').")
+                }
             }
 
             try args.ensureEmpty("identity apply")
@@ -906,10 +909,10 @@ enum CLI {
             }
 
             var effective = final
-            effective.allowNonDefaultLocale = allowCustomLocale
+            effective.allowNonDefaultLocale = false
             effective.locale = DeviceIdentity.normalizedDisplayLocale(
                 localeRaw ?? effective.locale,
-                allowNonDefault: allowCustomLocale
+                allowNonDefault: false
             )
 
             try await service.applyIdentity(avdName: name, identity: effective)
