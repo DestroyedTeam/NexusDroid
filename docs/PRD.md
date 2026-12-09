@@ -372,21 +372,25 @@ Nexus Droid 完整继承 [`nexus-menu-bar`](file:///Users/vincentadamnemessis/.t
 
 ---
 
-### FR-12：右侧工具栏/面板不可用根因与原生停靠式设备控制侧栏 (`P0/P1`)
+### FR-12：已启动模拟器窗口右侧 Qt 窄工具栏失效根因与每 PID 贴边伴随控制条 (`P0/P1`)
 
-#### 1. 双重失效面实勘根因结论
-1. **Android Emulator (QEMU/Qt) 内置右侧悬浮工具条失效根因**：
-   - 官方模拟器自带右侧竖条是独立无边框 `Qt::Tool` 悬浮窗；在本机实勘的 `AVD_*.avd/emulator-user.ini`（`window.scale = -1.000000` + `showDeviceFrame=no`）与 Apple Silicon macOS (Tahoe/Sequoia) Retina 缩放、Stage Manager/Spaces 切换、触控板滚轮事件及 MoltenVK 帧竞争下，极易出现点击穿透、坐标错位或按钮无响应；
-   - 点击 `...` 扩展控制会拉起多个重型 `QtWebEngineProcess` Chromium 渲染子进程（本机实勘单实例即伴生 3 个 `QtWebEngineProcess`）加载地图，在代理环境下频繁卡死 Qt 主事件循环；后台失焦时 macOS App Nap 进一步节流 QEMU UI 线程。
-2. **Nexus Droid App 原有右侧详情面板缺陷根因**：
-   - 完全缺失手机基础硬件控制键（返回、主页、多任务、电源、音量、旋转、录屏）；
-   - 状态同步滞后（见 `FR-16`）与 `.task(id: instance.name)` 刷新缺失导致大量按钮错误处于禁用态或无响应态。
+> **目标窗口纠偏铁律**：本需求针对的核心对象是 **已启动的 Android 模拟器窗口本体（`qemu-system-aarch64`）右边缘附着的那条极窄竖向工具栏**（绝非 Nexus Droid 主控台内部面板）。所有硬件按键、快捷动作、物理键盘与快捷键都必须**在当前打开且聚焦的模拟器窗口本体上直接生效**，多开时按前台 QEMU PID 独立路由，严禁要求用户切回 Nexus Droid 主控台操作；验收截图亦必须**直接截取运行中的真实模拟器窗口本体与贴边伴随条**。
 
-#### 2. 原生停靠/悬浮式设备控制侧栏 (`DockedControlRail`) 产品规格
-彻底替代不稳定的 QEMU Qt 右侧工具条，由 Nexus Droid 原生提供一块 `44pt` 宽 Tahoe Liquid Glass 竖向控制栏（AppKit `.nonactivatingPanel`，点击操作**不抢夺模拟器键盘焦点**）：
-- **双模式自适应定位（零强依赖辅助功能）**：
-  - **磁吸停靠模式（已授辅助功能权限时默认启用）**：自动吸附在当前活跃/聚焦的模拟器窗口右边缘（间距 `8pt`），随模拟器移动、缩放、切换聚焦自动跟随，当模拟器与 Nexus Droid 均退居后台时自动隐身；
-  - **独立悬浮 HUD 模式（未授辅助功能权限时的零 TCC 降级）**：支持用户自由拖拽并记忆屏幕坐标，同时在 Control Center 详情页顶栏内嵌同源精简控制条，确保 100% 随时可用。
+#### 1. 实机 WindowServer 与 Qt 6.5.3 根因取证（含 Qt 级修复可行性结论）
+对本机实跑的 `AVD_KR_Seoul` (`PID 66531`) 与 `AVD_UK_Bristol` (`PID 4218`) 执行 `CGWindowListCopyWindowInfo` 与二进制符号实勘：
+- **WindowServer 实景结构**：每个模拟器进程同时创建两个 `layer=0` 窗口——主显示窗（`name='Android Emulator - AVD_*:port'`, `360×828`）与独立无边框右侧窄工具栏 `ToolWindow`（`name=''`, **`54×506`**, 紧贴 `X = mainWindow.maxX, Y = mainWindow.minY + 28`）；
+- **为何在 macOS 上频繁不可点击/失效**：
+  1. **Qt `6.5.3` (`libQt6CoreAndroidEmu.6.5.3.dylib`) 在 macOS 26/27 (Tahoe) 的 `QCocoaWindow` 缺陷**：`qemu-system-aarch64` 是无 Bundle ID（`bundle=nil`）的裸 Mach-O 进程，其独立无边框 `Qt::Tool` 窄窗在失焦点击、Retina 自动缩放（`window.scale = -1.000000`）及 Spaces/Stage Manager 切换时，Cocoa QPA 极易吞噬首击激活事件或发生 Hit-Test 坐标偏移，导致按钮完全点不动；
+  2. **`QtWebEngineProcess` 事件循环阻塞与 App Nap**：点击 `...` 扩展控制伴生 3 个重型 Chromium `QtWebEngineProcess` 子进程加载地图，在代理环境下易阻塞 Qt 主循环，且后台 App Nap 会节流 UI 事件泵；
+  3. **启动参数/Qt 级修复评估结论**：经核验二进制与 AOSP 源码，官方 `emulator` **不存在任何 CLI 参数或 `advancedFeatures.ini` 开关**可在窗口模式下隐藏或替换 `ToolWindow`（`-qt-hide-window` 会隐藏整个模拟器窗口）；轻微缩放窗口或切软件渲染仅能临时刷新，无法根治，且 Qt 原生条本身缺失 APK 拖拽、中文直输、ADB 终端、出口核验与无损录屏。**结论：放弃修补 Qt 6.5.3 窄条，改由 Nexus Droid 原生伴随控制条按 PID 原地无缝替代。**
+
+#### 2. 每 PID 独立贴边原生伴随控制条 (`Per-PID Emulator Companion Rail`) 产品规格
+为**每一台已启动的模拟器窗口本体**按 `pid_t` 独立挂载一条原生 Tahoe Liquid Glass `.nonactivatingPanel` 竖向伴随控制条（点击任意按钮**绝不抢夺该模拟器窗口的输入焦点**，多开 2–4 台各自独立贴边、互不串控）：
+- **无缝原地覆盖替换（默认推荐）**：精准对齐并覆盖原版故障 `54×506` Qt `ToolWindow` 槽位（`X = mainWindow.maxX`, `Y = mainWindow.minY + 28`, `Width = 54~56pt`, `Height ≥ 506pt`），使 `[模拟器屏幕 360pt][Nexus Droid 原生侧栏 54pt]` 浑然一体，杜绝难看的双侧边栏堆叠（同时在设置中保留「并排停靠（保留原版 Qt 条）」备选）；
+- **零 TCC 贴边 + AX 60fps 丝滑跟随**：
+  - 未授辅助功能权限时，即可通过公开 `CGWindowListCopyWindowInfo` 自动贴边跟随（200ms 轻量追踪）并支持自由拖拽备选；
+  - 授予辅助功能权限后，自动升级为每 PID `AXObserver` 实时 60fps 零延迟贴边跟随（移动/缩放/前置/最小化即时联动）；
+- **智能 Z-Order 与遮挡隐身**：基于 `CGWindowList` 遮挡检测，对应模拟器窗口被其他应用遮挡、最小化、隐藏 (`Cmd+H`) 或切至其他桌面 Space 时，该 PID 伴随条自动隐身，绝不突兀浮在其他工作软件之上。
 - **14 项全量设备操作清单**（底层全部走持久 HTTP/2 gRPC `EmulatorController` + ADB 降级，彻底摆脱 Qt UI）：
 
 | 分组 | 控制项 | 交互与行为规格 |
@@ -418,16 +422,13 @@ Nexus Droid 完整继承 [`nexus-menu-bar`](file:///Users/vincentadamnemessis/.t
    - 新建与更新受管 AVD 时强制写入 `hw.keyboard = yes`、`hw.keyboard.charmap = qwerty2`、`hw.keyboard.lid = yes`；
    - 对已存在的受管旧 AVD（若检测到 `hw.keyboard=no`），在概览卡片提示并支持一键修复启用（下次启动生效）；
    - 提供「连接物理键盘时仍显示屏幕软键盘」开关（写入 `settings put secure show_ime_with_hard_keyboard 1/0`），兼顾习惯直接在机内用 Gboard 拼音输入的用户。
-2. **Layer B — macOS `Cmd+C/V/X/A/Z` 智能映射（显式授权可选，P1）**：
-   - **应用内无权限依赖**：在 Nexus Droid 中控台与控制栏内部，完全沿用 macOS 原生响应链处理 `Cmd+C/V/X/A/Z`；
-   - **模拟器窗口聚焦时（需辅助功能权限，默认关闭并可一键开启）**：
-     - 严格仅当前台进程 PID 命中 Nexus Droid 纳管的活跃模拟器进程时才生效，**绝不干预任何其他 macOS 应用**；
-     - 严格仅重映射 **5 组编辑快捷键**：`Cmd+C`→`Ctrl+C`、`Cmd+X`→`Ctrl+X`、`Cmd+A`→`Ctrl+A`、`Cmd+Z` / `Cmd+Shift+Z`→`Ctrl+Z` / `Ctrl+Shift+Z`、以及 **`Cmd+V` 混合 UTF-8 安全粘贴**（先经 `ClipboardPrivacyFilter` 过滤并原子推送 Mac UTF-8 剪贴板至 Guest，确认成功后注入 `Ctrl+V`，解决中文粘贴失效且阻断密码管理器敏感内容泄露）；
-     - **零误触防线**：严禁拦截任何 macOS 系统/窗口级快捷键（`Cmd+Q/W/H/M/Tab/Space/\`/,`、系统截屏 `Cmd+Shift+3/4/5` 等）；
-     - **优雅降级**：若用户未授予辅助功能权限，给出清晰状态说明与直达「系统设置 → 隐私与安全性 → 辅助功能」入口，同时 `hw.keyboard=yes` + `Ctrl+V` + 剪贴板自动同步 + 控制栏一键粘贴均 100% 可用。
-3. **Layer C — 宿主机中文输入法直输条 (`CJK Quick Input Bar`, 零 TCC, P1)**：
-   - 点击控制栏 `文/A` 或快捷键 `Cmd+Shift+I` 呼出极简悬浮输入框（完整支持 macOS 原生拼音 / 搜狗 / 鼠须管 Rime / 微信输入法选词），按 `Enter` 自动以 UTF-8 剪贴板 + `Ctrl+V`（或 `ADBKeyboard` `ADB_INPUT_B64` 兜底）将完整中文句子注入当前 Android 焦点输入框并立即归还焦点给模拟器窗口。
-
+2. **Layer B — 前台聚焦模拟器窗口默认直通 `Cmd+C/V/X/A/Z`（按前台 QEMU PID 路由，P1）**：
+   - **默认即用、免切回主控台**：用户打开任意模拟器窗口并聚焦其中时，无需切回 Nexus Droid 主控台；只要系统已授予辅助功能权限，**快捷键直通默认自动开启**（若尚未授权，在伴随控制条顶部给出一次轻量引导直达「系统设置 → 辅助功能」，授权后毫秒级热激活，无需重启 App）；
+   - **多开按前台 QEMU PID 精准路由**：同时打开 `AVD_KR_Seoul` (`PID A`) 与 `AVD_UK_Bristol` (`PID B`) 时，点击哪台模拟器窗口，所有快捷键、剪贴板推送与中文直输即自动路由至该前台 PID 对应的唯一 AVD（绝不串台、绝不干预任何非模拟器 macOS 应用）；
+   - **仅重映射 5 组编辑快捷键**：`Cmd+C`→`Ctrl+C`、`Cmd+X`→`Ctrl+X`、`Cmd+A`→`Ctrl+A`、`Cmd+Z` / `Cmd+Shift+Z`→`Ctrl+Z` / `Ctrl+Shift+Z`、以及 **`Cmd+V` 混合 UTF-8 安全粘贴**（先经 `ClipboardPrivacyFilter` 过滤并原子推送 Mac UTF-8 剪贴板至该前台 PID 的 gRPC 端点，确认 ACK 后向该 PID 注入 `Ctrl+V`）；
+   - **零误触防线与优雅降级**：严禁拦截 `Cmd+Q/W/H/M/Tab/Space/`、`Cmd+Shift+3/4/5` 等任何系统快捷键；未授权辅助功能时平稳降级（`hw.keyboard=yes` + `Ctrl+V` + 剪贴板自动同步 + 伴随条一键粘贴 100% 可用）。
+3. **Layer C — 贴附当前模拟器窗口底部的中文输入法直输条 (`CJK Quick Input Bar`, 零 TCC, P1)**：
+   - 在当前聚焦的模拟器窗口按 `Cmd+Shift+I` 或点该窗口伴随控制条 `文/A`，直接在**该模拟器窗口底部居中**弹出极简原生输入框（完整支持 macOS 拼音 / 搜狗 / 鼠须管 Rime / 微信输入法），按 `Enter` 自动以 UTF-8 注入当前前台模拟器 PID 并立即归还窗口焦点。
 ---
 
 ### FR-14：系统显示语言默认仅中/英文策略（与地区伪装彻底解耦）(`P0`)
@@ -507,5 +508,5 @@ Nexus Droid 完整继承 [`nexus-menu-bar`](file:///Users/vincentadamnemessis/.t
 | 里程碑 | 聚焦范围 | 对应需求 | 量化验收标准（供主开发自测与终审官核验） |
 |---|---|---|---|
 | **v1.1-A（P0 稳定性与核心纠偏）** | 4 信号事件驱动状态机 + `hw.keyboard=yes` + 中/英文系统语言解耦 + 右侧面板 6 项缺陷修复 | `FR-16`, `FR-13 (Layer A)`, `FR-14`, `FR-11 (缺陷修复)` | ① 外部关闭模拟器 ≤ 500ms 收敛至 `stopped` 且零残留缓存；② ADB 重启测试下在线实例不闪断；③ 新建及迁移后 `AVD_KR_Seoul` 满足 `hw.keyboard=yes` 且系统界面保持 `en-US`（时区仍 `Asia/Seoul`、GPS 仍首尔）；④ 窄窗 `920×620` 无裁切、无切换 AVD `@State` 串台、无死复选框 |
-| **v1.1-B（控制侧栏与手动代理）** | 原生 `DockedControlRail`（14 项全量动作 + 持久 `libcurl` HTTP/2 gRPC）+ 手动自定义代理（Clash TUN + Keychain）+ 零 TCC `CJK Quick Input Bar` | `FR-12`, `FR-13 (Layer C)`, `FR-15` | ① 14 项侧栏动作在实机 `AVD_KR_Seoul` 逐项验证通过（含录屏 MP4 可正常播放、旋转实时生效、拖拽 APK 安装成功）；② `sendKey` 单次延迟 < 25ms 且 0 个 `/usr/bin/curl` 子进程派发；③ 手动 SOCKS5 代理经 CMFA 生效、出口核验通过、`workspace.json`/日志零明文 IP/密码、Keychain 删实例同步清理；④ 零 TCC 下 `CJK Quick Input Bar` 可向 Android 输入复杂中英混排文本 |
+| **v1.1-B（每 PID 贴边控制条与手动代理）** | 每 PID 独立原生 `.nonactivatingPanel` 伴随控制条（原地覆盖 `54×506` Qt 窄条 + 14 项动作 + 持久 `libcurl` HTTP/2 gRPC）+ 手动自定义代理（Clash TUN + Keychain）+ 零 TCC `CJK Quick Input Bar` | `FR-12`, `FR-13 (Layer C)`, `FR-15` | ① **直接截取运行中的真实 `AVD_KR_Seoul` + `AVD_UK_Bristol` 双模拟器窗口本体**，证实各自独立贴边覆盖原版 Qt 窄条、移动/缩放/遮挡同步准确且点击不抢焦点；② 14 项侧栏动作直接作用于目标模拟器窗口逐项验证通过（含 MP4 录屏可播、旋转即时生效、拖拽 APK 安装）；③ `sendKey` < 25ms 且 0 `/usr/bin/curl` fork；④ 手动 SOCKS5 经 CMFA 生效且 Keychain 零明文落盘 |
 | **v1.2 / v2.0（Parallels 级中控台、快捷键与 Nexus Paste 互通）** | Parallels 风格中控台（悬停快捷条、右键全量菜单、微缩略图、磁吸停靠追踪）+ 显式授权 `Cmd+C/V/X/A/Z` 智能映射 + **Nexus Paste (0.3.x) 跨产品多模态剪贴板互通桥** | `FR-11`, `FR-13 (Layer B)`, `FR-17` | ① 悬停与右键菜单覆盖全部生命周期与快照动作；② 开启辅助功能权限后，在模拟器聚焦下 `Cmd+C/V/X/A/Z` 全通（含中文 UTF-8 `Cmd+V` 粘贴与密码管理器 `ConcealedType` 阻断），同时 `Cmd+Q/W/Tab/Space` 零误拦截；③ 关闭辅助功能权限时优雅降级零崩溃；④ 经 UIOS Light/Dark/High Contrast 双语截图复核与终审官 `PASS` |

@@ -106,6 +106,17 @@ final class DroidViewModel {
     // Clipboard Single-Target Sync & Mac Shortcut Bridge
     var clipboardSyncTargetAVD: String? = nil
     var macShortcutBridgeEnabled: Bool = false
+    var macShortcutBridgePreferred: Bool = true {
+        didSet {
+            UserDefaults.standard.set(macShortcutBridgePreferred, forKey: Self.shortcutBridgePrefKey)
+        }
+    }
+    var emulatorCompanionDockEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(emulatorCompanionDockEnabled, forKey: Self.companionDockStorageKey)
+            companionDockManager?.isEnabled = emulatorCompanionDockEnabled
+        }
+    }
     var accessibilityNotice: String? = nil
     var quickInputFocusTrigger: UUID = UUID()
 
@@ -129,7 +140,16 @@ final class DroidViewModel {
     private static let rightRailStorageKey = "nexusDroid.showRightControlRail"
 
     @ObservationIgnored
+    private static let shortcutBridgePrefKey = "nexusDroid.macShortcutBridgePreferred"
+
+    @ObservationIgnored
+    private static let companionDockStorageKey = "nexusDroid.emulatorCompanionDockEnabled"
+
+    @ObservationIgnored
     let shortcutBridge = MacShortcutBridge()
+
+    @ObservationIgnored
+    private var companionDockManager: EmulatorCompanionDockManager? = nil
 
     @ObservationIgnored
     private var refreshInFlight: Bool = false
@@ -164,6 +184,16 @@ final class DroidViewModel {
             self.showRightControlRail = UserDefaults.standard.bool(forKey: Self.rightRailStorageKey)
         } else {
             self.showRightControlRail = true
+        }
+        if UserDefaults.standard.object(forKey: Self.shortcutBridgePrefKey) != nil {
+            self.macShortcutBridgePreferred = UserDefaults.standard.bool(forKey: Self.shortcutBridgePrefKey)
+        } else {
+            self.macShortcutBridgePreferred = true
+        }
+        if UserDefaults.standard.object(forKey: Self.companionDockStorageKey) != nil {
+            self.emulatorCompanionDockEnabled = UserDefaults.standard.bool(forKey: Self.companionDockStorageKey)
+        } else {
+            self.emulatorCompanionDockEnabled = true
         }
         self.shortcutBridge.onShortcut = { [weak self] avdName, shortcut in
             guard let self else { return }
@@ -266,6 +296,17 @@ final class DroidViewModel {
     // MARK: - Polling & Initial Bootstrap
 
     func startPolling() {
+        if companionDockManager == nil {
+            let manager = EmulatorCompanionDockManager(viewModel: self, localization: LocalizationStore.shared)
+            manager.isEnabled = emulatorCompanionDockEnabled
+            manager.startTracking()
+            companionDockManager = manager
+        }
+        if macShortcutBridgePreferred {
+            let started = shortcutBridge.start(promptForAccessibility: false)
+            macShortcutBridgeEnabled = started
+            accessibilityNotice = started ? nil : shortcutBridge.accessibilityWarning
+        }
         guard pollingTask == nil else { return }
         pollingTask = Task { [weak self] in
             guard let self else { return }
@@ -281,6 +322,8 @@ final class DroidViewModel {
     func stopPolling() {
         pollingTask?.cancel()
         pollingTask = nil
+        companionDockManager?.stopTracking()
+        companionDockManager = nil
     }
 
     func refreshAll() async {
@@ -350,6 +393,16 @@ final class DroidViewModel {
                 }
             }
             shortcutBridge.updateRunningEmulators(pidToAVD: pidMap, runningManagedAVDs: runningManaged)
+
+            // Auto-activate MacShortcutBridge the instant Accessibility permission is granted
+            if macShortcutBridgePreferred && !shortcutBridge.isEnabled && MacShortcutBridge.isAccessibilityTrusted(prompt: false) {
+                let started = shortcutBridge.start(promptForAccessibility: false)
+                macShortcutBridgeEnabled = started
+                if started {
+                    accessibilityNotice = nil
+                }
+            }
+            companionDockManager?.syncNow()
 
             if let selected = selectedInstanceName, !merged.contains(where: { $0.name == selected }) {
                 self.selectedInstanceName = merged.first?.name
@@ -1228,7 +1281,22 @@ final class DroidViewModel {
 
     // MARK: - Right Control Rail, Hardware Keys, UTF-8 Input & Mac Shortcut Bridge
 
+    func setMacShortcutBridge(enabled: Bool, promptForAccessibility: Bool = false) {
+        setMacShortcutBridgeEnabled(enabled, promptForAccessibility: promptForAccessibility)
+    }
+
+    func setEmulatorCompanionDock(enabled: Bool) {
+        emulatorCompanionDockEnabled = enabled
+        showToast(
+            enabled
+                ? L10n.tr("已开启模拟器右侧贴边控制栏（自动跟随每个运行中模拟器）", "Floating Emulator Right-Edge Dock enabled")
+                : L10n.tr("已隐藏模拟器右侧贴边控制栏", "Floating Emulator Right-Edge Dock hidden"),
+            kind: .info
+        )
+    }
+
     func setMacShortcutBridgeEnabled(_ enabled: Bool, promptForAccessibility: Bool = false) {
+        macShortcutBridgePreferred = enabled
         if enabled {
             let started = shortcutBridge.start(promptForAccessibility: promptForAccessibility)
             macShortcutBridgeEnabled = started

@@ -552,13 +552,33 @@ sequenceDiagram
 
 ---
 
-### 10.2 原生停靠式设备控制栏 (`DockedControlRailController`) 与前端重构
+### 10.2 每 PID 贴边伴随控制条 (`PerPIDCompanionRailManager`) 与窗口本体直接交互架构
 
-#### 1. 悬浮/停靠面板生命周期与磁吸追踪架构
-- **窗口基元**：独立 `NSPanel` 子类 `DeviceControlRailPanel`（`styleMask: [.borderless, .nonactivatingPanel]`、`level: .floating`、`collectionBehavior: [.moveToActiveSpace, .fullScreenAuxiliary]`、`isFloatingPanel = true`、`hidesOnDeactivate = false`），内部宿主 SwiftUI `DockedControlRailView`（`VisualEffectBackground(.hudWindow)` + `44pt` 宽度 Tahoe 液态玻璃圆角胶囊）。
-- **双模式定位控制器 (`EmulatorWindowTracker`)**：
-  - **磁吸模式 (`AXIsProcessTrusted() == true`)**：按活跃运行实例 PID 查询 `CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])` 获取 QEMU 主显示窗口（过滤掉宽高 < 100pt 的辅助/Qt 细条子窗！），并挂接 `AXObserver` 监听 `kAXMovedNotification`、`kAXResizedNotification`、`kAXApplicationActivatedNotification`、`kAXApplicationDeactivatedNotification`；将控制栏定位至 `x = min(screen.visibleFrame.maxX - 52, emuFrame.maxX + 8)`（右缘空间不足时自动翻转吸附左侧 `emuFrame.minX - 52`）。
-  - **零 TCC 悬浮模式 (`AXIsProcessTrusted() == false`)**：允许拖拽移动并按显示器 ID 持久化锚点，并在 Control Center 详情页 Header 下方内嵌同源精简硬件动作栏，彻底消除对辅助功能权限的硬依赖。
+#### 1. 本机实勘 QEMU/Qt `ToolWindow` 窗口几何与失效定位
+对实跑的 Android Emulator `36.6.11.0`（内嵌 **`Qt 6.5.3` / `libQt6CoreAndroidEmu.6.5.3.dylib`**，进程 `bundle=nil`）执行 `CGWindowListCopyWindowInfo` 取证结果：
+
+| 实例 / PID | 主显示窗 (`CGWindow`) | 故障右侧窄工具条 (`Qt ToolWindow`) | 精确几何关系 |
+|---|---|---|---|
+| `AVD_KR_Seoul` (`PID 66531`) | `WID=2571` · `Android Emulator - AVD_KR_Seoul:5554` · `360×828 @ (503, 165)` | `WID=2572` · `name=""` · **`54×506 @ (863, 193)`** | `tool.X == main.maxX` (`503+360=863`)，`tool.Y == main.minY + 28` |
+| `AVD_UK_Bristol` (`PID 4218`) | `WID=2932` · `Android Emulator - AVD_UK_Bristol:5558` · `360×828 @ (100, 100)` | `WID=2933` · `name=""` · **`54×506 @ (460, 128)`** | `tool.X == main.maxX` (`100+360=460`)，`tool.Y == main.minY + 28` |
+
+- **Qt 级不可修补结论**：官方 `emulator` 无隐藏 `ToolWindow` 的 CLI/INI 开关；Qt `6.5.3` `QCocoaWindow` 在无 Bundle ID 进程 + macOS 27.3 + `window.scale = -1.000000` 下的 `Qt::Tool` 点击吞噬与 `QtWebEngineProcess` 卡顿属上游框架缺陷。因此采用 **每 PID 独立原生 `.nonactivatingPanel` 原地覆盖替换**。
+
+#### 2. `PerPIDCompanionRailManager` 多开独立贴边与智能 Z-Order 架构
+- **一机一实例会话池**：维护 `[pid_t: EmulatorCompanionRailSession]`，随 `InstanceStateReconcilerActor` 发现运行中的 QEMU PID 自动创建、随 `kqueue NOTE_EXIT` 毫秒级销毁，确保多开 2–4 台模拟器各自拥有独立贴边条，点击 `AVD_KR_Seoul` 侧栏只控 `PID 66531`、点击 `AVD_UK_Bristol` 侧栏只控 `PID 4218`。
+- **窗口识别与坐标转换铁律**：
+  - 主显示窗判定：`ownerPID == pid` && `layer == 0` && `isOnscreen == true` && `(name.hasPrefix("Android Emulator - ") || (width >= 200 && height >= 300))`；
+  - 故障 `Qt ToolWindow` 槽位判定：`ownerPID == pid` && `name.isEmpty` && `width in 40...72` && `height >= 300` && `abs(tool.minX - main.maxX) <= 12`；
+  - **多屏坐标系防坑**：CoreGraphics（左上角原点）转 AppKit（左下角原点）**必须**以主屏幕 **`NSScreen.screens.first!.frame.height`** 为基准（严禁使用随焦点变化的 `NSScreen.main`！）：`appKitY = primaryHeight - cgRect.origin.y - cgRect.height`；
+  - **原地覆盖替换几何（默认）**：`panelFrame = CGRect(x: toolRect.minX, y: appKitTop - panelHeight, width: max(54, toolRect.width), height: max(506, toolRect.height))`（屏幕右缘不足时自动贴附 `mainWindow.minX - 56`；「并排模式」贴附 `toolRect.maxX + 6`）。
+- **不抢焦点与防遮挡 Z-Order 状态机**：
+  - `EmulatorCompanionRailPanel`：`styleMask: [.borderless, .nonactivatingPanel]`、`canBecomeKey = false`（仅在打开 GPS/快照/中文输入 Popover 时临时允许 key）、`canBecomeMain = false`，点击按钮直接调用绑定 PID 的 `EmulatorGRPCClient` / `ADBController`，**绝不触发 `NSApp.activate` 抢走模拟器窗口焦点**；
+  - **遮挡自动隐身**：通过 `CGWindowListCopyWindowInfo([.optionOnScreenAboveWindow], mainWindowID)` 判定目标模拟器窗口是否被其他进程的大窗口遮盖（或最小化/`isHidden`/位于非当前 Space）；
+    - 当 `frontmostPID == pid`（该模拟器前台聚焦）：`panel.level = .floating`，`orderFront(nil)` 牢牢覆盖在 `ToolWindow` 之上；
+    - 当该模拟器虽非前台但**未被遮挡**且可见（如双开并排办公）：保留可见贴边；一旦被其他应用窗口覆盖区域 ≥ 30%、最小化或隐藏，立即 `panel.orderOut(nil)` 避免漂浮遮挡无关软件；
+- **双级追踪引擎（零 TCC 即可贴边，授 AX 升 60fps）**：
+  - **Tier 0（零 TCC 可用）**：只要模拟器窗口在屏，利用公开 `CGWindowListCopyWindowInfo` 以 `150ms` 轻量节拍追踪各 PID 窗口 `bounds` 与遮挡状态（无需辅助功能权限即可完成精准贴边！）；
+  - **Tier 1（`AXIsProcessTrusted() == true` 自动升级）**：为每个 QEMU PID 注册 `AXObserver`（监听 `kAXMovedNotification` / `kAXResizedNotification` / `kAXWindowMiniaturizedNotification` / `kAXWindowDeminiaturizedNotification`）实现 60fps 零延迟贴边同步。
 
 #### 2. 现有右侧详情面板 6 处源码缺陷的定向修复设计
 1. **统一状态派生与复合视图身份**：
@@ -582,7 +602,12 @@ sequenceDiagram
   ```
 - 启动前检查受管实例 `config.ini`，若发现历史遗留的 `hw.keyboard = no`，在 UI 显示非侵入式修复徽章并支持 CLI `nexus-droid hardware repair-keyboard <avd>`（受保护外部 AVD 严禁自动改写）。
 
-#### 2. `ShortcutBridgeEngine`（精准 PID 范围 `CGEventTap` + `Cmd+V` 混合 UTF-8 粘贴）
+#### 2. `ForegroundEmulatorResolver` + `ShortcutBridgeEngine`（前台模拟器窗口直接默认生效）
+
+- **多开前台 PID 实时路由 (`ForegroundEmulatorResolver`)**：监听 `NSWorkspace.didActivateApplicationNotification` / `didDeactivateApplicationNotification`，将 `frontmostApplication.processIdentifier` 实时映射至 `InstanceStateReconcilerActor` 中存活的 `(avdName, serial, grpcPort, grpcToken)`；多开场景下切换聚焦 `AVD_KR_Seoul` ↔ `AVD_UK_Bristol` 在 `< 5ms` 内完成目标切换，用户**无需切回 Nexus Droid 主控台**即可直接操作键盘、`Cmd+C/V/X/A/Z` 与中文直输。
+- **默认启用与零重启热激活**：当 `AXIsProcessTrusted() == true` 时，`ShortcutBridgeEngine` 默认处于激活态；若尚未授权，用户在伴随条点击引导前往系统设置授权后，1 秒节拍探测权限就绪并自动启动 `CGEventTap` 与 `AXObserver`，无需重启 App。
+
+#### 3. `Cmd+C/V/X/A/Z` 混合 UTF-8 粘贴管线与防误触守卫
 
 ```mermaid
 sequenceDiagram
@@ -813,3 +838,5 @@ sequenceDiagram
 #### 4. 增量 ADR 与终审红线补充
 - **ADR-012（跨产品互通解耦）**：采用同 UID 本地 Unix Socket (`interop.sock`) + `NSPasteboard` 双命名空间标记，而非直接耦合 JVM/Rust/Swift 运行时库，使 **Nexus Paste (Kotlin/Rust)** 与 **Nexus Droid (Swift 6)** 可独立发版、优雅降级且无缝过渡至 `Nexus Paste` 品牌更名。
 - ❌ **红线 13（Nexus Paste 家族互通回归）**：在运行中的 Android Emulator (`qemu-system-aarch64`, `bundleIdentifier == nil`) 前台窗口呼出 Nexus Paste 执行粘贴后，若面板未自动收起、误粘贴到背后其他应用、触发 Mac↔Android 剪贴板死循环，或图片/文件投递存在路径穿越/越权安装受保护外部 AVD，一律判定不通过。
+
+- ❌ **红线 14（目标模拟器窗口直控与实景取证缺失）**：仅在 Nexus Droid 主控台内实现控制按钮或仅截取主控台界面作为验收证据，未在运行中的真实 `qemu-system-aarch64` 模拟器窗口本体上验证每 PID 独立贴边覆盖控制条（移动/缩放/遮挡/不抢焦点）、以及多开按前台 QEMU PID 直接生效的物理键盘与 `Cmd+C/V/X/A/Z` 直通，一律判定不通过。

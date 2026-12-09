@@ -198,12 +198,19 @@ final class MacShortcutBridge {
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         let pid = app.processIdentifier
 
-        // Direct PID match against running managed AVD telemetry
+        // 1. Direct PID match against running managed AVD telemetry
         if let exactAVD = runningEmulatorPIDToAVD[pid] {
             return exactAVD
         }
 
-        // Fallback: check whether the frontmost process is qemu-system-aarch64 / qemu-system-*
+        // 2. Fallback: inspect the exact frontmost window title owned by this PID (`Android Emulator - <avdName>:<port>`)
+        //    so multi-AVD routing NEVER sends a shortcut to the wrong emulator even before the next poll tick!
+        if let avdFromTitle = Self.resolveAVDNameFromWindowTitle(forPID: pid),
+           runningEmulatorPIDToAVD.values.contains(avdFromTitle) || fallbackSingleRunningAVD == avdFromTitle {
+            return avdFromTitle
+        }
+
+        // 3. Single-instance fallback when exactly one managed qemu-system-* emulator is running
         let execName = app.executableURL?.lastPathComponent.lowercased() ?? ""
         let localized = app.localizedName?.lowercased() ?? ""
         let isQEMU = execName.contains("qemu-system") || localized.contains("qemu-system") || localized.contains("android emulator")
@@ -211,6 +218,23 @@ final class MacShortcutBridge {
             return single
         }
 
+        return nil
+    }
+
+    static func resolveAVDNameFromWindowTitle(forPID pid: pid_t) -> String? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? Int32, ownerPID == pid,
+                  let title = info[kCGWindowName as String] as? String,
+                  title.hasPrefix("Android Emulator - ") else { continue }
+            let rest = title.dropFirst("Android Emulator - ".count)
+            if let colon = rest.lastIndex(of: ":") {
+                return String(rest[..<colon])
+            }
+            return String(rest)
+        }
         return nil
     }
 }

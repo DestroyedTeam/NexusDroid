@@ -62,6 +62,10 @@ struct MainWindowView: View {
                         errorBannerView(errorText)
                     }
 
+                    if let axNotice = viewModel.accessibilityNotice, !viewModel.macShortcutBridgeEnabled {
+                        accessibilityNoticeStrip(axNotice)
+                    }
+
                     if let busyMessage = viewModel.busyMessage {
                         busyProgressStrip(busyMessage)
                     }
@@ -265,6 +269,17 @@ struct MainWindowView: View {
             }
             .help("\(s.doctorTitle) & \(s.settingsTitle)")
 
+            // Floating Companion Dock (Right Edge of Android Emulator Windows) Toggle
+            NexusIconButton(
+                systemImage: "macwindow.on.rectangle",
+                dimension: 26,
+                iconSize: 12,
+                isActive: viewModel.emulatorCompanionDockEnabled
+            ) {
+                viewModel.setEmulatorCompanionDock(enabled: !viewModel.emulatorCompanionDockEnabled)
+            }
+            .help(localization.tr("切换模拟器右侧贴边控制条（自动贴合每个运行中的模拟器窗口）", "Toggle Floating Companion Dock on each Android Emulator window"))
+
             // Right-Side Device Control Rail Toggle (ON by default)
             NexusIconButton(
                 systemImage: "sidebar.right",
@@ -299,6 +314,42 @@ struct MainWindowView: View {
     }
 
     // MARK: - Banners
+
+    private func accessibilityNoticeStrip(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "command.square.fill")
+                .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer()
+            NexusActionButton(
+                localization.tr("一键打开辅助功能设置", "Open Accessibility Settings"),
+                systemImage: "hand.raised.fill",
+                variant: .subtleWarning,
+                size: .mini
+            ) {
+                viewModel.setMacShortcutBridge(enabled: true, promptForAccessibility: true)
+                MacShortcutBridge.openAccessibilitySettings()
+            }
+            Button {
+                viewModel.accessibilityNotice = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+        }
+        .padding(.horizontal, NexusTokens.spaceMD)
+        .padding(.vertical, 7)
+        .background(NexusTokens.warning.opacity(colorScheme == .dark ? 0.18 : 0.11))
+        .overlay(alignment: .bottom) {
+            Divider().background(NexusTokens.warning.opacity(0.32))
+        }
+    }
 
     private func errorBannerView(_ text: String) -> some View {
         HStack(spacing: 8) {
