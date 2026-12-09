@@ -1,0 +1,990 @@
+import AppKit
+import NexusDroidCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct InstanceDetailView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    @Bindable var viewModel: DroidViewModel
+    let localization: LocalizationStore
+
+    @State private var showDeleteConfirm: Bool = false
+    @State private var showCloneAlert: Bool = false
+    @State private var cloneName: String = ""
+    @State private var showUnlockProtectionConfirm: Bool = false
+
+    private var s: DroidStrings { localization.strings }
+
+    var body: some View {
+        if let instance = viewModel.selectedInstance {
+            VStack(spacing: 0) {
+                instanceHeaderCard(instance)
+                    .padding(.horizontal, NexusTokens.spaceLG)
+                    .padding(.top, NexusTokens.spaceMD)
+                    .padding(.bottom, NexusTokens.spaceSM)
+
+                // Segmented 6-Tab Bar
+                HStack {
+                    NexusSegmentedControl(
+                        options: NexusDroidTab.allCases,
+                        selection: $viewModel.selectedTab,
+                        title: { tab in s.tabTitle(tab) }
+                    )
+                    Spacer()
+                }
+                .padding(.horizontal, NexusTokens.spaceLG)
+                .padding(.bottom, NexusTokens.spaceSM)
+
+                Divider().opacity(0.5)
+
+                // Active Tab Body
+                ScrollView {
+                    VStack(alignment: .leading, spacing: NexusTokens.spaceMD) {
+                        switch viewModel.selectedTab {
+                        case .overview:
+                            InstanceOverviewTab(
+                                instance: instance,
+                                viewModel: viewModel,
+                                localization: localization
+                            )
+                        case .hardware:
+                            InstanceHardwareTab(
+                                instance: instance,
+                                viewModel: viewModel,
+                                localization: localization
+                            )
+                        case .identity:
+                            IdentityTabView(
+                                instance: instance,
+                                viewModel: viewModel,
+                                localization: localization
+                            )
+                        case .rootModules:
+                            RootModulesTabView(
+                                instance: instance,
+                                viewModel: viewModel,
+                                localization: localization
+                            )
+                        case .networkIP:
+                            NetworkTabView(
+                                instance: instance,
+                                viewModel: viewModel,
+                                localization: localization
+                            )
+                        case .toolkitLogcat:
+                            ToolkitTabView(
+                                instance: instance,
+                                viewModel: viewModel,
+                                localization: localization
+                            )
+                        }
+                    }
+                    .padding(NexusTokens.spaceLG)
+                }
+            }
+            .alert(localization.tr("确认删除实例？", "Delete Instance?"), isPresented: $showDeleteConfirm) {
+                Button(s.actionCancel, role: .cancel) {}
+                Button(s.actionDelete, role: .destructive) {
+                    Task { await viewModel.deleteInstance(instance) }
+                }
+            } message: {
+                Text(localization.tr("将永久删除 \(instance.name) 及其虚拟磁盘，不可撤销。", "Permanently deletes \(instance.name) and its AVD disk images."))
+            }
+            .alert(localization.tr("克隆实例", "Clone Instance"), isPresented: $showCloneAlert) {
+                TextField(s.wizardNamePlaceholder, text: $cloneName)
+                Button(s.actionCancel, role: .cancel) {}
+                Button(s.actionClone) {
+                    let target = cloneName
+                    Task { await viewModel.cloneInstance(instance, newName: target) }
+                }
+            } message: {
+                Text(localization.tr("输入新实例名称（自动分配独立配置）", "Enter a name for the cloned AVD"))
+            }
+            .alert(
+                localization.tr("确认解锁受保护 AVD？", "Unlock Protected AVD?"),
+                isPresented: $showUnlockProtectionConfirm
+            ) {
+                Button(s.actionCancel, role: .cancel) {}
+                Button(localization.tr("确认解锁", "Unlock Protection"), role: .destructive) {
+                    Task { await viewModel.setProtection(avdName: instance.name, protected: false) }
+                }
+            } message: {
+                Text(
+                    localization.tr(
+                        "解锁「\(instance.name)」的只读保护后，将允许修改硬件配置、执行 Root、改机、抓包或删除该 AVD。完成维护后可随时一键重新锁定。",
+                        "Unlocking read-only protection on '\(instance.name)' allows modifying hardware, rooting, spoofing identity, packet capture, or deleting this AVD. You can re-lock protection at any time."
+                    )
+                )
+            }
+            .task(id: instance.name) {
+                if instance.state == .running {
+                    await viewModel.refreshSnapshots(for: instance, silent: true)
+                    await viewModel.inspectRootStatus(for: instance.name, hardware: instance.hardware, silent: true)
+                }
+            }
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.secondary.opacity(0.6))
+                Text(s.overviewNoSelection)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                NexusActionButton(s.sidebarNewInstance, systemImage: "plus", variant: .primary, size: .regular) {
+                    viewModel.showCreationWizard = true
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - Instance Header Card
+
+    private func instanceHeaderCard(_ instance: AVDInstance) -> some View {
+        let isRunning = instance.state == .running
+        let isBusy = viewModel.isBusy(instance.name)
+        let rootStatus = viewModel.resolvedRootStatus(for: instance)
+
+        return LiquidGlassCard(cornerRadius: NexusTokens.radiusPanel, padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    // Status dot + Name
+                    Circle()
+                        .fill(isRunning ? NexusTokens.live : NexusTokens.offline)
+                        .frame(width: 10, height: 10)
+                        .shadow(color: isRunning ? NexusTokens.live.opacity(0.65) : .clear, radius: 5)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            if let flag = viewModel.countryFlag(for: instance) {
+                                Text(flag).font(.system(size: 14))
+                            }
+                            Text(instance.name)
+                                .font(.system(size: 16, weight: .bold))
+                                .lineLimit(1)
+
+                            NexusBadgePill(
+                                text: s.stateTitle(instance.state),
+                                tint: isRunning ? NexusTokens.liveForeground(for: colorScheme) : NexusTokens.offline
+                            )
+
+                            if instance.isProtected {
+                                NexusBadgePill(
+                                    text: "🔒 \(s.sidebarProtected)",
+                                    tint: NexusTokens.warningForeground(for: colorScheme)
+                                )
+                            }
+
+                            if rootStatus.isRooted {
+                                NexusBadgePill(
+                                    text: rootStatus.magiskVersion.map { "Magisk \($0)" } ?? s.rootRooted,
+                                    systemImage: "shield.lefthalf.filled",
+                                    tint: NexusTokens.accentForeground(for: colorScheme)
+                                )
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Text("Android API \(instance.hardware.apiLevel) · \(instance.hardware.imageTag.displayName) · \(instance.hardware.abi)")
+                                .font(NexusTokens.monoCaption)
+                                .foregroundStyle(.secondary)
+                            if let serial = instance.adbSerial, isRunning {
+                                Text("· \(serial)")
+                                    .font(NexusTokens.monoCaption)
+                                    .foregroundStyle(NexusTokens.accentForeground(for: colorScheme))
+                            }
+                            if let tel = instance.telemetry, isRunning {
+                                Text(String(format: "· %.2f GB RSS · %.1f%% CPU", tel.rssMB / 1024.0, tel.cpuPercent))
+                                    .font(NexusTokens.monoCaption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+
+                    Spacer()
+
+                    // Primary Instance Controls
+                    HStack(spacing: 6) {
+                        if isRunning {
+                            NexusChipToggle(
+                                title: localization.tr("剪贴板同步", "Clip Sync"),
+                                activeIcon: "doc.on.clipboard.fill",
+                                inactiveIcon: "doc.on.clipboard",
+                                isOn: viewModel.clipboardSyncTargetAVD == instance.name
+                            ) {
+                                viewModel.toggleClipboardSync(for: instance)
+                            }
+
+                            NexusActionButton(s.actionRestart, systemImage: "arrow.triangle.2.circlepath", variant: .secondary, size: .compact) {
+                                Task { await viewModel.restartInstance(instance, coldBoot: false) }
+                            }
+                            .disabled(isBusy)
+
+                            NexusActionButton(s.actionStop, systemImage: "stop.fill", variant: .subtleWarning, size: .compact) {
+                                Task { await viewModel.stopInstance(instance) }
+                            }
+                            .disabled(isBusy)
+                        } else {
+                            NexusActionButton(s.actionStart, systemImage: "play.fill", variant: .primary, size: .compact) {
+                                Task { await viewModel.startInstance(instance, coldBoot: false) }
+                            }
+                            .disabled(isBusy)
+
+                            NexusActionButton(localization.tr("冷启动", "Cold Boot"), systemImage: "snowflake", variant: .secondary, size: .compact) {
+                                Task { await viewModel.startInstance(instance, coldBoot: true) }
+                            }
+                            .disabled(isBusy)
+                        }
+
+                        Menu {
+                            Button(s.toolkitADBTerminal) {
+                                viewModel.openADBTerminal(for: instance)
+                            }
+                            Button(s.actionClone) {
+                                cloneName = "\(instance.name)_Copy"
+                                showCloneAlert = true
+                            }
+                            Button(s.actionRevealInFinder) {
+                                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: instance.avdDirectoryPath)
+                            }
+                            Divider()
+                            if instance.isProtected {
+                                Button(localization.tr("管理保护（解锁…）", "Manage Protection (Unlock…)")) {
+                                    showUnlockProtectionConfirm = true
+                                }
+                            } else {
+                                Button(localization.tr("锁定只读保护", "Lock Protection")) {
+                                    Task { await viewModel.setProtection(avdName: instance.name, protected: true) }
+                                }
+                            }
+                            Divider()
+                            Button(s.actionDelete, role: .destructive) {
+                                showDeleteConfirm = true
+                            }
+                            .disabled(instance.isProtected)
+                        } label: {
+                            NexusIconButton(systemImage: "ellipsis", dimension: 26, iconSize: 12) {}
+                                .allowsHitTesting(false)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+
+                // Protected AVD Notice with confirmation-gated Manage Protection (RELEASE-P2-02)
+                if instance.isProtected {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        Text(s.overviewProtectedNotice)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        Spacer()
+                        NexusActionButton(
+                            localization.tr("管理保护", "Manage Protection"),
+                            systemImage: "lock.open",
+                            variant: .subtleWarning,
+                            size: .mini
+                        ) {
+                            showUnlockProtectionConfirm = true
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
+                            .fill(NexusTokens.warning.opacity(colorScheme == .dark ? 0.16 : 0.12))
+                    )
+                } else if ProtectedAVDGuard.defaultProtectedNames.contains(instance.name) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.open.fill")
+                            .foregroundStyle(NexusTokens.dangerForeground(for: colorScheme))
+                        Text(
+                            localization.tr(
+                                "受保护 AVD 临时已解锁：可修改或维护配置，完成后建议立即重新锁定。",
+                                "Protected AVD is currently unlocked for maintenance. Re-lock when finished."
+                            )
+                        )
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(NexusTokens.dangerForeground(for: colorScheme))
+                        Spacer()
+                        NexusActionButton(
+                            localization.tr("重新锁定保护", "Re-lock Protection"),
+                            systemImage: "lock.fill",
+                            variant: .subtleLive,
+                            size: .mini
+                        ) {
+                            Task { await viewModel.setProtection(avdName: instance.name, protected: true) }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
+                            .fill(NexusTokens.danger.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                    )
+                }
+
+                // MITM CA Active Warning Banner
+                if let caHash = instance.metadata.packetCapture.installedCAHash {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        Text(
+                            localization.tr(
+                                "MITM CA ACTIVE · 系统信任库已注入抓包根证书（\(instance.metadata.packetCapture.installedCALabel ?? caHash)）",
+                                "MITM CA ACTIVE · Custom proxy CA installed in system trust store (\(instance.metadata.packetCapture.installedCALabel ?? caHash))"
+                            )
+                        )
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
+                            .fill(NexusTokens.warning.opacity(colorScheme == .dark ? 0.22 : 0.16))
+                    )
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Overview Tab
+
+private struct InstanceOverviewTab: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let instance: AVDInstance
+    @Bindable var viewModel: DroidViewModel
+    let localization: LocalizationStore
+
+    @State private var customLat: String = "37.5665"
+    @State private var customLon: String = "126.9780"
+    @State private var clipDraft: String = "你好 Nexus Droid 🚀 UTF-8 测试"
+    @State private var pulledClip: String = ""
+    @State private var newSnapshotTag: String = ""
+    @State private var isAPKDropTargeted: Bool = false
+
+    private var s: DroidStrings { localization.strings }
+    private var isRunning: Bool { instance.state == .running }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: NexusTokens.spaceMD) {
+            // Row 1: Live Egress IP + Quick Actions
+            HStack(alignment: .top, spacing: NexusTokens.spaceMD) {
+                egressCard
+                quickActionsCard
+            }
+
+            // Row 2: Virtual GPS + Bidirectional UTF-8 Clipboard Tester
+            HStack(alignment: .top, spacing: NexusTokens.spaceMD) {
+                virtualGPSCard
+                clipboardTesterCard
+            }
+
+            // Row 3: Drag-and-Drop APK Installer Zone
+            apkDropZoneCard
+
+            // Row 4: Multi-Snapshot Bar
+            snapshotBarCard
+        }
+    }
+
+    // MARK: Live Egress IP Card
+
+    private var egressCard: some View {
+        let egress = viewModel.resolvedEgress(for: instance)
+        return LiquidGlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                NexusSectionHeader(
+                    s.networkLiveEgress,
+                    subtitle: instance.metadata.boundProxyNode ?? s.networkNoNode,
+                    systemImage: "globe.americas.fill"
+                ) {
+                    NexusActionButton(
+                        s.networkRefreshEgress,
+                        systemImage: "arrow.clockwise",
+                        variant: .secondary,
+                        size: .mini
+                    ) {
+                        Task { await viewModel.checkEgressIP(for: instance) }
+                    }
+                    .disabled(!isRunning || viewModel.isBusy(instance.name))
+                }
+
+                if let egress, !egress.ip.isEmpty {
+                    HStack(spacing: 10) {
+                        Text(DroidViewModel.flagEmoji(forCountryCode: egress.country))
+                            .font(.system(size: 26))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(egress.ip)
+                                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                                .textSelection(.enabled)
+                            Text([egress.city, egress.country, egress.org].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                } else {
+                    Text(
+                        isRunning
+                            ? localization.tr("点击「刷新出口 IP」从实例内部核验真实出口。", "Click Refresh Egress IP to probe live egress from inside the AVD.")
+                            : s.overviewNoTelemetry
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: Quick Actions Card
+
+    private var quickActionsCard: some View {
+        LiquidGlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                NexusSectionHeader(
+                    s.overviewQuickActions,
+                    subtitle: instance.hardware.resolutionSummary,
+                    systemImage: "bolt.fill"
+                )
+
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    NexusActionButton(s.toolkitADBTerminal, systemImage: "terminal", variant: .secondary, size: .compact, fullWidth: true) {
+                        viewModel.openADBTerminal(for: instance)
+                    }
+
+                    NexusActionButton(s.toolkitScreenshot, systemImage: "camera", variant: .secondary, size: .compact, fullWidth: true) {
+                        Task { await viewModel.captureScreenshot(for: instance) }
+                    }
+                    .disabled(!isRunning)
+
+                    NexusActionButton(localization.tr("窗口平铺", "Tile Windows"), systemImage: "rectangle.split.2x2", variant: .secondary, size: .compact, fullWidth: true) {
+                        viewModel.tileWindows()
+                    }
+
+                    NexusActionButton(
+                        localization.tr("检视 Root", "Inspect Root"),
+                        systemImage: "shield.lefthalf.filled",
+                        variant: .secondary,
+                        size: .compact,
+                        fullWidth: true
+                    ) {
+                        Task { await viewModel.inspectRootStatus(for: instance.name, hardware: instance.hardware) }
+                    }
+                    .disabled(!isRunning)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: Virtual GPS Card
+
+    private var virtualGPSCard: some View {
+        LiquidGlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                NexusSectionHeader(
+                    s.toolkitVirtualGPS,
+                    subtitle: instance.metadata.boundCityPreset.map { s.cityTitle($0) }
+                        ?? localization.tr("一键切换城市或自定义经纬度", "Jump to preset cities or custom lat/lon"),
+                    systemImage: "location.fill"
+                )
+
+                // Primary 3 cities highlighted + other presets
+                HStack(spacing: 6) {
+                    ForEach([CityGPSPreset.seoul, .bristol, .austin]) { city in
+                        let isBound = instance.metadata.boundCityPreset == city
+                        NexusActionButton(
+                            s.cityTitle(city),
+                            variant: isBound ? .subtleLive : .secondary,
+                            size: .mini
+                        ) {
+                            customLat = String(format: "%.4f", city.latitude)
+                            customLon = String(format: "%.4f", city.longitude)
+                            Task { await viewModel.setGPS(for: instance, city: city) }
+                        }
+                        .disabled(!isRunning)
+                    }
+
+                    Menu {
+                        ForEach([CityGPSPreset.tokyo, .singapore, .london, .newYork]) { city in
+                            Button(s.cityTitle(city)) {
+                                customLat = String(format: "%.4f", city.latitude)
+                                customLon = String(format: "%.4f", city.longitude)
+                                Task { await viewModel.setGPS(for: instance, city: city) }
+                            }
+                        }
+                    } label: {
+                        NexusMenuLabel(title: localization.tr("更多", "More"), size: .mini)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .disabled(!isRunning)
+                }
+
+                HStack(spacing: 6) {
+                    TextField("Lat", text: $customLat)
+                        .textFieldStyle(.roundedBorder)
+                        .font(NexusTokens.monoCaption)
+                    TextField("Lon", text: $customLon)
+                        .textFieldStyle(.roundedBorder)
+                        .font(NexusTokens.monoCaption)
+                    NexusActionButton(s.actionApply, systemImage: "location.north.fill", variant: .secondary, size: .mini) {
+                        if let lat = Double(customLat), let lon = Double(customLon) {
+                            Task { await viewModel.setGPS(for: instance, latitude: lat, longitude: lon) }
+                        } else {
+                            viewModel.reportErrorMessage(localization.tr("无效的经纬度数值", "Invalid latitude/longitude"))
+                        }
+                    }
+                    .disabled(!isRunning)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: Bidirectional UTF-8 Clipboard Tester Card
+
+    private var clipboardTesterCard: some View {
+        LiquidGlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                NexusSectionHeader(
+                    s.toolkitClipboardSync,
+                    subtitle: s.toolkitClipboardHint,
+                    systemImage: "doc.on.clipboard"
+                ) {
+                    NexusChipToggle(
+                        title: localization.tr("自动同步", "Auto"),
+                        activeIcon: "arrow.triangle.2.circlepath.circle.fill",
+                        inactiveIcon: "arrow.triangle.2.circlepath",
+                        isOn: viewModel.clipboardSyncTargetAVD == instance.name
+                    ) {
+                        viewModel.toggleClipboardSync(for: instance)
+                    }
+                    .disabled(!isRunning)
+                }
+
+                HStack(spacing: 6) {
+                    TextField(localization.tr("输入中文/UTF-8 文本推送到安卓…", "Enter UTF-8 / CJK text to push…"), text: $clipDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+
+                    NexusActionButton(localization.tr("推送", "Push"), systemImage: "arrow.up.doc", variant: .primary, size: .mini) {
+                        Task { await viewModel.pushClipboard(for: instance, text: clipDraft) }
+                    }
+                    .disabled(!isRunning || clipDraft.isEmpty)
+
+                    NexusActionButton(localization.tr("拉取", "Pull"), systemImage: "arrow.down.doc", variant: .secondary, size: .mini) {
+                        Task {
+                            if let text = await viewModel.pullClipboard(for: instance) {
+                                pulledClip = text
+                            }
+                        }
+                    }
+                    .disabled(!isRunning)
+                }
+
+                if !pulledClip.isEmpty {
+                    HStack(spacing: 6) {
+                        Text(pulledClip)
+                            .font(NexusTokens.monoCaption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .textSelection(.enabled)
+                        Spacer()
+                        NexusIconButton(systemImage: "doc.on.doc", dimension: 20, iconSize: 10) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(pulledClip, forType: .string)
+                            viewModel.showToast(localization.tr("已复制到 Mac 剪贴板", "Copied to Mac pasteboard"), kind: .info)
+                        }
+                    }
+                    .padding(6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: Drag-and-Drop APK Zone
+
+    private var apkDropZoneCard: some View {
+        LiquidGlassCard(
+            padding: 14,
+            isHighlighted: isAPKDropTargeted,
+            highlightColor: NexusTokens.androidGreen
+        ) {
+            HStack(spacing: 12) {
+                Image(systemName: "shippingbox.and.arrow.backward.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(isAPKDropTargeted ? NexusTokens.androidGreen : NexusTokens.accentForeground(for: colorScheme))
+                    .frame(width: 36, height: 36)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(NexusTokens.brandPrimary.opacity(colorScheme == .dark ? 0.18 : 0.10))
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(s.toolkitDropAPK)
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(
+                        isRunning
+                            ? s.toolkitDropAPKHint
+                            : localization.tr("请先启动实例，再拖入或选择 .apk / .xapk 安装。", "Start this instance first, then drop or browse .apk / .xapk files.")
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                NexusActionButton(s.actionBrowse, systemImage: "folder", variant: .secondary, size: .compact) {
+                    pickAndInstallAPKs()
+                }
+                .disabled(!isRunning)
+            }
+            .padding(.vertical, 2)
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isAPKDropTargeted) { providers in
+            guard isRunning else { return false }
+            return DroppedFileURLCollector.handleDrop(providers: providers) { urls in
+                Task { await viewModel.installAPKs(for: instance, urls: urls) }
+            }
+        }
+    }
+
+    // MARK: Multi-Snapshot Bar
+
+    private var snapshotBarCard: some View {
+        let snapshots = viewModel.snapshotsByAVD[instance.name] ?? []
+        return LiquidGlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                NexusSectionHeader(
+                    s.toolkitSnapshots,
+                    subtitle: localization.tr("多快照秒级保存与回滚", "Save and restore named AVD snapshots"),
+                    systemImage: "camera.metering.matrix"
+                ) {
+                    HStack(spacing: 6) {
+                        TextField(localization.tr("快照标签 (如 clean_v1)", "Tag (e.g. clean_v1)"), text: $newSnapshotTag)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5))
+                            .frame(width: 150)
+                        NexusActionButton(s.toolkitCreateSnapshot, systemImage: "plus.circle", variant: .primary, size: .mini) {
+                            let tag = newSnapshotTag
+                            newSnapshotTag = ""
+                            Task { await viewModel.saveSnapshot(for: instance, tag: tag) }
+                        }
+                        .disabled(!isRunning || newSnapshotTag.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                        NexusIconButton(systemImage: "arrow.clockwise", dimension: 22, iconSize: 10.5) {
+                            Task { await viewModel.refreshSnapshots(for: instance) }
+                        }
+                        .disabled(!isRunning)
+                    }
+                }
+
+                if snapshots.isEmpty {
+                    Text(
+                        isRunning
+                            ? localization.tr("暂无快照。输入标签并点击创建即可保存当前状态。", "No snapshots yet. Enter a tag above to capture the current state.")
+                            : localization.tr("启动实例后可查看与管理快照。", "Start the instance to list and manage snapshots.")
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(snapshots) { snap in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(snap.tag)
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        if !snap.sizeDescription.isEmpty || !snap.createdAt.isEmpty {
+                                            Text([snap.sizeDescription, snap.createdAt].filter { !$0.isEmpty }.joined(separator: " · "))
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+
+                                    NexusActionButton(localization.tr("恢复", "Load"), variant: .subtleLive, size: .mini) {
+                                        Task { await viewModel.loadSnapshot(for: instance, tag: snap.tag) }
+                                    }
+                                    .disabled(!isRunning)
+
+                                    NexusIconButton(systemImage: "trash", dimension: 20, iconSize: 10) {
+                                        Task { await viewModel.deleteSnapshot(for: instance, tag: snap.tag) }
+                                    }
+                                    .disabled(!isRunning)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
+                                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.045))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
+                                        .strokeBorder(NexusTokens.subtleStroke(for: colorScheme), lineWidth: 0.75)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func pickAndInstallAPKs() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "apk") ?? .data,
+            UTType(filenameExtension: "xapk") ?? .data,
+            UTType(filenameExtension: "apkm") ?? .data
+        ]
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            Task { await viewModel.installAPKs(for: instance, urls: panel.urls) }
+        }
+    }
+}
+
+// MARK: - Hardware Tab
+
+private struct InstanceHardwareTab: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let instance: AVDInstance
+    @Bindable var viewModel: DroidViewModel
+    let localization: LocalizationStore
+
+    @State private var draft: HardwareSpec
+    @State private var ramText: String
+
+    private var s: DroidStrings { localization.strings }
+
+    init(instance: AVDInstance, viewModel: DroidViewModel, localization: LocalizationStore) {
+        self.instance = instance
+        self.viewModel = viewModel
+        self.localization = localization
+        self._draft = State(initialValue: instance.hardware)
+        self._ramText = State(initialValue: String(instance.hardware.ramMB))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: NexusTokens.spaceMD) {
+            if instance.isProtected {
+                LiquidGlassCard(padding: 12, isHighlighted: true, highlightColor: NexusTokens.warning) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        Text(s.overviewProtectedNotice)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        Spacer()
+                    }
+                }
+            }
+
+            LiquidGlassCard(padding: 16) {
+                VStack(alignment: .leading, spacing: 14) {
+                    NexusSectionHeader(s.hardwareTitle, subtitle: s.hardwareSubtitle, systemImage: "cpu")
+
+                    // Compute: CPU & Pure Integer RAM (MB)
+                    HStack(spacing: 16) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(s.hardwareCPU)
+                                .font(.system(size: 11.5, weight: .semibold))
+                            HStack(spacing: 6) {
+                                ForEach([1, 2, 4, 6, 8], id: \.self) { cores in
+                                    NexusActionButton(
+                                        "\(cores)",
+                                        variant: draft.cpuCores == cores ? .primary : .secondary,
+                                        size: .mini
+                                    ) {
+                                        draft.cpuCores = cores
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider().frame(height: 44)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text("\(s.hardwareRAM) (MB)")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                NexusBadgePill(
+                                    text: "hw.ramSize=\(draft.ramMB)",
+                                    tint: NexusTokens.accentForeground(for: colorScheme)
+                                )
+                            }
+                            HStack(spacing: 6) {
+                                TextField("3072", text: $ramText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(NexusTokens.monoValue)
+                                    .frame(width: 86)
+                                    .onChange(of: ramText) { _, newValue in
+                                        let digits = newValue.filter(\.isNumber)
+                                        if digits != newValue { ramText = digits }
+                                        if let val = Int(digits), val >= 512, val <= 32768 {
+                                            draft.ramMB = val
+                                        }
+                                    }
+                                ForEach([2048, 3072, 4096, 6144], id: \.self) { presetMB in
+                                    NexusActionButton(
+                                        "\(presetMB)",
+                                        variant: draft.ramMB == presetMB ? .primary : .secondary,
+                                        size: .mini
+                                    ) {
+                                        draft.ramMB = presetMB
+                                        ramText = String(presetMB)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Divider().opacity(0.5)
+
+                    // Display: 720p / 1080p Presets + DPI + FPS + GPU
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(s.hardwareResolution)
+                            .font(.system(size: 11.5, weight: .semibold))
+
+                        HStack(spacing: 8) {
+                            resolutionPresetButton(title: "720p Tall (720×1600 @ 320)", w: 720, h: 1600, dpi: 320)
+                            resolutionPresetButton(title: "720p Compact (720×1280 @ 280)", w: 720, h: 1280, dpi: 280)
+                            resolutionPresetButton(title: "1080p FHD+ (1080×2400 @ 420)", w: 1080, h: 2400, dpi: 420)
+                        }
+
+                        HStack(spacing: 12) {
+                            HStack(spacing: 6) {
+                                Text(s.wizardWidth).font(.system(size: 11)).foregroundStyle(.secondary)
+                                TextField("", value: $draft.screenWidth, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(NexusTokens.monoCaption)
+                                    .frame(width: 70)
+                            }
+                            HStack(spacing: 6) {
+                                Text(s.wizardHeight).font(.system(size: 11)).foregroundStyle(.secondary)
+                                TextField("", value: $draft.screenHeight, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(NexusTokens.monoCaption)
+                                    .frame(width: 70)
+                            }
+                            HStack(spacing: 6) {
+                                Text(s.hardwareDPI).font(.system(size: 11)).foregroundStyle(.secondary)
+                                TextField("", value: $draft.screenDPI, format: .number)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(NexusTokens.monoCaption)
+                                    .frame(width: 64)
+                            }
+                            HStack(spacing: 6) {
+                                Text(s.hardwareFPS).font(.system(size: 11)).foregroundStyle(.secondary)
+                                Picker("", selection: $draft.fpsCap) {
+                                    ForEach([30, 60, 90, 120], id: \.self) { fps in
+                                        Text("\(fps) FPS").tag(fps)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(width: 90)
+                            }
+                        }
+                    }
+
+                    Divider().opacity(0.5)
+
+                    // GPU & Optimizations
+                    HStack(spacing: 20) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(s.hardwareGPU).font(.system(size: 11.5, weight: .semibold))
+                            Picker("", selection: $draft.gpuMode) {
+                                ForEach(GPUMode.allCases) { mode in
+                                    Text(s.gpuTitle(mode)).tag(mode)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 210)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("\(s.hardwareDisk) (GB)").font(.system(size: 11.5, weight: .semibold))
+                            Stepper("\(draft.diskSizeGB) GB", value: $draft.diskSizeGB, in: 4...64, step: 2)
+                                .font(NexusTokens.monoValue)
+                        }
+                    }
+
+                    HStack(spacing: 24) {
+                        Toggle(s.wizardDisableCameras, isOn: $draft.disableCameras)
+                            .toggleStyle(NexusSwitchStyle())
+                            .font(.system(size: 12))
+                        Toggle(s.wizardDisableAnimations, isOn: $draft.disableAnimations)
+                            .toggleStyle(NexusSwitchStyle())
+                            .font(.system(size: 12))
+                        Toggle(s.wizardHeadless, isOn: $draft.headless)
+                            .toggleStyle(NexusSwitchStyle())
+                            .font(.system(size: 12))
+                    }
+
+                    Text(s.hardwareEditHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 10) {
+                        NexusActionButton(s.actionSave, systemImage: "checkmark", variant: .primary, size: .regular) {
+                            Task { await viewModel.updateHardware(for: instance, hardware: draft, restartAfter: false) }
+                        }
+
+                        if instance.state == .running {
+                            NexusActionButton(s.hardwareApply, systemImage: "arrow.triangle.2.circlepath", variant: .subtleWarning, size: .regular) {
+                                Task { await viewModel.updateHardware(for: instance, hardware: draft, restartAfter: true) }
+                            }
+                        }
+
+                        Spacer()
+
+                        NexusActionButton(s.hardwareResetDefaults, systemImage: "arrow.uturn.backward", variant: .secondary, size: .compact) {
+                            var reset = instance.metadata.scenario.defaultHardware
+                            reset.apiLevel = instance.hardware.apiLevel
+                            reset.imageTag = instance.hardware.imageTag
+                            reset.abi = instance.hardware.abi
+                            draft = reset
+                            ramText = String(reset.ramMB)
+                        }
+                    }
+                }
+            }
+            .disabled(instance.isProtected)
+            .opacity(instance.isProtected ? 0.6 : 1.0)
+        }
+        .onChange(of: instance.name) { _, _ in
+            draft = instance.hardware
+            ramText = String(instance.hardware.ramMB)
+        }
+        .onChange(of: instance.hardware) { _, newValue in
+            draft = newValue
+            ramText = String(newValue.ramMB)
+        }
+    }
+
+    private func resolutionPresetButton(title: String, w: Int, h: Int, dpi: Int) -> some View {
+        let active = draft.screenWidth == w && draft.screenHeight == h && draft.screenDPI == dpi
+        return NexusActionButton(title, variant: active ? .primary : .secondary, size: .mini) {
+            draft.screenWidth = w
+            draft.screenHeight = h
+            draft.screenDPI = dpi
+        }
+    }
+}

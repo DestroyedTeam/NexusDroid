@@ -1,0 +1,46 @@
+import Foundation
+
+/// Global secret redaction utility enforcing Security Boundary SB-01.
+/// Zero `try!` usage (RELEASE-P3-01) and comprehensive coverage of keys, cookies, headers, and URL credentials (F-P2-003).
+public enum SecretRedactor {
+    private static let keyValueRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)\b(password|passwd|pwd|uuid|secret|client[-_]?secret|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|token|authorization|bearer|auth|cookie|set[-_]?cookie|private[-_]?key|ageSecretKey)\b(\s*[:=]\s*)(["']?)([^"'\s,;}\]\n]+)\3"#,
+        options: []
+    )
+
+    private static let bearerHeaderRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"#,
+        options: []
+    )
+
+    private static let queryParamRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)([?&](?:token|key|api_key|apikey|access_token|secret|password|auth|sig)=)([^&\s"']+)"#,
+        options: []
+    )
+
+    private static let urlAuthRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@"#,
+        options: []
+    )
+
+    public static func redact(_ input: String) -> String {
+        var output = input
+        if let regex = keyValueRegex {
+            let range = NSRange(output.startIndex..., in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: "$1$2$3<REDACTED>$3")
+        }
+        if let regex = bearerHeaderRegex {
+            let range = NSRange(output.startIndex..., in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: "$1 <REDACTED>")
+        }
+        if let regex = queryParamRegex {
+            let range = NSRange(output.startIndex..., in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: "$1<REDACTED>")
+        }
+        if let regex = urlAuthRegex {
+            let range = NSRange(output.startIndex..., in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: "$1<REDACTED>:<REDACTED>@")
+        }
+        return output
+    }
+}

@@ -1,0 +1,478 @@
+import Darwin
+import Foundation
+
+public struct EmulatorGRPCStatus: Codable, Equatable, Sendable {
+    public let booted: Bool
+    public let heartbeat: Int64
+    public let uptimeMs: Int64
+
+    public init(booted: Bool, heartbeat: Int64, uptimeMs: Int64) {
+        self.booted = booted
+        self.heartbeat = heartbeat
+        self.uptimeMs = uptimeMs
+    }
+}
+
+/// Cross-process file-locked port allocator preventing console/gRPC port races (RELEASE-P3-01).
+public final class PortAllocator: @unchecked Sendable {
+    private let lockFileURL: URL
+
+    public init(baseDirectory: URL = SDKLocator.detect().appSupportDir) {
+        self.lockFileURL = baseDirectory.appendingPathComponent(".ports.lock")
+    }
+
+    public func allocateFreePorts(usedConsolePorts: Set<Int>) throws -> (consolePort: Int, grpcPort: Int) {
+        let fm = FileManager.default
+        let parent = lockFileURL.deletingLastPathComponent()
+        if !fm.fileExists(atPath: parent.path) {
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let fd = open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
+        if fd >= 0 {
+            _ = flock(fd, LOCK_EX)
+        }
+        defer {
+            if fd >= 0 {
+                _ = flock(fd, LOCK_UN)
+                close(fd)
+            }
+        }
+
+        var busyConsole = usedConsolePorts
+        var busyGRPC = Set<Int>()
+        for dir in [
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TemporaryItems/avd/running", isDirectory: true),
+            URL(fileURLWithPath: "/tmp/android-\(NSUserName())/avd/running", isDirectory: true)
+        ] {
+            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            for file in files where file.lastPathComponent.hasPrefix("pid_") && file.lastPathComponent.hasSuffix(".ini") {
+                guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+                for line in text.components(separatedBy: .newlines) {
+                    if line.hasPrefix("port.serial="), let p = Int(line.dropFirst("port.serial=".count).trimmingCharacters(in: .whitespaces)) {
+                        busyConsole.insert(p)
+                    } else if line.hasPrefix("grpc.port="), let g = Int(line.dropFirst("grpc.port=".count).trimmingCharacters(in: .whitespaces)) {
+                        busyGRPC.insert(g)
+                    }
+                }
+            }
+        }
+
+        var consolePort = 5554
+        while consolePort <= 5620 {
+            let candidateGRPC = 8554 + (consolePort - 5554) / 2
+            if !busyConsole.contains(consolePort) && !busyGRPC.contains(candidateGRPC) {
+                return (consolePort, candidateGRPC)
+            }
+            consolePort += 2
+        }
+        throw NexusDroidError.invalidConfig("No free console/gRPC ports available in 5554..5620")
+    }
+}
+
+public final class AVDManager: @unchecked Sendable {
+    public let paths: SDKPaths
+    public let adb: ADBController
+    public let metadata: MetadataStore
+    public let runner: any ProcessRunning
+    public let identityEngine: DeviceIdentityEngine
+    public let portAllocator: PortAllocator
+
+    public init(
+        paths: SDKPaths = SDKLocator.detect(),
+        metadata: MetadataStore? = nil,
+        runner: any ProcessRunning = SystemProcessRunner.shared
+    ) {
+        self.paths = paths
+        self.runner = runner
+        self.metadata = metadata ?? MetadataStore(baseDirectory: paths.appSupportDir)
+        self.adb = ADBController(paths: paths, runner: runner)
+        self.identityEngine = DeviceIdentityEngine(adb: self.adb)
+        self.portAllocator = PortAllocator(baseDirectory: paths.appSupportDir)
+    }
+
+    public func listInstances() async throws -> [AVDInstance] {
+        let fm = FileManager.default
+        let running = (try? await adb.mapRunningAVDs()) ?? [:]
+        let telemetry = await hostTelemetry()
+        guard let iniURLs = try? fm.contentsOfDirectory(at: paths.avdHome, includingPropertiesForKeys: nil)
+            .filter({ $0.pathExtension == "ini" && $0.lastPathComponent != "repositories.cfg" }) else {
+            return []
+        }
+        return iniURLs.compactMap { iniURL in
+            let name = iniURL.deletingPathExtension().lastPathComponent
+            guard (try? ProtectedAVDGuard.validateAVDName(name)) != nil,
+                  let avdDir = try? parseAndVerifyAVDDir(from: iniURL),
+                  fm.fileExists(atPath: avdDir.path) else { return nil }
+            let configFileURL = avdDir.appendingPathComponent("config.ini")
+            let config = (try? AVDConfigINI(url: configFileURL)) ?? AVDConfigINI()
+            let runtime = running[name]
+            let instanceMetadata = metadata.load(avdName: name)
+            return AVDInstance(
+                name: name,
+                avdDirectoryPath: avdDir.path,
+                iniPath: iniURL.path,
+                isProtected: metadata.isProtected(name),
+                state: runtime == nil ? .stopped : .running,
+                adbSerial: runtime?.serial,
+                consolePort: runtime?.port,
+                hardware: config.hardwareSpec,
+                metadata: instanceMetadata,
+                telemetry: telemetry[name]
+            )
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    public func createInstance(request: AVDCreationRequest) async throws -> AVDInstance {
+        try ProtectedAVDGuard.validateAVDName(request.name)
+        try request.hardware.validate()
+        guard !metadata.isProtected(request.name) else {
+            throw NexusDroidError.protectedAVD(request.name)
+        }
+        let ini = try ProtectedAVDGuard.verifyContainment(
+            childURL: paths.avdHome.appendingPathComponent("\(request.name).ini"),
+            within: paths.avdHome
+        )
+        let dir = try ProtectedAVDGuard.verifyContainment(
+            childURL: paths.avdHome.appendingPathComponent("\(request.name).avd", isDirectory: true),
+            within: paths.avdHome
+        )
+        guard !FileManager.default.fileExists(atPath: ini.path),
+              !FileManager.default.fileExists(atPath: dir.path) else {
+            throw NexusDroidError.avdAlreadyExists(request.name)
+        }
+        guard SDKLocator.installedSystemImages(paths: paths).contains(where: { $0.packageID == request.hardware.sdkPackageID }) else {
+            throw NexusDroidError.assetMissing(request.hardware.sdkPackageID)
+        }
+        try FileManager.default.createDirectory(at: paths.avdHome, withIntermediateDirectories: true)
+
+        let baseArgs = ["create", "avd", "--name", request.name, "--package", request.hardware.sdkPackageID, "--device", "pixel_6", "--force"]
+        var result = try await runner.run(executable: paths.avdManagerURL.path, arguments: baseArgs, environment: paths.baseEnvironment, workingDirectory: nil, stdinData: Data("no\n".utf8), timeout: 180)
+        if !result.succeeded {
+            result = try await runner.run(executable: paths.avdManagerURL.path, arguments: ["create", "avd", "--name", request.name, "--package", request.hardware.sdkPackageID, "--force"], environment: paths.baseEnvironment, workingDirectory: nil, stdinData: Data("no\n".utf8), timeout: 180)
+        }
+        guard result.succeeded else {
+            throw NexusDroidError.processFailed(command: "avdmanager create avd", exitCode: result.exitCode, stderr: SecretRedactor.redact(result.stderr))
+        }
+
+        let configURL = dir.appendingPathComponent("config.ini")
+        let config = (try? AVDConfigINI(url: configURL)) ?? AVDConfigINI()
+        try config.applying(request.hardware).write(to: configURL)
+
+        let identity = request.deviceIdentity ?? identityEngine.generateRandomIdentity(
+            from: DeviceIdentityEngine.presetLibrary[0],
+            city: request.boundCityPreset
+        )
+        let sidecar = InstanceMetadata(
+            avdName: request.name,
+            scenario: request.scenario,
+            deviceIdentity: identity,
+            boundProxyNode: request.boundProxyNode,
+            fallbackProxyNode: request.fallbackProxyNode,
+            boundCityPreset: request.boundCityPreset,
+            packetCapture: request.packetCapture,
+            rootEnabled: false
+        )
+        try metadata.save(sidecar)
+        return try await listInstances().first { $0.name == request.name }
+            ?? AVDInstance(name: request.name, avdDirectoryPath: dir.path, iniPath: ini.path, isProtected: false, hardware: request.hardware, metadata: sidecar)
+    }
+
+    public func updateHardware(avdName: String, hardware: HardwareSpec) throws {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        try hardware.validate()
+        guard !metadata.isProtected(avdName) else { throw NexusDroidError.protectedAVD(avdName) }
+        let configURL = try configURL(for: avdName)
+        let config = try AVDConfigINI(url: configURL).applying(hardware)
+        try config.write(to: configURL)
+    }
+
+    public func cloneInstance(sourceName: String, newName: String) async throws -> AVDInstance {
+        try ProtectedAVDGuard.validateAVDName(sourceName)
+        try ProtectedAVDGuard.validateAVDName(newName)
+        guard !metadata.isProtected(newName) else { throw NexusDroidError.protectedAVD(newName) }
+        let sourceDir = try configURL(for: sourceName).deletingLastPathComponent()
+        let newDir = try ProtectedAVDGuard.verifyContainment(
+            childURL: paths.avdHome.appendingPathComponent("\(newName).avd", isDirectory: true),
+            within: paths.avdHome
+        )
+        let newIni = try ProtectedAVDGuard.verifyContainment(
+            childURL: paths.avdHome.appendingPathComponent("\(newName).ini"),
+            within: paths.avdHome
+        )
+        guard !FileManager.default.fileExists(atPath: newDir.path),
+              !FileManager.default.fileExists(atPath: newIni.path) else {
+            throw NexusDroidError.avdAlreadyExists(newName)
+        }
+        try FileManager.default.copyItem(at: sourceDir, to: newDir)
+        var config = try AVDConfigINI(url: newDir.appendingPathComponent("config.ini"))
+        config["avd.ini.displayname"] = newName
+        config["avd.name"] = newName
+        config["avd.id"] = newName
+        try config.write(to: newDir.appendingPathComponent("config.ini"))
+        try "avd.ini.encoding=UTF-8\npath=\(newDir.path)\npath.rel=avd/\(newName).avd\ntarget=android-\(config.hardwareSpec.apiLevel)\n"
+            .data(using: .utf8)!.write(to: newIni, options: .atomic)
+
+        var sidecar = metadata.load(avdName: sourceName)
+        sidecar.avdName = newName
+        let preset = DeviceIdentityEngine.presetLibrary.first { $0.id == sidecar.deviceIdentity?.presetID } ?? DeviceIdentityEngine.presetLibrary[0]
+        sidecar.deviceIdentity = identityEngine.generateRandomIdentity(from: preset, city: sidecar.boundCityPreset)
+        try metadata.save(sidecar)
+
+        return try await listInstances().first { $0.name == newName }
+            ?? AVDInstance(name: newName, avdDirectoryPath: newDir.path, iniPath: newIni.path, isProtected: false, hardware: config.hardwareSpec, metadata: sidecar)
+    }
+
+    public func deleteInstance(avdName: String) async throws {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        guard !metadata.isProtected(avdName) else { throw NexusDroidError.protectedAVD(avdName) }
+        if let running = try await adb.mapRunningAVDs()[avdName] {
+            _ = try? await adb.runADB(["-s", running.serial, "emu", "kill"])
+            for _ in 0..<20 {
+                if (try? await adb.mapRunningAVDs()[avdName]) == nil { break }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        let ini = try ProtectedAVDGuard.verifyContainment(
+            childURL: paths.avdHome.appendingPathComponent("\(avdName).ini"),
+            within: paths.avdHome
+        )
+        let dir = try ProtectedAVDGuard.verifyContainment(
+            childURL: paths.avdHome.appendingPathComponent("\(avdName).avd", isDirectory: true),
+            within: paths.avdHome
+        )
+        try? FileManager.default.removeItem(at: ini)
+        try? FileManager.default.removeItem(at: dir)
+        metadata.delete(avdName: avdName)
+    }
+
+    public func startInstance(
+        avdName: String,
+        coldBoot: Bool = false,
+        headless: Bool = false,
+        httpProxy: String? = nil,
+        waitForBoot: Bool = true,
+        useIsolatedRamdisk: Bool = true
+    ) async throws -> AVDInstance {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        let configURL = try configURL(for: avdName)
+        let hardware = try AVDConfigINI(url: configURL).hardwareSpec
+        let instanceMetadata = metadata.load(avdName: avdName)
+
+        if let already = try await adb.mapRunningAVDs()[avdName] {
+            return try await listInstances().first { $0.name == avdName }
+                ?? AVDInstance(name: avdName, avdDirectoryPath: configURL.deletingLastPathComponent().path, iniPath: "", isProtected: metadata.isProtected(avdName), state: .running, adbSerial: already.serial, consolePort: already.port, hardware: hardware, metadata: instanceMetadata)
+        }
+
+        let usedConsolePorts = Set((try await adb.mapRunningAVDs()).values.map(\.port))
+        let (port, grpcPort) = try portAllocator.allocateFreePorts(usedConsolePorts: usedConsolePorts)
+        var args = ["-avd", avdName, "-port", String(port), "-grpc", String(grpcPort), "-grpc-use-token", "-gpu", hardware.gpuMode.rawValue, "-no-boot-anim", "-no-audio"]
+        if headless || hardware.headless { args.append("-no-window") }
+        if coldBoot { args.append("-no-snapshot-load") }
+        if let httpProxy { args += ["-http-proxy", httpProxy] }
+        if let city = instanceMetadata.boundCityPreset {
+            args += ["-timezone", city.timezone]
+        }
+
+        // Strict per-instance + SHA-256 manifest-verified isolated ramdisk attachment (RUNTIME-F-07)
+        if useIsolatedRamdisk, !metadata.isProtected(avdName), instanceMetadata.rootEnabled {
+            let rootEngine = MagiskRootEngine(paths: paths, adb: adb, runner: runner)
+            if let verifiedRamdisk = rootEngine.verifiedCachedRamdiskURL(for: hardware) {
+                args += ["-ramdisk", verifiedRamdisk.path]
+            }
+        }
+
+        let log = try metadata.logFileURL(for: avdName)
+        if let systemRunner = runner as? SystemProcessRunner {
+            _ = try systemRunner.launchDetached(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, logFileURL: log)
+        } else {
+            _ = try await runner.run(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, stdinData: nil, timeout: 10)
+        }
+
+        let serial = "emulator-\(port)"
+        if waitForBoot {
+            try await adb.waitForBootCompleted(serial: serial)
+            if !metadata.isProtected(avdName), hardware.disableAnimations {
+                try? await adb.disableAnimations(serial: serial)
+            }
+        }
+        return try await listInstances().first { $0.name == avdName }
+            ?? AVDInstance(name: avdName, avdDirectoryPath: configURL.deletingLastPathComponent().path, iniPath: "", isProtected: metadata.isProtected(avdName), state: .booting, adbSerial: serial, consolePort: port, hardware: hardware, metadata: instanceMetadata)
+    }
+
+    public func stopInstance(avdName: String) async throws {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        guard let running = try await adb.mapRunningAVDs()[avdName] else { throw NexusDroidError.avdNotRunning(avdName) }
+        _ = try await adb.runADB(["-s", running.serial, "emu", "kill"])
+        for _ in 0..<40 {
+            if (try? await adb.mapRunningAVDs()[avdName]) == nil { return }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+    }
+
+    public func listSnapshots(avdName: String) async throws -> [SnapshotInfo] {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        let serial = try await runningSerial(avdName)
+        let output = try await adb.runADB(["-s", serial, "emu", "avd", "snapshot", "list"])
+        return output.stdout.split(whereSeparator: \.isNewline).compactMap { line in
+            let s = String(line).trimmingCharacters(in: .whitespaces)
+            guard !s.isEmpty, !s.lowercased().contains("snapshot"), s != "OK" else { return nil }
+            return SnapshotInfo(tag: s)
+        }
+    }
+
+    public func saveSnapshot(avdName: String, tag: String) async throws {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        guard !metadata.isProtected(avdName) else { throw NexusDroidError.protectedAVD(avdName) }
+        _ = try await adb.runADB(["-s", try await runningSerial(avdName), "emu", "avd", "snapshot", "save", tag])
+    }
+
+    public func loadSnapshot(avdName: String, tag: String) async throws {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        guard !metadata.isProtected(avdName) else { throw NexusDroidError.protectedAVD(avdName) }
+        _ = try await adb.runADB(["-s", try await runningSerial(avdName), "emu", "avd", "snapshot", "load", tag])
+    }
+
+    public func deleteSnapshot(avdName: String, tag: String) async throws {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        guard !metadata.isProtected(avdName) else { throw NexusDroidError.protectedAVD(avdName) }
+        _ = try await adb.runADB(["-s", try await runningSerial(avdName), "emu", "avd", "snapshot", "delete", tag])
+    }
+
+    public func installSystemImage(packageID: String) async throws {
+        let result = try await runner.run(executable: paths.sdkManagerURL.path, arguments: [packageID], environment: paths.baseEnvironment, workingDirectory: nil, stdinData: Data("y\n".utf8), timeout: 900)
+        guard result.succeeded else {
+            throw NexusDroidError.processFailed(command: "sdkmanager \(packageID)", exitCode: result.exitCode, stderr: SecretRedactor.redact(result.stderr))
+        }
+    }
+
+    /// Queries EmulatorController.getStatus via HTTP/2 gRPC loopback to read `booted`, `uptime`, and `heartbeat` (RUNTIME-F-08).
+    public func checkGRPCHeartbeat(serial: String) async -> EmulatorGRPCStatus? {
+        guard let endpoint = EmulatorGRPCClipCodec.discoverGRPCEndpoint(forSerial: serial) else { return nil }
+        var args = [
+            "--http2-prior-knowledge", "-sS", "-X", "POST",
+            "http://127.0.0.1:\(endpoint.port)/android.emulation.control.EmulatorController/getStatus",
+            "-H", "content-type: application/grpc",
+            "-H", "te: trailers",
+            "--data-binary", "@-"
+        ]
+        if let token = endpoint.token, !token.isEmpty {
+            args += ["-H", "authorization: Bearer \(token)"]
+        }
+        guard let res = try? await runner.run(
+            executable: "/usr/bin/curl",
+            arguments: args,
+            environment: [:],
+            workingDirectory: nil,
+            stdinData: EmulatorGRPCClipCodec.emptyGRPCFrame(),
+            timeout: 8
+        ), res.succeeded else { return nil }
+        return Self.decodeEmulatorStatusFrame(res.stdoutData)
+    }
+
+    /// Decodes `EmulatorStatus` protobuf fields (uptime=2 varint, booted=3 varint, heartbeat=6 varint).
+    public static func decodeEmulatorStatusFrame(_ frameData: Data) -> EmulatorGRPCStatus? {
+        guard frameData.count >= 5 else { return nil }
+        let len = (Int(frameData[1]) << 24) | (Int(frameData[2]) << 16) | (Int(frameData[3]) << 8) | Int(frameData[4])
+        guard len >= 0, frameData.count >= 5 + len else { return nil }
+        let payload = frameData.subdata(in: 5..<(5 + len))
+        var idx = 0
+        var booted = false
+        var uptime: Int64 = 0
+        var heartbeat: Int64 = 0
+        while idx < payload.count {
+            guard let (tag, afterTag) = EmulatorGRPCClipCodec.decodeVarint(payload, from: idx) else { break }
+            idx = afterTag
+            let field = tag >> 3
+            let wire = tag & 0x07
+            switch wire {
+            case 0:
+                guard let (val, afterVal) = EmulatorGRPCClipCodec.decodeVarint(payload, from: idx) else { return nil }
+                idx = afterVal
+                if field == 2 { uptime = Int64(bitPattern: val) }
+                else if field == 3 { booted = (val != 0) }
+                else if field == 6 { heartbeat = Int64(bitPattern: val) }
+            case 2:
+                guard let (l, start) = EmulatorGRPCClipCodec.decodeVarint(payload, from: idx) else { return nil }
+                idx = start + Int(l)
+            case 1:
+                idx += 8
+            case 5:
+                idx += 4
+            default:
+                return nil
+            }
+        }
+        return EmulatorGRPCStatus(booted: booted, heartbeat: heartbeat, uptimeMs: uptime)
+    }
+
+    public static func physicalFootprintMB(forPID pid: Int32) -> Double? {
+        var rusage = rusage_info_v4()
+        let rc = withUnsafeMutablePointer(to: &rusage) { ptr in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, rebound)
+            }
+        }
+        guard rc == 0 else { return nil }
+        return Double(rusage.ri_phys_footprint) / (1024.0 * 1024.0)
+    }
+
+    private func configURL(for name: String) throws -> URL {
+        try ProtectedAVDGuard.validateAVDName(name)
+        let ini = try ProtectedAVDGuard.verifyContainment(
+            childURL: paths.avdHome.appendingPathComponent("\(name).ini"),
+            within: paths.avdHome
+        )
+        let avdDir = try parseAndVerifyAVDDir(from: ini)
+        let cfg = avdDir.appendingPathComponent("config.ini")
+        guard FileManager.default.fileExists(atPath: cfg.path) else {
+            throw NexusDroidError.avdNotFound(name)
+        }
+        return cfg
+    }
+
+    private func parseAndVerifyAVDDir(from ini: URL) throws -> URL {
+        guard let text = try? String(contentsOf: ini, encoding: .utf8),
+              let line = text.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("path=") }) else {
+            throw NexusDroidError.avdNotFound(ini.deletingPathExtension().lastPathComponent)
+        }
+        let candidate = URL(fileURLWithPath: String(line.dropFirst(5)), isDirectory: true)
+        return try ProtectedAVDGuard.verifyContainment(childURL: candidate, within: paths.avdHome)
+    }
+
+    private func runningSerial(_ name: String) async throws -> String {
+        guard let found = try await adb.mapRunningAVDs()[name] else { throw NexusDroidError.avdNotRunning(name) }
+        return found.serial
+    }
+
+    private func hostTelemetry() async -> [String: HostProcessTelemetry] {
+        guard let result = try? await runner.run(executable: "/bin/ps", arguments: ["-axo", "pid=,rss=,%cpu=,command="], environment: [:], timeout: 10) else { return [:] }
+        var answer: [String: HostProcessTelemetry] = [:]
+        for line in result.stdout.split(whereSeparator: \.isNewline) {
+            let text = String(line)
+            let fields = text.split(maxSplits: 3, whereSeparator: \.isWhitespace)
+            guard fields.count == 4, let pid = Int32(fields[0]), let rssKB = Double(fields[1]), let cpu = Double(fields[2]) else { continue }
+            let command = String(fields[3])
+            let rssMB = rssKB / 1024.0
+            var matchedName: String?
+            let parts = command.split(separator: " ")
+            for (idx, part) in parts.enumerated() {
+                if part == "-avd", idx + 1 < parts.count {
+                    matchedName = String(parts[idx + 1])
+                    break
+                }
+                if part.hasSuffix(".avd") {
+                    matchedName = part.replacingOccurrences(of: ".avd", with: "").split(separator: "/").last.map(String.init)
+                    break
+                }
+            }
+            if let name = matchedName, !name.isEmpty {
+                if let existing = answer[name], existing.rssMB >= rssMB {
+                    continue
+                }
+                let physMB = Self.physicalFootprintMB(forPID: pid) ?? rssMB
+                answer[name] = HostProcessTelemetry(pid: pid, rssMB: rssMB, physFootprintMB: physMB, cpuPercent: cpu)
+            }
+        }
+        return answer
+    }
+}

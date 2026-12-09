@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: "ci-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: "Fresh-clone build, test & packaging dry-run"
+    runs-on: macos-15
+    timeout-minutes: 40
+
+    env:
+      FRESH_CLONE_DIR: /tmp/nexus-droid-fresh-clone
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          swift --version
+          xcodebuild -version
+          python3 --version
+
+      - name: "Fresh-clone compile & test gate (RELEASE-P0-01)"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf "${FRESH_CLONE_DIR}"
+          mkdir -p "${FRESH_CLONE_DIR}"
+
+          # Export ONLY git-tracked files. Anything accidentally excluded from
+          # the clone by .gitignore must break the build here, not at release.
+          git ls-files -z | while IFS= read -r -d '' path; do
+            mkdir -p "${FRESH_CLONE_DIR}/$(dirname "${path}")"
+            cp -p "${path}" "${FRESH_CLONE_DIR}/${path}"
+          done
+
+          cd "${FRESH_CLONE_DIR}"
+          test -f Package.swift
+          swift build
+          swift test --enable-code-coverage
+
+      - name: Secret & binary hygiene scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+
+          # 1) Tracked binary blobs and raw VM / proxy artifacts.
+          binary_hits="$(git ls-files | grep -Eai '(\.apk|\.img|\.qcow2|\.pyc)$|clash.*config.*\.ya?ml$' || true)"
+          if [[ -n "${binary_hits}" ]]; then
+            echo "::error::Tracked binary or raw config artifact must not be committed."
+            printf '%s\n' "${binary_hits}"
+            fail=1
+          fi
+
+          # 2) Tracked secret containers (mirrors .gitignore).
+          container_hits="$(git ls-files | grep -Ea '(^|/)\.env$|(^|/)\.env\.(local|dev|development|prod|production)$|(^|/)secrets\.(json|ya?ml)$|\.secrets?$' || true)"
+          if [[ -n "${container_hits}" ]]; then
+            echo "::error::Tracked secret container must not be committed."
+            printf '%s\n' "${container_hits}"
+            fail=1
+          fi
+
+          # 3) Credential material inside tracked file contents.
+          scan_secrets() {
+            local label="$1"
+            local pattern="$2"
+            local hits
+            hits="$(git grep -nI -E -e "${pattern}" -- . || true)"
+            if [[ -n "${hits}" ]]; then
+              echo "::error::${label}"
+              printf '%s\n' "${hits}"
+              fail=1
+            fi
+          }
+
+          scan_secrets "Private key material detected" '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
+          scan_secrets "AWS access key ID detected" 'AKIA[0-9A-Z]{16}'
+          scan_secrets "GitHub token detected" '(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})'
+          scan_secrets "Slack token detected" 'xox[abprs]-[A-Za-z0-9-]{10,}'
+          scan_secrets "OpenAI-style secret key detected" '(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}'
+          scan_secrets "Google API key detected" 'AIza[0-9A-Za-z_-]{35}'
+          scan_secrets "Hard-coded credential assignment detected" "(api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|password|passwd)[[:space:]]*[:=][[:space:]]*[\"'][A-Za-z0-9+/=_-]{16,}[\"']"
+
+          if [[ "${fail}" -ne 0 ]]; then
+            echo "::error::Secret & binary hygiene scan failed."
+            exit 1
+          fi
+          echo "Hygiene scan passed: no tracked binaries, private keys, or credential material."
+
+      - name: "Build & sign dry-run (RELEASE-P0-03 / P1-04 / P2-01 / P3-01)"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ./scripts/build-and-install.sh --no-install
+
+          test -f dist/SHA256SUMS.txt
+          test -f dist/PROVENANCE.json
+          test -f "dist/Nexus Droid.app/Contents/Resources/PROVENANCE.json"
+
+          ( cd "dist/Nexus Droid.app" && shasum -a 256 -c ../SHA256SUMS.txt )
+
+          codesign --verify --strict --verbose=2 "dist/Nexus Droid.app/Contents/Resources/bin/nexus-droid"
+          codesign --verify --strict --verbose=2 "dist/Nexus Droid.app"
+
+          python3 -c 'import hashlib,json; p=json.load(open("dist/PROVENANCE.json", encoding="utf-8")); required={"version","build","git_commit","git_dirty","built_at_utc","arch","signing_identity","hardened_runtime","sha256"}; missing=required-set(p); assert not missing, "missing keys: %s" % sorted(missing); assert p["arch"]=="arm64", p["arch"]; assert len(p["sha256"])==2, p["sha256"]; root="dist/Nexus Droid.app/"; bad=[k for k,v in p["sha256"].items() if hashlib.sha256(open(root+k,"rb").read()).hexdigest()!=v]; assert not bad, "stale provenance hashes: %s" % bad; embedded=json.load(open(root+"Contents/Resources/PROVENANCE.json", encoding="utf-8")); assert all(embedded[k]==p[k] for k in required-{"sha256"}), "embedded metadata differs"; assert embedded["sha256"]["Contents/Resources/bin/nexus-droid"]==p["sha256"]["Contents/Resources/bin/nexus-droid"]; assert "Contents/MacOS/NexusDroid" in embedded["sha256_excluded"]; print(json.dumps(p, indent=2, sort_keys=True))'

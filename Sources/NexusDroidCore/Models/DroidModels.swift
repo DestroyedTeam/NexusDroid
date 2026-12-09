@@ -1,0 +1,1138 @@
+import CryptoKit
+import Foundation
+
+// MARK: - Single Source of Version Truth (RELEASE-P2-01)
+
+public enum NexusDroidVersion {
+    public static let current = "0.1.0"
+    public static let build = "1"
+}
+
+// MARK: - Protected AVD Guard, Name Validation, Path Containment & SHA-256 Baseline
+
+public struct ProtectedAVDState: Codable, Equatable, Sendable {
+    public let name: String
+    public let protectionState: String
+    public let iniSHA256: String?
+    public let configSHA256: String?
+
+    public init(name: String, protectionState: String, iniSHA256: String? = nil, configSHA256: String? = nil) {
+        self.name = name
+        self.protectionState = protectionState
+        self.iniSHA256 = iniSHA256
+        self.configSHA256 = configSHA256
+    }
+}
+
+public struct ProtectedAssetBaseline: Codable, Equatable, Sendable {
+    public let capturedAt: Date
+    public let fileHashes: [String: String]
+
+    public init(capturedAt: Date = Date(), fileHashes: [String: String]) {
+        self.capturedAt = capturedAt
+        self.fileHashes = fileHashes
+    }
+}
+
+public enum ProtectedAVDGuard {
+    /// Default protected AVD names that Nexus Droid must NEVER modify, root, or delete.
+    public static let defaultProtectedNames: Set<String> = [
+        "Pixel_9_API_36_Daily"
+    ]
+
+    public static func isProtected(
+        _ avdName: String,
+        customProtected: Set<String> = [],
+        unlockedNames: Set<String> = []
+    ) -> Bool {
+        if unlockedNames.contains(avdName) {
+            return false
+        }
+        return defaultProtectedNames.contains(avdName) || customProtected.contains(avdName)
+    }
+
+    /// Enforces strict AVD name validation (`^[A-Za-z0-9._-]{1,64}$`, blocking `.`, `..`, path separators).
+    public static func validateAVDName(_ avdName: String) throws {
+        guard !avdName.isEmpty,
+              avdName.count <= 64,
+              avdName != ".",
+              avdName != "..",
+              !avdName.contains(".."),
+              !avdName.contains("/"),
+              !avdName.contains("\\"),
+              avdName.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
+            throw NexusDroidError.invalidAVDName(avdName)
+        }
+    }
+
+    /// Verifies `childURL` resolves strictly inside `parentURL` (preventing symlink / `..` traversal — F-P1-003).
+    public static func verifyContainment(childURL: URL, within parentURL: URL) throws -> URL {
+        let resolvedParent = parentURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let resolvedChild = childURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = resolvedParent.hasSuffix("/") ? resolvedParent : resolvedParent + "/"
+        guard resolvedChild == resolvedParent || resolvedChild.hasPrefix(prefix) else {
+            throw NexusDroidError.pathTraversal("Path '\(resolvedChild)' escapes allowed directory '\(resolvedParent)'")
+        }
+        return URL(fileURLWithPath: resolvedChild)
+    }
+
+    public static func sha256Hex(of url: URL) throws -> String {
+        let data = try Data(contentsOf: url)
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func captureProtectedBaseline(paths: SDKPaths, protectedNames: Set<String> = defaultProtectedNames) -> ProtectedAssetBaseline {
+        var hashes: [String: String] = [:]
+        let fm = FileManager.default
+        for name in protectedNames.sorted() {
+            let ini = paths.avdHome.appendingPathComponent("\(name).ini")
+            let cfg = paths.avdHome.appendingPathComponent("\(name).avd/config.ini")
+            for url in [ini, cfg] where fm.fileExists(atPath: url.path) {
+                if let h = try? sha256Hex(of: url) {
+                    hashes[url.path] = h
+                }
+            }
+        }
+        for img in SDKLocator.installedSystemImages(paths: paths) {
+            let dir = paths.sdkRoot.appendingPathComponent("system-images/android-\(img.apiLevel)/\(img.tag)/\(img.abi)", isDirectory: true)
+            for name in ["ramdisk.img.orig", "ramdisk.img"] {
+                let url = dir.appendingPathComponent(name)
+                if fm.fileExists(atPath: url.path), let h = try? sha256Hex(of: url) {
+                    hashes[url.path] = h
+                }
+            }
+        }
+        return ProtectedAssetBaseline(fileHashes: hashes)
+    }
+
+    public static func verifyProtectedBaseline(_ baseline: ProtectedAssetBaseline) throws {
+        for (path, expected) in baseline.fileHashes.sorted(by: { $0.key < $1.key }) {
+            let url = URL(fileURLWithPath: path)
+            let actual = (try? sha256Hex(of: url)) ?? "<MISSING>"
+            guard actual == expected else {
+                throw NexusDroidError.baselineHashMismatch(path: path, expected: expected, actual: actual)
+            }
+        }
+    }
+}
+
+// MARK: - Scenario Presets
+
+public enum ScenarioPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case lightweightGoogle = "lightweight-google"
+    case packetCapture = "packet-capture"
+    case minimalAutomation = "minimal-automation"
+    case custom = "custom"
+
+    public var id: String { rawValue }
+
+    public var displayNameEN: String {
+        switch self {
+        case .lightweightGoogle: return "Lightweight Google / Multi-Account"
+        case .packetCapture: return "Packet Capture / Reverse Engineering"
+        case .minimalAutomation: return "Minimal Automation"
+        case .custom: return "Custom Configuration"
+        }
+    }
+
+    public var displayNameZH: String {
+        switch self {
+        case .lightweightGoogle: return "轻量 Google / 多账号（推荐）"
+        case .packetCapture: return "抓包 / 逆向分析"
+        case .minimalAutomation: return "极简自动化"
+        case .custom: return "自定义高阶"
+        }
+    }
+
+    public var summaryZH: String {
+        switch self {
+        case .lightweightGoogle:
+            return "Android 13 (Play Store) · 2 vCPU · 3 GB RAM · 720×1600@320dpi · 关闭动画与虚拟摄像头"
+        case .packetCapture:
+            return "Android 13 · Magisk + Zygisk + LSPosed · 系统 CA 注入 + 宿主机代理 (10.0.2.2) + 可选 Frida"
+        case .minimalAutomation:
+            return "Android 13 · 2 vCPU · 2 GB RAM · 720×1280 · 支持无头运行与自动 ADB"
+        case .custom:
+            return "自由配置 Android 11–16、GMS/AOSP 镜像、CPU/内存/磁盘、分辨率、DPI 与 GPU 模式"
+        }
+    }
+
+    public var summaryEN: String {
+        switch self {
+        case .lightweightGoogle:
+            return "Android 13 (Play Store) · 2 vCPU · 3 GB RAM · 720×1600@320dpi · Animations & virtual cameras off"
+        case .packetCapture:
+            return "Android 13 · Magisk + Zygisk + LSPosed · System CA injection + Host proxy (10.0.2.2) + Optional Frida"
+        case .minimalAutomation:
+            return "Android 13 · 2 vCPU · 2 GB RAM · 720×1280 · Headless-ready & auto-ADB"
+        case .custom:
+            return "Full control over Android 11–16, GMS/AOSP flavor, CPU, RAM, disk, resolution, DPI, and GPU mode"
+        }
+    }
+
+    public var defaultHardware: HardwareSpec {
+        switch self {
+        case .lightweightGoogle:
+            return HardwareSpec(
+                apiLevel: 33,
+                imageTag: .googleApisPlaystore,
+                abi: "arm64-v8a",
+                cpuCores: 2,
+                ramMB: 3072,
+                diskSizeGB: 12,
+                screenWidth: 720,
+                screenHeight: 1600,
+                screenDPI: 320,
+                fpsCap: 60,
+                gpuMode: .host,
+                disableAnimations: true,
+                disableCameras: true,
+                headless: false
+            )
+        case .packetCapture:
+            return HardwareSpec(
+                apiLevel: 33,
+                imageTag: .googleApisPlaystore,
+                abi: "arm64-v8a",
+                cpuCores: 2,
+                ramMB: 3072,
+                diskSizeGB: 16,
+                screenWidth: 720,
+                screenHeight: 1600,
+                screenDPI: 320,
+                fpsCap: 60,
+                gpuMode: .host,
+                disableAnimations: true,
+                disableCameras: true,
+                headless: false
+            )
+        case .minimalAutomation:
+            return HardwareSpec(
+                apiLevel: 33,
+                imageTag: .googleApisPlaystore,
+                abi: "arm64-v8a",
+                cpuCores: 2,
+                ramMB: 2048,
+                diskSizeGB: 8,
+                screenWidth: 720,
+                screenHeight: 1280,
+                screenDPI: 320,
+                fpsCap: 30,
+                gpuMode: .host,
+                disableAnimations: true,
+                disableCameras: true,
+                headless: true
+            )
+        case .custom:
+            return HardwareSpec(
+                apiLevel: 33,
+                imageTag: .googleApisPlaystore,
+                abi: "arm64-v8a",
+                cpuCores: 4,
+                ramMB: 4096,
+                diskSizeGB: 16,
+                screenWidth: 1080,
+                screenHeight: 2400,
+                screenDPI: 420,
+                fpsCap: 60,
+                gpuMode: .host,
+                disableAnimations: false,
+                disableCameras: false,
+                headless: false
+            )
+        }
+    }
+}
+
+public enum SystemImageTag: String, Codable, CaseIterable, Identifiable, Sendable {
+    case googleApisPlaystore = "google_apis_playstore"
+    case googleApis = "google_apis"
+    case aospDefault = "default"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .googleApisPlaystore: return "Google Play (GMS)"
+        case .googleApis: return "Google APIs"
+        case .aospDefault: return "AOSP Pure"
+        }
+    }
+
+    public var playStoreEnabled: Bool {
+        self == .googleApisPlaystore
+    }
+}
+
+public enum GPUMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case host = "host"
+    case auto = "auto"
+    case swiftshaderIndirect = "swiftshader_indirect"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .host: return "Host Metal (Recommended)"
+        case .auto: return "Auto"
+        case .swiftshaderIndirect: return "SwiftShader (Software)"
+        }
+    }
+}
+
+public struct HardwareSpec: Codable, Equatable, Sendable {
+    public var apiLevel: Int
+    public var imageTag: SystemImageTag
+    public var abi: String
+    public var cpuCores: Int
+    /// Pure integer megabytes (e.g. 3072). NEVER serialized with trailing "M" in config.ini!
+    public var ramMB: Int
+    public var diskSizeGB: Int
+    public var screenWidth: Int
+    public var screenHeight: Int
+    public var screenDPI: Int
+    public var fpsCap: Int
+    public var gpuMode: GPUMode
+    public var disableAnimations: Bool
+    public var disableCameras: Bool
+    public var headless: Bool
+
+    public init(
+        apiLevel: Int = 33,
+        imageTag: SystemImageTag = .googleApisPlaystore,
+        abi: String = "arm64-v8a",
+        cpuCores: Int = 2,
+        ramMB: Int = 3072,
+        diskSizeGB: Int = 12,
+        screenWidth: Int = 720,
+        screenHeight: Int = 1600,
+        screenDPI: Int = 320,
+        fpsCap: Int = 60,
+        gpuMode: GPUMode = .host,
+        disableAnimations: Bool = true,
+        disableCameras: Bool = true,
+        headless: Bool = false
+    ) {
+        self.apiLevel = apiLevel
+        self.imageTag = imageTag
+        self.abi = abi
+        self.cpuCores = cpuCores
+        self.ramMB = ramMB
+        self.diskSizeGB = diskSizeGB
+        self.screenWidth = screenWidth
+        self.screenHeight = screenHeight
+        self.screenDPI = screenDPI
+        self.fpsCap = fpsCap
+        self.gpuMode = gpuMode
+        self.disableAnimations = disableAnimations
+        self.disableCameras = disableCameras
+        self.headless = headless
+    }
+
+    public var sdkPackageID: String {
+        "system-images;android-\(apiLevel);\(imageTag.rawValue);\(abi)"
+    }
+
+    public var relativeSystemImageDir: String {
+        "system-images/android-\(apiLevel)/\(imageTag.rawValue)/\(abi)/"
+    }
+
+    public var resolutionSummary: String {
+        "\(screenWidth)×\(screenHeight) @ \(screenDPI)dpi"
+    }
+
+    /// Strict resource bounds validation (F-P2-004).
+    public func validate() throws {
+        guard (30...36).contains(apiLevel) else {
+            throw NexusDroidError.invalidConfig("Unsupported Android API level \(apiLevel) (allowed: 30–36)")
+        }
+        guard (1...8).contains(cpuCores) else {
+            throw NexusDroidError.invalidConfig("CPU cores \(cpuCores) out of range (allowed: 1–8)")
+        }
+        guard (1024...16384).contains(ramMB) else {
+            throw NexusDroidError.invalidConfig("RAM \(ramMB) MB out of range (allowed: 1024–16384)")
+        }
+        guard (4...64).contains(diskSizeGB) else {
+            throw NexusDroidError.invalidConfig("Disk size \(diskSizeGB) GB out of range (allowed: 4–64)")
+        }
+        guard (320...3840).contains(screenWidth), (480...4320).contains(screenHeight) else {
+            throw NexusDroidError.invalidConfig("Resolution \(screenWidth)×\(screenHeight) out of supported range")
+        }
+        guard (120...640).contains(screenDPI) else {
+            throw NexusDroidError.invalidConfig("DPI \(screenDPI) out of range (allowed: 120–640)")
+        }
+        guard (15...120).contains(fpsCap) else {
+            throw NexusDroidError.invalidConfig("FPS cap \(fpsCap) out of range (allowed: 15–120)")
+        }
+    }
+}
+
+// MARK: - Device Identity & Spoofing
+
+public struct DeviceIdentity: Codable, Equatable, Sendable {
+    public var presetID: String?
+    public var brand: String
+    public var manufacturer: String
+    public var model: String
+    public var device: String
+    public var product: String
+    public var miitModel: String
+    public var imei: String
+    public var imsi: String
+    public var iccid: String
+    public var phoneNumber: String
+    public var serialNo: String
+    public var androidID: String
+    public var wifiMAC: String
+    public var bluetoothMAC: String
+    public var buildFingerprint: String
+    public var region: String
+    public var locale: String
+    public var timezone: String
+    /// Optional: keep false by default on Play Store images unless user explicitly opts in
+    public var spoofBuildFingerprint: Bool
+
+    public init(
+        presetID: String? = nil,
+        brand: String,
+        manufacturer: String,
+        model: String,
+        device: String,
+        product: String,
+        miitModel: String = "",
+        imei: String,
+        imsi: String = "",
+        iccid: String = "",
+        phoneNumber: String = "",
+        serialNo: String = "",
+        androidID: String = "",
+        wifiMAC: String = "",
+        bluetoothMAC: String = "",
+        buildFingerprint: String = "",
+        region: String = "Global",
+        locale: String = "en-US",
+        timezone: String = "UTC",
+        spoofBuildFingerprint: Bool = false
+    ) {
+        self.presetID = presetID
+        self.brand = brand
+        self.manufacturer = manufacturer
+        self.model = model
+        self.device = device
+        self.product = product
+        self.miitModel = miitModel
+        self.imei = imei
+        self.imsi = imsi
+        self.iccid = iccid
+        self.phoneNumber = phoneNumber
+        self.serialNo = serialNo
+        self.androidID = androidID
+        self.wifiMAC = wifiMAC
+        self.bluetoothMAC = bluetoothMAC
+        self.buildFingerprint = buildFingerprint
+        self.region = region
+        self.locale = locale
+        self.timezone = timezone
+        self.spoofBuildFingerprint = spoofBuildFingerprint
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case presetID, brand, manufacturer, model, device, product, miitModel
+        case imei, imsi, iccid, phoneNumber, serialNo, androidID, wifiMAC, bluetoothMAC
+        case buildFingerprint, region, locale, timezone, spoofBuildFingerprint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.presetID = try c.decodeIfPresent(String.self, forKey: .presetID)
+        self.brand = try c.decode(String.self, forKey: .brand)
+        self.manufacturer = try c.decode(String.self, forKey: .manufacturer)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.device = try c.decode(String.self, forKey: .device)
+        self.product = try c.decode(String.self, forKey: .product)
+        self.miitModel = try c.decodeIfPresent(String.self, forKey: .miitModel) ?? ""
+        self.imei = try c.decode(String.self, forKey: .imei)
+        self.imsi = try c.decodeIfPresent(String.self, forKey: .imsi) ?? ""
+        self.iccid = try c.decodeIfPresent(String.self, forKey: .iccid) ?? ""
+        self.phoneNumber = try c.decodeIfPresent(String.self, forKey: .phoneNumber) ?? ""
+        self.serialNo = try c.decodeIfPresent(String.self, forKey: .serialNo) ?? ""
+        self.androidID = try c.decodeIfPresent(String.self, forKey: .androidID) ?? ""
+        self.wifiMAC = try c.decodeIfPresent(String.self, forKey: .wifiMAC) ?? ""
+        self.bluetoothMAC = try c.decodeIfPresent(String.self, forKey: .bluetoothMAC) ?? ""
+        self.buildFingerprint = try c.decodeIfPresent(String.self, forKey: .buildFingerprint) ?? ""
+        self.region = try c.decodeIfPresent(String.self, forKey: .region) ?? "Global"
+        self.locale = try c.decodeIfPresent(String.self, forKey: .locale) ?? "en-US"
+        self.timezone = try c.decodeIfPresent(String.self, forKey: .timezone) ?? "UTC"
+        self.spoofBuildFingerprint = try c.decodeIfPresent(Bool.self, forKey: .spoofBuildFingerprint) ?? false
+    }
+
+    public var displayTitle: String {
+        if miitModel.isEmpty {
+            return "\(brand) \(model)"
+        }
+        return "\(brand) \(model) (\(miitModel))"
+    }
+}
+
+public struct DeviceModelPreset: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let displayName: String
+    public let brand: String
+    public let manufacturer: String
+    public let model: String
+    public let device: String
+    public let product: String
+    public let miitModel: String
+    public let tacPrefix: String
+    public let region: String
+    public let buildFingerprint: String
+
+    public init(
+        id: String,
+        displayName: String,
+        brand: String,
+        manufacturer: String,
+        model: String,
+        device: String,
+        product: String,
+        miitModel: String,
+        tacPrefix: String,
+        region: String,
+        buildFingerprint: String
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.brand = brand
+        self.manufacturer = manufacturer
+        self.model = model
+        self.device = device
+        self.product = product
+        self.miitModel = miitModel
+        self.tacPrefix = tacPrefix
+        self.region = region
+        self.buildFingerprint = buildFingerprint
+    }
+}
+
+// MARK: - Network, Residential IP & Capture
+
+public struct ClashProxyNode: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { name }
+    public let name: String
+    public let type: String
+    public let server: String
+    public let port: Int
+    public let dialerProxy: String?
+    public let isResidentialCandidate: Bool
+    public let isGroupARelay: Bool
+    public let isGroupBRelay: Bool
+    public let rawFields: [String: String]
+    public let alpn: [String]
+
+    public init(
+        name: String,
+        type: String,
+        server: String,
+        port: Int,
+        dialerProxy: String? = nil,
+        isResidentialCandidate: Bool = false,
+        isGroupARelay: Bool = false,
+        isGroupBRelay: Bool = false,
+        rawFields: [String: String] = [:],
+        alpn: [String] = []
+    ) {
+        self.name = name
+        self.type = type
+        self.server = server
+        self.port = port
+        self.dialerProxy = dialerProxy
+        self.isResidentialCandidate = isResidentialCandidate
+        self.isGroupARelay = isGroupARelay
+        self.isGroupBRelay = isGroupBRelay
+        self.rawFields = rawFields
+        self.alpn = alpn
+    }
+
+    public var suggestedCityPreset: CityGPSPreset? {
+        let lower = name.lowercased()
+        if lower.contains("seoul") || lower.contains("kr") || name.contains("🇰🇷") {
+            return .seoul
+        }
+        if lower.contains("bristol") || lower.contains("uk") || lower.contains("london") || name.contains("🇬🇧") {
+            return .bristol
+        }
+        if lower.contains("austin") || lower.contains("us") || name.contains("🇺🇸") {
+            return .austin
+        }
+        if lower.contains("tokyo") || lower.contains("jp") || name.contains("🇯🇵") {
+            return .tokyo
+        }
+        if lower.contains("singapore") || lower.contains("sg") || name.contains("🇸🇬") {
+            return .singapore
+        }
+        return nil
+    }
+}
+
+public enum CityGPSPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case seoul
+    case bristol
+    case austin
+    case tokyo
+    case singapore
+    case london
+    case newYork
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .seoul: return "🇰🇷 Seoul"
+        case .bristol: return "🇬🇧 Bristol"
+        case .austin: return "🇺🇸 Austin"
+        case .tokyo: return "🇯🇵 Tokyo"
+        case .singapore: return "🇸🇬 Singapore"
+        case .london: return "🇬🇧 London"
+        case .newYork: return "🇺🇸 New York"
+        }
+    }
+
+    public var latitude: Double {
+        switch self {
+        case .seoul: return 37.5665
+        case .bristol: return 51.4545
+        case .austin: return 30.2672
+        case .tokyo: return 35.6762
+        case .singapore: return 1.3521
+        case .london: return 51.5074
+        case .newYork: return 40.7128
+        }
+    }
+
+    public var longitude: Double {
+        switch self {
+        case .seoul: return 126.9780
+        case .bristol: return -2.5879
+        case .austin: return -97.7431
+        case .tokyo: return 139.6503
+        case .singapore: return 103.8198
+        case .london: return -0.1278
+        case .newYork: return -74.0060
+        }
+    }
+
+    public var timezone: String {
+        switch self {
+        case .seoul: return "Asia/Seoul"
+        case .bristol, .london: return "Europe/London"
+        case .austin: return "America/Chicago"
+        case .tokyo: return "Asia/Tokyo"
+        case .singapore: return "Asia/Singapore"
+        case .newYork: return "America/New_York"
+        }
+    }
+
+    public var expectedCountryCode: String {
+        switch self {
+        case .seoul: return "KR"
+        case .bristol, .london: return "GB"
+        case .austin, .newYork: return "US"
+        case .tokyo: return "JP"
+        case .singapore: return "SG"
+        }
+    }
+
+    public var defaultLocale: String {
+        switch self {
+        case .seoul: return "ko-KR"
+        case .bristol, .london: return "en-GB"
+        case .austin, .newYork: return "en-US"
+        case .tokyo: return "ja-JP"
+        case .singapore: return "en-SG"
+        }
+    }
+}
+
+public struct EgressStatus: Codable, Equatable, Sendable {
+    public let ip: String
+    public let country: String
+    public let city: String
+    public let org: String
+    public let checkedAt: Date
+
+    public init(ip: String, country: String, city: String = "", org: String = "", checkedAt: Date = Date()) {
+        self.ip = ip
+        self.country = country
+        self.city = city
+        self.org = org
+        self.checkedAt = checkedAt
+    }
+
+    public var summary: String {
+        let place = [city, country].filter { !$0.isEmpty }.joined(separator: ", ")
+        return place.isEmpty ? ip : "\(ip) (\(place))"
+    }
+}
+
+public struct PacketCaptureConfig: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var hostProxyHost: String
+    public var hostProxyPort: Int
+    public var installedCAHash: String?
+    public var installedCALabel: String?
+
+    public init(
+        enabled: Bool = false,
+        hostProxyHost: String = "10.0.2.2",
+        hostProxyPort: Int = 9090,
+        installedCAHash: String? = nil,
+        installedCALabel: String? = nil
+    ) {
+        self.enabled = enabled
+        self.hostProxyHost = hostProxyHost
+        self.hostProxyPort = hostProxyPort
+        self.installedCAHash = installedCAHash
+        self.installedCALabel = installedCALabel
+    }
+}
+
+public enum NetworkThrottleProfile: String, Codable, CaseIterable, Identifiable, Sendable {
+    case full
+    case lte
+    case hsdpa
+    case umts
+    case edge
+    case gprs
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .full: return "Wi-Fi / Full"
+        case .lte: return "5G / LTE"
+        case .hsdpa: return "4G / HSDPA"
+        case .umts: return "3G / UMTS"
+        case .edge: return "2G / EDGE"
+        case .gprs: return "Slow / GPRS"
+        }
+    }
+
+    public var emulatorSpeedArg: String { rawValue }
+    public var emulatorDelayArg: String {
+        switch self {
+        case .full: return "none"
+        case .lte: return "none"
+        case .hsdpa: return "umts"
+        case .umts: return "umts"
+        case .edge: return "edge"
+        case .gprs: return "gprs"
+        }
+    }
+}
+
+// MARK: - Root & Module Ecosystem
+
+public struct MagiskModuleInfo: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let version: String
+    public let author: String
+    public let enabled: Bool
+
+    public init(id: String, name: String, version: String = "", author: String = "", enabled: Bool = true) {
+        self.id = id
+        self.name = name
+        self.version = version
+        self.author = author
+        self.enabled = enabled
+    }
+}
+
+public enum RecommendedModuleKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case magisk
+    case zygisk
+    case lsposed
+    case systemCA
+    case playIntegrityFix
+    case shamiko
+    case fridaServer
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .magisk: return "Magisk (rootAVD)"
+        case .zygisk: return "Zygisk Runtime"
+        case .lsposed: return "LSPosed (Zygisk)"
+        case .systemCA: return "System CA Injector"
+        case .playIntegrityFix: return "PlayIntegrityFix"
+        case .shamiko: return "Shamiko (Zygisk Hide)"
+        case .fridaServer: return "Frida Server (arm64)"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .magisk: return "Ramdisk patch with auto ramdisk.img.orig backup & permanent Shell su"
+        case .zygisk: return "Enable Zygisk inside Magisk settings database"
+        case .lsposed: return "Java-layer Xposed hooks for IMEI / SSL pinning / reverse engineering"
+        case .systemCA: return "Inject proxy CA into /system/etc/security/cacerts (Android 13) or Conscrypt (14+)"
+        case .playIntegrityFix: return "Improve Play Integrity / GMS compatibility on rooted AVDs"
+        case .shamiko: return "Hide root from sensitive banking / social apps via DenyList"
+        case .fridaServer: return "Dynamic instrumentation daemon on port 27042"
+        }
+    }
+}
+
+public struct RootStatus: Codable, Equatable, Sendable {
+    public var isRooted: Bool
+    public var magiskVersion: String?
+    public var zygiskEnabled: Bool
+    public var shellAutoGranted: Bool
+    public var ramdiskBackupExists: Bool
+    public var modules: [MagiskModuleInfo]
+
+    public init(
+        isRooted: Bool = false,
+        magiskVersion: String? = nil,
+        zygiskEnabled: Bool = false,
+        shellAutoGranted: Bool = false,
+        ramdiskBackupExists: Bool = false,
+        modules: [MagiskModuleInfo] = []
+    ) {
+        self.isRooted = isRooted
+        self.magiskVersion = magiskVersion
+        self.zygiskEnabled = zygiskEnabled
+        self.shellAutoGranted = shellAutoGranted
+        self.ramdiskBackupExists = ramdiskBackupExists
+        self.modules = modules
+    }
+}
+
+// MARK: - Instance Runtime & Metadata
+
+public enum InstanceState: String, Codable, Equatable, Sendable {
+    case stopped
+    case booting
+    case running
+}
+
+public struct HostProcessTelemetry: Codable, Equatable, Sendable {
+    public let pid: Int32
+    public let rssMB: Double
+    public let physFootprintMB: Double
+    public let cpuPercent: Double
+    public let guestMemTotalMB: Int?
+    public let grpcHeartbeat: Int64?
+
+    public init(
+        pid: Int32,
+        rssMB: Double,
+        physFootprintMB: Double? = nil,
+        cpuPercent: Double,
+        guestMemTotalMB: Int? = nil,
+        grpcHeartbeat: Int64? = nil
+    ) {
+        self.pid = pid
+        self.rssMB = rssMB
+        self.physFootprintMB = physFootprintMB ?? rssMB
+        self.cpuPercent = cpuPercent
+        self.guestMemTotalMB = guestMemTotalMB
+        self.grpcHeartbeat = grpcHeartbeat
+    }
+}
+
+public struct SnapshotInfo: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { tag }
+    public let tag: String
+    public let sizeDescription: String
+    public let createdAt: String
+
+    public init(tag: String, sizeDescription: String = "", createdAt: String = "") {
+        self.tag = tag
+        self.sizeDescription = sizeDescription
+        self.createdAt = createdAt
+    }
+}
+
+public struct InstalledAppInfo: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { packageName }
+    public let packageName: String
+    public let apkPath: String
+
+    public init(packageName: String, apkPath: String = "") {
+        self.packageName = packageName
+        self.apkPath = apkPath
+    }
+}
+
+public struct SystemImageInfo: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { packageID }
+    public let packageID: String
+    public let apiLevel: Int
+    public let tag: String
+    public let abi: String
+    public let isInstalled: Bool
+    public let hasRamdiskBackup: Bool
+
+    public init(
+        packageID: String,
+        apiLevel: Int,
+        tag: String,
+        abi: String,
+        isInstalled: Bool,
+        hasRamdiskBackup: Bool = false
+    ) {
+        self.packageID = packageID
+        self.apiLevel = apiLevel
+        self.tag = tag
+        self.abi = abi
+        self.isInstalled = isInstalled
+        self.hasRamdiskBackup = hasRamdiskBackup
+    }
+}
+
+/// Persisted sidecar metadata per AVD in ~/Library/Application Support/NexusDroid/instances/<name>.json.
+/// NEVER stores Clash credentials/passwords — only node names & non-secret preferences!
+public struct InstanceMetadata: Codable, Equatable, Sendable {
+    public var avdName: String
+    public var scenario: ScenarioPreset
+    public var deviceIdentity: DeviceIdentity?
+    public var boundProxyNode: String?
+    public var fallbackProxyNode: String?
+    public var boundCityPreset: CityGPSPreset?
+    public var packetCapture: PacketCaptureConfig
+    public var clipboardSyncEnabled: Bool
+    public var networkProfile: NetworkThrottleProfile
+    public var rootEnabled: Bool
+    public var notes: String
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        avdName: String,
+        scenario: ScenarioPreset = .lightweightGoogle,
+        deviceIdentity: DeviceIdentity? = nil,
+        boundProxyNode: String? = nil,
+        fallbackProxyNode: String? = nil,
+        boundCityPreset: CityGPSPreset? = nil,
+        packetCapture: PacketCaptureConfig = PacketCaptureConfig(),
+        clipboardSyncEnabled: Bool = true,
+        networkProfile: NetworkThrottleProfile = .full,
+        rootEnabled: Bool = false,
+        notes: String = "",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.avdName = avdName
+        self.scenario = scenario
+        self.deviceIdentity = deviceIdentity
+        self.boundProxyNode = boundProxyNode
+        self.fallbackProxyNode = fallbackProxyNode
+        self.boundCityPreset = boundCityPreset
+        self.packetCapture = packetCapture
+        self.clipboardSyncEnabled = clipboardSyncEnabled
+        self.networkProfile = networkProfile
+        self.rootEnabled = rootEnabled
+        self.notes = notes
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case avdName, scenario, deviceIdentity, boundProxyNode, fallbackProxyNode, boundCityPreset
+        case packetCapture, clipboardSyncEnabled, networkProfile, rootEnabled, notes, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.avdName = try c.decode(String.self, forKey: .avdName)
+        self.scenario = try c.decodeIfPresent(ScenarioPreset.self, forKey: .scenario) ?? .lightweightGoogle
+        self.deviceIdentity = try c.decodeIfPresent(DeviceIdentity.self, forKey: .deviceIdentity)
+        self.boundProxyNode = try c.decodeIfPresent(String.self, forKey: .boundProxyNode)
+        self.fallbackProxyNode = try c.decodeIfPresent(String.self, forKey: .fallbackProxyNode)
+        self.boundCityPreset = try c.decodeIfPresent(CityGPSPreset.self, forKey: .boundCityPreset)
+        self.packetCapture = try c.decodeIfPresent(PacketCaptureConfig.self, forKey: .packetCapture) ?? PacketCaptureConfig()
+        self.clipboardSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardSyncEnabled) ?? true
+        self.networkProfile = try c.decodeIfPresent(NetworkThrottleProfile.self, forKey: .networkProfile) ?? .full
+        self.rootEnabled = try c.decodeIfPresent(Bool.self, forKey: .rootEnabled) ?? false
+        self.notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+}
+
+public struct AVDInstance: Codable, Identifiable, Equatable, Sendable {
+    public var id: String { name }
+    public let name: String
+    public let avdDirectoryPath: String
+    public let iniPath: String
+    public let isProtected: Bool
+    public var state: InstanceState
+    public var adbSerial: String?
+    public var consolePort: Int?
+    public var hardware: HardwareSpec
+    public var metadata: InstanceMetadata
+    public var telemetry: HostProcessTelemetry?
+    public var rootStatus: RootStatus
+    public var egress: EgressStatus?
+
+    public init(
+        name: String,
+        avdDirectoryPath: String,
+        iniPath: String,
+        isProtected: Bool,
+        state: InstanceState = .stopped,
+        adbSerial: String? = nil,
+        consolePort: Int? = nil,
+        hardware: HardwareSpec,
+        metadata: InstanceMetadata,
+        telemetry: HostProcessTelemetry? = nil,
+        rootStatus: RootStatus = RootStatus(),
+        egress: EgressStatus? = nil
+    ) {
+        self.name = name
+        self.avdDirectoryPath = avdDirectoryPath
+        self.iniPath = iniPath
+        self.isProtected = isProtected
+        self.state = state
+        self.adbSerial = adbSerial
+        self.consolePort = consolePort
+        self.hardware = hardware
+        self.metadata = metadata
+        self.telemetry = telemetry
+        self.rootStatus = rootStatus
+        self.egress = egress
+    }
+}
+
+// MARK: - Creation Request & Doctor Report
+
+public struct AVDCreationRequest: Codable, Equatable, Sendable {
+    public var name: String
+    public var scenario: ScenarioPreset
+    public var hardware: HardwareSpec
+    public var deviceIdentity: DeviceIdentity?
+    public var boundProxyNode: String?
+    public var fallbackProxyNode: String?
+    public var boundCityPreset: CityGPSPreset?
+    public var packetCapture: PacketCaptureConfig
+
+    public init(
+        name: String,
+        scenario: ScenarioPreset = .lightweightGoogle,
+        hardware: HardwareSpec? = nil,
+        deviceIdentity: DeviceIdentity? = nil,
+        boundProxyNode: String? = nil,
+        fallbackProxyNode: String? = nil,
+        boundCityPreset: CityGPSPreset? = nil,
+        packetCapture: PacketCaptureConfig = PacketCaptureConfig()
+    ) {
+        self.name = name
+        self.scenario = scenario
+        self.hardware = hardware ?? scenario.defaultHardware
+        self.deviceIdentity = deviceIdentity
+        self.boundProxyNode = boundProxyNode
+        self.fallbackProxyNode = fallbackProxyNode
+        self.boundCityPreset = boundCityPreset
+        self.packetCapture = packetCapture
+    }
+}
+
+public struct DoctorReport: Codable, Equatable, Sendable {
+    public struct CheckItem: Codable, Identifiable, Equatable, Sendable {
+        public var id: String { name }
+        public let name: String
+        public let ok: Bool
+        public let detail: String
+        public init(name: String, ok: Bool, detail: String) {
+            self.name = name
+            self.ok = ok
+            self.detail = detail
+        }
+    }
+
+    public let checks: [CheckItem]
+    public let installedImages: [SystemImageInfo]
+    public let protectedAVDs: [String]
+    public let sdkReady: Bool
+    public let jbrDetected: Bool
+    public let protectedAVDStates: [ProtectedAVDState]
+    public var allCriticalOK: Bool { sdkReady && jbrDetected && checks.allSatisfy(\.ok) }
+
+    public init(
+        checks: [CheckItem],
+        installedImages: [SystemImageInfo],
+        protectedAVDs: [String],
+        sdkReady: Bool = true,
+        jbrDetected: Bool = true,
+        protectedAVDStates: [ProtectedAVDState] = []
+    ) {
+        self.checks = checks
+        self.installedImages = installedImages
+        self.protectedAVDs = protectedAVDs
+        self.sdkReady = sdkReady
+        self.jbrDetected = jbrDetected
+        self.protectedAVDStates = protectedAVDStates
+    }
+}
+
+// MARK: - Errors
+
+public enum NexusDroidError: LocalizedError, Sendable {
+    case protectedAVD(String)
+    case avdNotFound(String)
+    case avdAlreadyExists(String)
+    case avdNotRunning(String)
+    case invalidAVDName(String)
+    case pathTraversal(String)
+    case baselineHashMismatch(path: String, expected: String, actual: String)
+    case confirmationRequired(String)
+    case verificationFailed(String)
+    case sdkToolMissing(String)
+    case processFailed(command: String, exitCode: Int32, stderr: String)
+    case processTimedOut(command: String, seconds: TimeInterval)
+    case invalidConfig(String)
+    case assetMissing(String)
+    case sqliteFailure(String)
+    case proxyNodeNotFound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .protectedAVD(let name):
+            return "Refusing destructive or mutating operation on protected AVD '\(name)'."
+        case .avdNotFound(let name):
+            return "AVD '\(name)' was not found."
+        case .avdAlreadyExists(let name):
+            return "AVD '\(name)' already exists."
+        case .avdNotRunning(let name):
+            return "AVD '\(name)' is not currently running."
+        case .invalidAVDName(let name):
+            return "Invalid AVD name '\(name)'. Use 1–64 letters, digits, underscores, dots, or hyphens without path separators."
+        case .pathTraversal(let msg):
+            return "Path containment violation: \(msg)"
+        case .baselineHashMismatch(let path, let expected, let actual):
+            return "Protected asset integrity mismatch for '\(path)': expected SHA-256 \(expected), got \(actual)"
+        case .confirmationRequired(let op):
+            return "Explicit confirmation required for dangerous operation: \(op) (pass --confirm-dangerous)"
+        case .verificationFailed(let detail):
+            return "Verification failed: \(detail)"
+        case .sdkToolMissing(let tool):
+            return "Android SDK tool missing: \(tool)"
+        case .processFailed(let cmd, let code, let stderr):
+            let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "Command failed (exit \(code)): \(cmd)\(trimmed.isEmpty ? "" : " — \(trimmed)")"
+        case .processTimedOut(let cmd, let seconds):
+            return "Command timed out after \(Int(seconds))s: \(cmd)"
+        case .invalidConfig(let msg):
+            return "Invalid configuration: \(msg)"
+        case .assetMissing(let path):
+            return "Required asset missing: \(path)"
+        case .sqliteFailure(let msg):
+            return "SQLite operation failed: \(msg)"
+        case .proxyNodeNotFound(let name):
+            return "Clash proxy node '\(name)' was not found in host or staged config."
+        }
+    }
+}

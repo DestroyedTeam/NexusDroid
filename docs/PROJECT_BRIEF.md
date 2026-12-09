@@ -51,7 +51,7 @@ The user now wants a dedicated **native macOS App named `Nexus Droid`** (part of
 - **Battle-Tested Pitfalls Already Solved (MUST Preserve in Nexus Droid)**:
   1. **`hw.ramSize=3072` (NO trailing `M`)**: Android Emulator ignores values with a trailing `M` suffix and silently falls back to ~2.4 GB. Always write pure integer megabytes in `config.ini`.
   2. **Host Clash Party Fake-IP DNS Hijacking**: Plain UDP DNS (`223.5.5.5:53`) inside an AVD gets intercepted by host Mac Clash Party TUN fake-IP (`198.18.x.x`), breaking remote proxy dialing. Inside generated Clash Meta configs, ALWAYS use IP-based DoH (`https://223.5.5.5/dns-query`, `https://1.12.12.12/dns-query`) for `proxy-server-nameserver`.
-  3. **InfiniPort Transit Relay Stability**: `ᴮ`-group relays (`f4dbeaed...kunlun-oss.com`) suffered intermittent `EOF`; `ᴬ`-group relays (`a4d1dff4...kunlun-oss.com`) were rock-solid.
+  3. **InfiniPort Transit Relay Stability**: `ᴮ`-group relays (`<group-b-relay-host>`) suffered intermittent `EOF`; `ᴬ`-group relays (`<group-a-relay-host>`) were rock-solid.
   4. **ADB Root Shell Piping**: `adb shell su -c "cmd1; cmd2"` splits `;` on the non-root shell side; always pipe multi-command root scripts to `adb shell su` stdin.
   5. **Clash Meta Room SQLite Injection**: Pull `profiles`, `profiles-wal`, and `profiles-shm` together and run `PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;` before updating and pushing back.
   6. **Android 13 CA Capture Advantage**: Android 13 still uses `/system/etc/security/cacerts` (simpler than Android 14+ APEX `conscrypt`), making system CA injection via Magisk module straightforward.

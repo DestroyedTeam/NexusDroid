@@ -4,8 +4,16 @@ dist/
 *.xcodeproj/
 *.xcworkspace/
 .DS_Store
+__pycache__/
+*.pyc
 *.apk
 *.img
 *.qcow2
-*secret*
+.env
+.env.*
+*.secret
+*.secrets
+secrets.json
+secrets.yaml
 *clash*config*.yaml
+!Sources/**/SecretRedactor.swift

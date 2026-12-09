@@ -1,0 +1,195 @@
+import Foundation
+
+public struct ProcessResult: Sendable, Equatable {
+    public let exitCode: Int32
+    public let stdout: String
+    public let stderr: String
+    public let stdoutData: Data
+
+    public init(exitCode: Int32, stdout: String, stderr: String, stdoutData: Data = Data()) {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.stdoutData = stdoutData
+    }
+
+    public var succeeded: Bool { exitCode == 0 }
+}
+
+public protocol ProcessRunning: Sendable {
+    func run(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        workingDirectory: URL?,
+        stdinData: Data?,
+        timeout: TimeInterval
+    ) async throws -> ProcessResult
+}
+
+public extension ProcessRunning {
+    func run(
+        executable: String,
+        arguments: [String] = [],
+        environment: [String: String] = [:],
+        workingDirectory: URL? = nil,
+        stdin: String? = nil,
+        timeout: TimeInterval = 60
+    ) async throws -> ProcessResult {
+        try await run(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            workingDirectory: workingDirectory,
+            stdinData: stdin?.data(using: .utf8),
+            timeout: timeout
+        )
+    }
+}
+
+public final class SystemProcessRunner: ProcessRunning, @unchecked Sendable {
+    public static let shared = SystemProcessRunner()
+
+    public init() {}
+
+    public func run(
+        executable: String,
+        arguments: [String] = [],
+        environment: [String: String] = [:],
+        workingDirectory: URL? = nil,
+        stdinData: Data? = nil,
+        timeout: TimeInterval = 60
+    ) async throws -> ProcessResult {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.arguments = arguments
+
+                var env = ProcessInfo.processInfo.environment
+                for (k, v) in environment {
+                    env[k] = v
+                }
+                process.environment = env
+
+                if let workingDirectory {
+                    process.currentDirectoryURL = workingDirectory
+                }
+
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+
+                let stdinPipe = Pipe()
+                process.standardInput = stdinPipe
+
+                final class DataBox: @unchecked Sendable {
+                    private let lock = NSLock()
+                    private var value = Data()
+                    func set(_ data: Data) { lock.lock(); value = data; lock.unlock() }
+                    func get() -> Data { lock.lock(); defer { lock.unlock() }; return value }
+                }
+                let outBox = DataBox()
+                let errBox = DataBox()
+
+                let readGroup = DispatchGroup()
+                readGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    outBox.set(data)
+                    readGroup.leave()
+                }
+
+                readGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    errBox.set(data)
+                    readGroup.leave()
+                }
+
+                do {
+                    try process.run()
+                } catch {
+                    try? stdinPipe.fileHandleForWriting.close()
+                    continuation.resume(throwing: error)
+                    return
+                }
+
+                if let stdinData, !stdinData.isEmpty {
+                    stdinPipe.fileHandleForWriting.write(stdinData)
+                }
+                try? stdinPipe.fileHandleForWriting.close()
+
+                let sem = DispatchSemaphore(value: 0)
+                process.terminationHandler = { _ in
+                    sem.signal()
+                }
+
+                let waitResult = sem.wait(timeout: .now() + timeout)
+                if waitResult == .timedOut {
+                    process.terminate()
+                    _ = sem.wait(timeout: .now() + 2)
+                    if process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                    }
+                    let cmdDesc = ([executable] + arguments).joined(separator: " ")
+                    continuation.resume(throwing: NexusDroidError.processTimedOut(command: cmdDesc, seconds: timeout))
+                    return
+                }
+
+                readGroup.wait()
+                let finalOut = outBox.get()
+                let finalErr = errBox.get()
+
+                let result = ProcessResult(
+                    exitCode: process.terminationStatus,
+                    stdout: String(decoding: finalOut, as: UTF8.self),
+                    stderr: String(decoding: finalErr, as: UTF8.self),
+                    stdoutData: finalOut
+                )
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    /// Launches a detached background process (e.g., Android Emulator) and returns its PID immediately.
+    @discardableResult
+    public func launchDetached(
+        executable: String,
+        arguments: [String],
+        environment: [String: String] = [:],
+        workingDirectory: URL? = nil,
+        logFileURL: URL? = nil
+    ) throws -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        var env = ProcessInfo.processInfo.environment
+        for (k, v) in environment {
+            env[k] = v
+        }
+        process.environment = env
+
+        if let workingDirectory {
+            process.currentDirectoryURL = workingDirectory
+        }
+
+        if let logFileURL {
+            FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
+            if let handle = FileHandle(forWritingAtPath: logFileURL.path) {
+                _ = try? handle.seekToEnd()
+                process.standardOutput = handle
+                process.standardError = handle
+            }
+        } else {
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+        }
+        process.standardInput = FileHandle.nullDevice
+
+        try process.run()
+        return process.processIdentifier
+    }
+}
