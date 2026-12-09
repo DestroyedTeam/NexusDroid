@@ -13,6 +13,7 @@ struct CreationWizardView: View {
     @State private var step: Int = 1
     @State private var scenario: ScenarioPreset = .lightweightGoogle
     @State private var avdName: String = "AVD_KR_Seoul"
+    @State private var customDisplayName: String = ""
     @State private var hardware: HardwareSpec = ScenarioPreset.lightweightGoogle.defaultHardware
     @State private var ramText: String = "3072"
     @State private var selectedPresetID: String = DeviceIdentityEngine.presetLibrary.first?.id ?? "samsung-sm-s9180"
@@ -258,6 +259,21 @@ struct CreationWizardView: View {
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(NexusTokens.dangerForeground(for: colorScheme))
                             }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                BrandIconBadgeView(
+                                    brand: DeviceBrandIcon.resolve(brand: identity.brand, presetID: identity.presetID, model: identity.model),
+                                    size: 16,
+                                    cornerRadius: 4
+                                )
+                                Text(localization.tr("显示名称（可选）", "Display Name (Optional)"))
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            TextField("\(identity.brand) \(identity.model)", text: $customDisplayName)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12.5))
                         }
 
                         VStack(alignment: .leading, spacing: 4) {
@@ -824,6 +840,7 @@ struct CreationWizardView: View {
         )
         let request = AVDCreationRequest(
             name: avdName.trimmingCharacters(in: .whitespacesAndNewlines),
+            displayName: customDisplayName,
             scenario: scenario,
             hardware: hardware,
             deviceIdentity: normalizedIdentity,

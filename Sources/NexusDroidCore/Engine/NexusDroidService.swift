@@ -215,6 +215,25 @@ public final class NexusDroidService: @unchecked Sendable {
         try metadataStore.save(metadata)
     }
 
+    @discardableResult
+    public func updateDisplayBranding(
+        avdName: String,
+        displayName: String?,
+        customBrandIcon: DeviceBrandIcon? = nil,
+        clearCustomBrandIcon: Bool = false
+    ) async throws -> AVDInstance {
+        try assertJournalHealthy()
+        try assertMutable(avdName)
+        return try await withProtectedBaselineGate {
+            try await avdManager.updateDisplayBranding(
+                avdName: avdName,
+                displayName: displayName,
+                customBrandIcon: customBrandIcon,
+                clearCustomBrandIcon: clearCustomBrandIcon
+            )
+        }
+    }
+
     public func startInstance(
         avdName: String,
         coldBoot: Bool = false,
@@ -315,8 +334,16 @@ public final class NexusDroidService: @unchecked Sendable {
         var meta = metadataStore.load(avdName: avdName)
         meta.deviceIdentity = identity
         try metadataStore.save(meta)
+        let configURL = paths.avdHome.appendingPathComponent("\(avdName).avd", isDirectory: true).appendingPathComponent("config.ini")
+        if FileManager.default.fileExists(atPath: configURL.path),
+           var cfg = try? AVDConfigINI(url: configURL) {
+            cfg.displayName = meta.resolvedDisplayName
+            try? cfg.write(to: configURL)
+        }
         if let running = try await adb.mapRunningAVDs()[avdName] {
-            return try await deviceIdentity.applyIdentity(serial: running.serial, identity: identity)
+            let result = try await deviceIdentity.applyIdentity(serial: running.serial, identity: identity)
+            await avdManager.syncGuestDeviceName(serial: running.serial, displayName: meta.resolvedDisplayName)
+            return result
         }
         return IdentityVerificationResult(
             brand: identity.brand,

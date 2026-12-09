@@ -1107,10 +1107,156 @@ public struct SystemImageInfo: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+// MARK: - Brand Icons & Display Naming
+
+/// Recognizable default brand badges covering all 19 built-in device brands plus generic Android fallback.
+public enum DeviceBrandIcon: String, Codable, CaseIterable, Identifiable, Sendable {
+    case samsung
+    case google
+    case xiaomi
+    case redmi
+    case poco
+    case oneplus
+    case oppo
+    case realme
+    case vivo
+    case iqoo
+    case honor
+    case huawei
+    case sony
+    case asus
+    case motorola
+    case nothing
+    case meizu
+    case nubia
+    case redmagic
+    case generic
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .samsung: return "Samsung"
+        case .google: return "Google"
+        case .xiaomi: return "Xiaomi"
+        case .redmi: return "Redmi"
+        case .poco: return "POCO"
+        case .oneplus: return "OnePlus"
+        case .oppo: return "OPPO"
+        case .realme: return "realme"
+        case .vivo: return "vivo"
+        case .iqoo: return "iQOO"
+        case .honor: return "HONOR"
+        case .huawei: return "Huawei"
+        case .sony: return "Sony"
+        case .asus: return "ASUS"
+        case .motorola: return "Motorola"
+        case .nothing: return "Nothing"
+        case .meizu: return "Meizu"
+        case .nubia: return "nubia"
+        case .redmagic: return "RedMagic"
+        case .generic: return "Android"
+        }
+    }
+
+    public var monogram: String {
+        switch self {
+        case .samsung: return "S"
+        case .google: return "G"
+        case .xiaomi: return "mi"
+        case .redmi: return "R"
+        case .poco: return "PO"
+        case .oneplus: return "1+"
+        case .oppo: return "OP"
+        case .realme: return "rm"
+        case .vivo: return "vi"
+        case .iqoo: return "iQ"
+        case .honor: return "HN"
+        case .huawei: return "HW"
+        case .sony: return "SN"
+        case .asus: return "AS"
+        case .motorola: return "M"
+        case .nothing: return "N·"
+        case .meizu: return "MZ"
+        case .nubia: return "nb"
+        case .redmagic: return "RM"
+        case .generic: return "AD"
+        }
+    }
+
+    public var accentHex: String {
+        switch self {
+        case .samsung: return "#1428A0"
+        case .google: return "#4285F4"
+        case .xiaomi: return "#FF6900"
+        case .redmi: return "#E53935"
+        case .poco: return "#FFD400"
+        case .oneplus: return "#EB0028"
+        case .oppo: return "#1EA85B"
+        case .realme: return "#FFC915"
+        case .vivo: return "#415FFF"
+        case .iqoo: return "#FF9F0A"
+        case .honor: return "#00A6E8"
+        case .huawei: return "#CF0A2C"
+        case .sony: return "#1E293B"
+        case .asus: return "#00539B"
+        case .motorola: return "#5C92FA"
+        case .nothing: return "#D71921"
+        case .meizu: return "#008CFF"
+        case .nubia: return "#D92B2B"
+        case .redmagic: return "#FF2A55"
+        case .generic: return "#0EA5E9"
+        }
+    }
+
+    public var foregroundHex: String {
+        switch self {
+        case .poco, .realme: return "#111827"
+        default: return "#FFFFFF"
+        }
+    }
+
+    /// Resolves the best matching brand icon from brand/presetID/model/avdName.
+    public static func resolve(
+        brand: String? = nil,
+        presetID: String? = nil,
+        model: String? = nil,
+        avdName: String? = nil
+    ) -> DeviceBrandIcon {
+        let candidates = [brand, presetID, model, avdName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        for text in candidates {
+            if text.contains("redmagic") || text.contains("red magic") { return .redmagic }
+            if text.contains("redmi") { return .redmi }
+            if text.contains("poco") { return .poco }
+            if text.contains("xiaomi") || text == "mi" { return .xiaomi }
+            if text.contains("samsung") || text.contains("galaxy") { return .samsung }
+            if text.contains("google") || text.contains("pixel") { return .google }
+            if text.contains("oneplus") || text.contains("one plus") { return .oneplus }
+            if text.contains("oppo") { return .oppo }
+            if text.contains("realme") { return .realme }
+            if text.contains("iqoo") { return .iqoo }
+            if text.contains("vivo") { return .vivo }
+            if text.contains("honor") { return .honor }
+            if text.contains("huawei") { return .huawei }
+            if text.contains("sony") || text.contains("xperia") { return .sony }
+            if text.contains("asus") || text.contains("rog") || text.contains("zenfone") { return .asus }
+            if text.contains("motorola") || text.contains("moto") { return .motorola }
+            if text.contains("nothing") { return .nothing }
+            if text.contains("meizu") { return .meizu }
+            if text.contains("nubia") { return .nubia }
+        }
+        return .generic
+    }
+}
+
 /// Persisted sidecar metadata per AVD in ~/Library/Application Support/NexusDroid/instances/<name>.json.
 /// NEVER stores Clash credentials/passwords — only node names & non-secret preferences!
 public struct InstanceMetadata: Codable, Equatable, Sendable {
     public var avdName: String
+    public var displayName: String?
+    public var customBrandIcon: DeviceBrandIcon?
     public var scenario: ScenarioPreset
     public var deviceIdentity: DeviceIdentity?
     public var boundProxyNode: String?
@@ -1128,6 +1274,8 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
 
     public init(
         avdName: String,
+        displayName: String? = nil,
+        customBrandIcon: DeviceBrandIcon? = nil,
         scenario: ScenarioPreset = .lightweightGoogle,
         deviceIdentity: DeviceIdentity? = nil,
         boundProxyNode: String? = nil,
@@ -1144,6 +1292,8 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
         manualProxySummary: ManualProxySummary? = nil
     ) {
         self.avdName = avdName
+        self.displayName = Self.sanitizedDisplayName(displayName)
+        self.customBrandIcon = customBrandIcon
         self.scenario = scenario
         self.deviceIdentity = deviceIdentity
         self.boundProxyNode = boundProxyNode
@@ -1160,14 +1310,59 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
         self.manualProxySummary = manualProxySummary
     }
 
+    public static func sanitizedDisplayName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw
+            .unicodeScalars
+            .filter { $0.value >= 0x20 && $0.value != 0x7F && $0.value != 0x85 && $0.value != 0x2028 && $0.value != 0x2029 }
+            .map(String.init)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(64))
+    }
+
+    /// Resolves the user-facing display name:
+    /// custom `displayName` -> model default (`Brand Model`) -> fallback `avdName`.
+    public var resolvedDisplayName: String {
+        if let custom = Self.sanitizedDisplayName(displayName) {
+            return custom
+        }
+        if let id = deviceIdentity {
+            let brand = id.brand.trimmingCharacters(in: .whitespacesAndNewlines)
+            let model = id.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !brand.isEmpty && !model.isEmpty {
+                return model.lowercased().hasPrefix(brand.lowercased()) ? model : "\(brand) \(model)"
+            }
+            if !model.isEmpty { return model }
+            if !brand.isEmpty { return brand }
+        }
+        return avdName
+    }
+
+    /// Resolves the brand icon: optional custom override -> brand inferred from device identity or AVD name.
+    public var resolvedBrandIcon: DeviceBrandIcon {
+        if let customBrandIcon {
+            return customBrandIcon
+        }
+        return DeviceBrandIcon.resolve(
+            brand: deviceIdentity?.brand,
+            presetID: deviceIdentity?.presetID,
+            model: deviceIdentity?.model,
+            avdName: avdName
+        )
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case avdName, scenario, deviceIdentity, boundProxyNode, fallbackProxyNode, boundCityPreset
+        case avdName, displayName, customBrandIcon, scenario, deviceIdentity, boundProxyNode, fallbackProxyNode, boundCityPreset
         case packetCapture, clipboardSyncEnabled, networkProfile, rootEnabled, managedByNexusDroid, notes, createdAt, updatedAt, manualProxySummary
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.avdName = try c.decode(String.self, forKey: .avdName)
+        self.displayName = Self.sanitizedDisplayName(try c.decodeIfPresent(String.self, forKey: .displayName))
+        self.customBrandIcon = try c.decodeIfPresent(DeviceBrandIcon.self, forKey: .customBrandIcon)
         self.scenario = try c.decodeIfPresent(ScenarioPreset.self, forKey: .scenario) ?? .lightweightGoogle
         self.deviceIdentity = try c.decodeIfPresent(DeviceIdentity.self, forKey: .deviceIdentity)
         self.boundProxyNode = try c.decodeIfPresent(String.self, forKey: .boundProxyNode)
@@ -1200,6 +1395,14 @@ public struct AVDInstance: Codable, Identifiable, Equatable, Sendable {
     public var rootStatus: RootStatus
     public var egress: EgressStatus?
     public var lastErrorSummary: String?
+
+    public var effectiveDisplayName: String {
+        metadata.resolvedDisplayName
+    }
+
+    public var effectiveBrandIcon: DeviceBrandIcon {
+        metadata.resolvedBrandIcon
+    }
 
     public init(
         name: String,
@@ -1236,6 +1439,8 @@ public struct AVDInstance: Codable, Identifiable, Equatable, Sendable {
 
 public struct AVDCreationRequest: Codable, Equatable, Sendable {
     public var name: String
+    public var displayName: String?
+    public var customBrandIcon: DeviceBrandIcon?
     public var scenario: ScenarioPreset
     public var hardware: HardwareSpec
     public var deviceIdentity: DeviceIdentity?
@@ -1246,6 +1451,8 @@ public struct AVDCreationRequest: Codable, Equatable, Sendable {
 
     public init(
         name: String,
+        displayName: String? = nil,
+        customBrandIcon: DeviceBrandIcon? = nil,
         scenario: ScenarioPreset = .lightweightGoogle,
         hardware: HardwareSpec? = nil,
         deviceIdentity: DeviceIdentity? = nil,
@@ -1255,6 +1462,8 @@ public struct AVDCreationRequest: Codable, Equatable, Sendable {
         packetCapture: PacketCaptureConfig = PacketCaptureConfig()
     ) {
         self.name = name
+        self.displayName = InstanceMetadata.sanitizedDisplayName(displayName)
+        self.customBrandIcon = customBrandIcon
         self.scenario = scenario
         self.hardware = hardware ?? scenario.defaultHardware
         self.deviceIdentity = deviceIdentity

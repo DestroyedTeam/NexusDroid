@@ -162,16 +162,21 @@ private struct MenuBarQuickControllerView: View {
                     VStack(spacing: 6) {
                         ForEach(viewModel.instances) { inst in
                             HStack(spacing: 8) {
-                                Circle()
-                                    .fill(dotColor(for: inst.state))
-                                    .frame(width: 7, height: 7)
+                                ZStack(alignment: .bottomTrailing) {
+                                    BrandIconBadgeView(brand: inst.effectiveBrandIcon, size: 20)
+                                    Circle()
+                                        .fill(dotColor(for: inst.state))
+                                        .frame(width: 6.5, height: 6.5)
+                                        .overlay(Circle().stroke(.background, lineWidth: 1))
+                                        .offset(x: 1.5, y: 1.5)
+                                }
 
                                 VStack(alignment: .leading, spacing: 1) {
                                     HStack(spacing: 4) {
                                         if let flag = viewModel.countryFlag(for: inst) {
                                             Text(flag).font(.system(size: 11))
                                         }
-                                        Text(inst.name)
+                                        Text(inst.effectiveDisplayName)
                                             .font(.system(size: 12, weight: .medium))
                                             .lineLimit(1)
                                         if inst.isProtected {

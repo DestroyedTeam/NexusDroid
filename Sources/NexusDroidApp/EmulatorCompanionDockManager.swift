@@ -337,10 +337,15 @@ final class EmulatorCompanionDockManager {
             } else if let title = info[kCGWindowName as String] as? String,
                       title.hasPrefix("Android Emulator - ") {
                 let rest = title.dropFirst("Android Emulator - ".count)
-                let avdName = rest.lastIndex(of: ":").map { String(rest[..<$0]) } ?? String(rest)
-                if let byName = managedInstances[avdName],
+                let rawTitleName = rest.lastIndex(of: ":").map { String(rest[..<$0]) } ?? String(rest)
+                if let byName = managedInstances[rawTitleName],
                    byName.state == .running || byName.state == .booting {
                     resolvedInstance = byName
+                } else if let byDisplayName = managedInstances.values.first(where: {
+                    ($0.state == .running || $0.state == .booting)
+                        && $0.effectiveDisplayName.caseInsensitiveCompare(rawTitleName) == .orderedSame
+                }) {
+                    resolvedInstance = byDisplayName
                 } else {
                     resolvedInstance = nil
                 }
@@ -385,27 +390,40 @@ private struct EmulatorCompanionDockView: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            // Top Brand / Flag Indicator (click to focus instance in Nexus Droid Control Center)
+            // Top Brand Icon + Flag Indicator (click to focus instance in Nexus Droid Control Center)
             Button {
                 viewModel.selectedInstanceName = avdName
                 NSApp.activate(ignoringOtherApps: true)
             } label: {
-                VStack(spacing: 2) {
-                    Text(instance.flatMap { viewModel.countryFlag(for: $0) } ?? "📱")
-                        .font(.system(size: 15))
+                ZStack(alignment: .bottomTrailing) {
+                    BrandIconBadgeView(
+                        brand: instance?.effectiveBrandIcon ?? .generic,
+                        size: 28,
+                        cornerRadius: 7
+                    )
                     Circle()
                         .fill(isRecording ? NexusTokens.danger : NexusTokens.live)
-                        .frame(width: 6, height: 6)
+                        .frame(width: 7.5, height: 7.5)
+                        .overlay(Circle().stroke(.black.opacity(0.6), lineWidth: 1.2))
+                        .offset(x: 2, y: 2)
                 }
-                .frame(width: 42, height: 32)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(NexusTokens.brandPrimary.opacity(colorScheme == .dark ? 0.22 : 0.14))
-                )
+                .overlay(alignment: .topLeading) {
+                    if let flag = instance.flatMap({ viewModel.countryFlag(for: $0) }) {
+                        Text(flag)
+                            .font(.system(size: 10))
+                            .offset(x: -5, y: -5)
+                    }
+                }
+                .frame(width: 42, height: 34)
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help(localization.tr("\(avdName) — 点击打开 Nexus Droid 中控台", "\(avdName) — Click to focus in Nexus Droid"))
+            .help(
+                localization.tr(
+                    "\(instance?.effectiveDisplayName ?? avdName) (\(avdName)) — 点击打开 Nexus Droid 中控台",
+                    "\(instance?.effectiveDisplayName ?? avdName) (\(avdName)) — Click to focus in Nexus Droid"
+                )
+            )
 
             dividerLine
 

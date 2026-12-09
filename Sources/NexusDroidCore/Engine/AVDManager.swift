@@ -204,16 +204,14 @@ public final class AVDManager: @unchecked Sendable {
             throw NexusDroidError.processFailed(command: "avdmanager create avd", exitCode: result.exitCode, stderr: SecretRedactor.redact(result.stderr))
         }
 
-        let configURL = dir.appendingPathComponent("config.ini")
-        let config = (try? AVDConfigINI(url: configURL)) ?? AVDConfigINI()
-        try config.applying(request.hardware).write(to: configURL)
-
         let identity = request.deviceIdentity ?? identityEngine.generateRandomIdentity(
             from: DeviceIdentityEngine.presetLibrary[0],
             city: request.boundCityPreset
         )
         let sidecar = InstanceMetadata(
             avdName: request.name,
+            displayName: request.displayName,
+            customBrandIcon: request.customBrandIcon,
             scenario: request.scenario,
             deviceIdentity: identity,
             boundProxyNode: request.boundProxyNode,
@@ -223,6 +221,11 @@ public final class AVDManager: @unchecked Sendable {
             rootEnabled: false,
             managedByNexusDroid: true
         )
+        let configURL = dir.appendingPathComponent("config.ini")
+        var config = ((try? AVDConfigINI(url: configURL)) ?? AVDConfigINI()).applying(request.hardware)
+        config.displayName = sidecar.resolvedDisplayName
+        try config.write(to: configURL)
+
         try metadata.save(sidecar)
         return try await listInstances().first { $0.name == request.name }
             ?? AVDInstance(name: request.name, avdDirectoryPath: dir.path, iniPath: ini.path, isProtected: false, hardware: request.hardware, metadata: sidecar)
@@ -235,6 +238,64 @@ public final class AVDManager: @unchecked Sendable {
         let configURL = try configURL(for: avdName)
         let config = try AVDConfigINI(url: configURL).applying(hardware)
         try config.write(to: configURL)
+    }
+
+    /// Updates custom `displayName` / `customBrandIcon` for a non-protected AVD, syncs `avd.ini.displayname`
+    /// in `config.ini` (reflected directly in the emulator window title), and pushes `device_name` /
+    /// `bluetooth_name` into Android if currently running.
+    public func updateDisplayBranding(
+        avdName: String,
+        displayName: String?,
+        customBrandIcon: DeviceBrandIcon? = nil,
+        clearCustomBrandIcon: Bool = false
+    ) async throws -> AVDInstance {
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        guard !metadata.isProtected(avdName, avdHome: paths.avdHome) else {
+            throw NexusDroidError.protectedAVD(avdName)
+        }
+        var meta = metadata.load(avdName: avdName)
+        meta.displayName = InstanceMetadata.sanitizedDisplayName(displayName)
+        if clearCustomBrandIcon {
+            meta.customBrandIcon = nil
+        } else if let customBrandIcon {
+            meta.customBrandIcon = customBrandIcon
+        }
+        try metadata.save(meta)
+
+        let cfgURL = try configURL(for: avdName)
+        var config = try AVDConfigINI(url: cfgURL)
+        config.displayName = meta.resolvedDisplayName
+        try config.write(to: cfgURL)
+
+        if let running = (try? await adb.mapRunningAVDs())?[avdName] {
+            await syncGuestDeviceName(serial: running.serial, displayName: meta.resolvedDisplayName)
+        }
+
+        return try await listInstances().first { $0.name == avdName }
+            ?? AVDInstance(
+                name: avdName,
+                avdDirectoryPath: cfgURL.deletingLastPathComponent().path,
+                iniPath: paths.avdHome.appendingPathComponent("\(avdName).ini").path,
+                isProtected: false,
+                hardware: config.hardwareSpec,
+                metadata: meta
+            )
+    }
+
+    /// Syncs Android system `global device_name` & `secure bluetooth_name` on a running emulator.
+    public func syncGuestDeviceName(serial: String, displayName: String) async {
+        guard let clean = InstanceMetadata.sanitizedDisplayName(displayName) else { return }
+        let quoted = "'" + clean.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let script = """
+        settings put global device_name \(quoted)
+        settings put secure bluetooth_name \(quoted)
+        exit
+        """
+        if let res = try? await adb.runADB(["-s", serial, "shell", "sh"], stdin: script + "\n", timeout: 10),
+           res.succeeded {
+            return
+        }
+        _ = try? await adb.runRootScript(serial: serial, script: "settings put global device_name \(quoted)\nsettings put secure bluetooth_name \(quoted)", timeout: 10)
     }
 
     public func cloneInstance(sourceName: String, newName: String) async throws -> AVDInstance {
@@ -371,6 +432,14 @@ public final class AVDManager: @unchecked Sendable {
             }
         }
 
+        // Keep avd.ini.displayname in sync before launching QEMU so the emulator window title matches displayName.
+        if !metadata.isProtected(avdName, avdHome: paths.avdHome),
+           var preLaunchConfig = try? AVDConfigINI(url: configURL),
+           preLaunchConfig.displayName != instanceMetadata.resolvedDisplayName {
+            preLaunchConfig.displayName = instanceMetadata.resolvedDisplayName
+            try? preLaunchConfig.write(to: configURL)
+        }
+
         clearSeenRunning(avdName)
         let log = try metadata.logFileURL(for: avdName)
         var launchedPID: Int32?
@@ -415,6 +484,7 @@ public final class AVDManager: @unchecked Sendable {
                     targetLocale: desiredLocale,
                     allowZygoteSoftRestart: true
                 )
+                await syncGuestDeviceName(serial: serial, displayName: instanceMetadata.resolvedDisplayName)
                 if var id = instanceMetadata.deviceIdentity,
                    id.locale != desiredLocale || id.allowNonDefaultLocale {
                     var updatedMeta = instanceMetadata

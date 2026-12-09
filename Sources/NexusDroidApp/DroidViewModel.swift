@@ -633,6 +633,31 @@ final class DroidViewModel {
         }
     }
 
+    func updateDisplayBranding(
+        for instance: AVDInstance,
+        displayName: String?,
+        customBrandIcon: DeviceBrandIcon?,
+        clearCustomBrandIcon: Bool = false
+    ) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        let label = L10n.tr("正在更新名称与图标…", "Updating display name & icon…")
+        let updated = await withBusy(avdName: instance.name, message: label) {
+            try await service.updateDisplayBranding(
+                avdName: instance.name,
+                displayName: displayName,
+                customBrandIcon: customBrandIcon,
+                clearCustomBrandIcon: clearCustomBrandIcon
+            )
+        }
+        await refreshInstances(silent: true)
+        if let updated {
+            showToast(L10n.tr("已更新显示名称：\(updated.effectiveDisplayName)", "Display name updated: \(updated.effectiveDisplayName)"), kind: .success)
+        }
+    }
+
     func batchStartManaged() async {
         let targets = instances.filter { $0.state != .running && !$0.isProtected }
         guard !targets.isEmpty else {

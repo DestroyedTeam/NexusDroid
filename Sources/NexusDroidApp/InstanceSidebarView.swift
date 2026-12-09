@@ -64,6 +64,7 @@ struct InstanceSidebarView: View {
     @State private var cloneSource: AVDInstance? = nil
     @State private var cloneNewName: String = ""
     @State private var deleteTarget: AVDInstance? = nil
+    @State private var brandingTarget: AVDInstance? = nil
 
     private var s: DroidStrings { localization.strings }
 
@@ -81,6 +82,8 @@ struct InstanceSidebarView: View {
             let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else { return true }
             return inst.name.localizedCaseInsensitiveContains(query)
+                || inst.effectiveDisplayName.localizedCaseInsensitiveContains(query)
+                || inst.effectiveBrandIcon.displayName.localizedCaseInsensitiveContains(query)
                 || (inst.metadata.boundProxyNode?.localizedCaseInsensitiveContains(query) ?? false)
                 || (inst.metadata.manualProxySummary?.host.localizedCaseInsensitiveContains(query) ?? false)
                 || "api \(inst.hardware.apiLevel)".localizedCaseInsensitiveContains(query)
@@ -297,6 +300,18 @@ struct InstanceSidebarView: View {
                 Text(localization.tr("将永久删除 \(target.name) 及其所有数据，无法恢复。", "This permanently removes \(target.name) and its disk data."))
             }
         }
+        .sheet(item: $brandingTarget) { target in
+            InstanceBrandingEditorSheet(instance: target, localization: localization) { displayName, icon, clearIcon in
+                Task {
+                    await viewModel.updateDisplayBranding(
+                        for: target,
+                        displayName: displayName,
+                        customBrandIcon: icon,
+                        clearCustomBrandIcon: clearIcon
+                    )
+                }
+            }
+        }
     }
 
     private var sidebarStatusFooter: some View {
@@ -389,7 +404,7 @@ struct InstanceSidebarView: View {
 
     private func cardIdentity(for instance: AVDInstance, section: String) -> String {
         let busy = viewModel.isBusy(instance.name)
-        return "\(section)|\(instance.name)|\(instance.state.rawValue)|\(instance.isProtected)|\(busy)"
+        return "\(section)|\(instance.name)|\(instance.effectiveDisplayName)|\(instance.effectiveBrandIcon.rawValue)|\(instance.state.rawValue)|\(instance.isProtected)|\(busy)"
     }
 
     private func cardView(for instance: AVDInstance) -> some View {
@@ -466,6 +481,11 @@ struct InstanceSidebarView: View {
             }
 
             Divider()
+
+            Button(localization.tr("重命名与品牌图标…", "Rename & Brand Icon…")) {
+                brandingTarget = instance
+            }
+            .disabled(instance.isProtected)
 
             Button(s.actionClone) {
                 cloneNewName = "\(instance.name)_Copy"
@@ -559,16 +579,21 @@ private struct InstanceSidebarCard: View {
                 : (instance.state == .error ? NexusTokens.danger : NexusTokens.brandPrimary)
         ) {
             VStack(alignment: .leading, spacing: 7) {
-                // Top Row: Status dot + Name + Quick Settings Gear + Play/Stop button
+                // Top Row: Brand Icon + Status dot + Display Name + Quick Settings Gear + Play/Stop button
                 HStack(alignment: .center, spacing: 7) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 8, height: 8)
-                        .shadow(color: instance.state == .running ? NexusTokens.live.opacity(0.6) : .clear, radius: 4)
+                    ZStack(alignment: .bottomTrailing) {
+                        BrandIconBadgeView(brand: instance.effectiveBrandIcon, size: 24)
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 7.5, height: 7.5)
+                            .overlay(Circle().stroke(.background, lineWidth: 1.2))
+                            .shadow(color: instance.state == .running ? NexusTokens.live.opacity(0.6) : .clear, radius: 3)
+                            .offset(x: 2, y: 2)
+                    }
 
                     VStack(alignment: .leading, spacing: 1.5) {
                         HStack(spacing: 5) {
-                            Text(instance.name)
+                            Text(instance.effectiveDisplayName)
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -581,6 +606,14 @@ private struct InstanceSidebarCard: View {
                         }
 
                         HStack(spacing: 5) {
+                            if instance.effectiveDisplayName != instance.name {
+                                Text(instance.name)
+                                    .font(NexusTokens.monoCaption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text("·")
+                                    .foregroundStyle(.secondary)
+                            }
                             Text("API \(instance.hardware.apiLevel)")
                                 .font(NexusTokens.monoCaption)
                                 .foregroundStyle(.secondary)
