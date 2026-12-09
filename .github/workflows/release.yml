@@ -211,12 +211,12 @@ jobs:
             SIGN_STATUS="Ad-hoc signed build (Apple Developer ID Secrets are not yet configured in repository Settings → Secrets). If macOS Gatekeeper warns on first launch, run \`xattr -cr \"/Applications/Nexus Droid.app\"\`."
           fi
 
-          cat > "${NOTES_FILE}" <<EOF
-          ### Build & Signing Status
-          - **Version**: \`${RELEASE_VERSION}\` (\`${RELEASE_TAG}\`, Apple Silicon \`arm64\`)
-          - **Signing**: ${SIGN_STATUS}
-          - **Artifacts**: \`.dmg\` (drag-to-Applications installer), \`.zip\` (\`ditto\` signature-preserving archive), standalone \`nexus-droid\` CLI \`.tar.gz\`, \`PROVENANCE.json\`, and \`SHA256SUMS.txt\`.
-          EOF
+          printf '%s\n' \
+            "### Build & Signing Status" \
+            "- **Version**: \`${RELEASE_VERSION}\` (\`${RELEASE_TAG}\`, Apple Silicon \`arm64\`)" \
+            "- **Signing**: ${SIGN_STATUS}" \
+            "- **Artifacts**: \`.dmg\` (drag-to-Applications installer), \`.zip\` (\`ditto\` signature-preserving archive), standalone \`nexus-droid\` CLI \`.tar.gz\`, \`PROVENANCE.json\`, and \`SHA256SUMS.txt\`." \
+            > "${NOTES_FILE}"
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release upload "${RELEASE_TAG}" release-assets/* --clobber

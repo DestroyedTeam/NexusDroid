@@ -68,11 +68,12 @@ jobs:
 
       - name: Commit version bump, tag & push
         if: steps.version.outputs.should_release == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          NEXT_VERSION: ${{ steps.version.outputs.next_version }}
+          REASON: ${{ steps.version.outputs.reason }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.version.outputs.tag }}"
-          NEXT_VERSION="${{ steps.version.outputs.next_version }}"
-          REASON="${{ steps.version.outputs.reason }}"
 
           if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
             echo "::error::Tag ${TAG} already exists; refusing to overwrite."
