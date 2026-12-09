@@ -4,7 +4,7 @@ import Foundation
 // MARK: - Single Source of Version Truth (RELEASE-P2-01)
 
 public enum NexusDroidVersion {
-    public static let current = "0.1.1"
+    public static let current = "0.1.2"
     public static let build = "1"
 }
 
