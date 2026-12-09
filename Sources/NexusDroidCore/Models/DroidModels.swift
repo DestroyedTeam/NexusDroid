@@ -480,6 +480,7 @@ public struct DeviceModelPreset: Codable, Identifiable, Equatable, Sendable {
     public let displayName: String
     public let brand: String
     public let manufacturer: String
+    public let series: String
     public let model: String
     public let device: String
     public let product: String
@@ -499,12 +500,14 @@ public struct DeviceModelPreset: Codable, Identifiable, Equatable, Sendable {
         miitModel: String,
         tacPrefix: String,
         region: String,
-        buildFingerprint: String
+        buildFingerprint: String,
+        series: String = ""
     ) {
         self.id = id
         self.displayName = displayName
         self.brand = brand
         self.manufacturer = manufacturer
+        self.series = series
         self.model = model
         self.device = device
         self.product = product
@@ -512,6 +515,27 @@ public struct DeviceModelPreset: Codable, Identifiable, Equatable, Sendable {
         self.tacPrefix = tacPrefix
         self.region = region
         self.buildFingerprint = buildFingerprint
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, displayName, brand, manufacturer, series, model, device, product, miitModel
+        case tacPrefix, region, buildFingerprint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.displayName = try container.decode(String.self, forKey: .displayName)
+        self.brand = try container.decode(String.self, forKey: .brand)
+        self.manufacturer = try container.decode(String.self, forKey: .manufacturer)
+        self.series = try container.decodeIfPresent(String.self, forKey: .series) ?? ""
+        self.model = try container.decode(String.self, forKey: .model)
+        self.device = try container.decode(String.self, forKey: .device)
+        self.product = try container.decode(String.self, forKey: .product)
+        self.miitModel = try container.decode(String.self, forKey: .miitModel)
+        self.tacPrefix = try container.decode(String.self, forKey: .tacPrefix)
+        self.region = try container.decode(String.self, forKey: .region)
+        self.buildFingerprint = try container.decode(String.self, forKey: .buildFingerprint)
     }
 }
 

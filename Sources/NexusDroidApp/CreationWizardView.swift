@@ -358,41 +358,31 @@ struct CreationWizardView: View {
                         }
                     }
 
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(s.identityPreset).font(.system(size: 11)).foregroundStyle(.secondary)
-                            Picker("", selection: $selectedPresetID) {
-                                ForEach(DeviceIdentityEngine.presetLibrary) { preset in
-                                    Text("\(preset.displayName) (\(preset.model))").tag(preset.id)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(width: 240)
-                            .onChange(of: selectedPresetID) { _, newID in
-                                if let preset = DeviceIdentityEngine.presetLibrary.first(where: { $0.id == newID }) {
-                                    identity = DeviceIdentityEngine.generateRandomIdentity(from: preset)
-                                }
-                            }
-                        }
+                    DeviceCatalogPickerView(
+                        selectedPresetID: $selectedPresetID,
+                        localization: localization,
+                        listHeight: 185
+                    ) { preset in
+                        identity = DeviceIdentityEngine.generateRandomIdentity(from: preset)
+                    }
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(s.identityIMEI).font(.system(size: 11)).foregroundStyle(.secondary)
-                                let valid = DeviceIdentityEngine.isValidLuhn(identity.imei)
-                                NexusBadgePill(
-                                    text: valid ? s.identityLuhnValid : s.identityLuhnInvalid,
-                                    systemImage: valid ? "checkmark.circle.fill" : "xmark.circle.fill",
-                                    tint: valid ? NexusTokens.liveForeground(for: colorScheme) : NexusTokens.dangerForeground(for: colorScheme)
-                                )
-                            }
-                            HStack(spacing: 6) {
-                                TextField("IMEI", text: $identity.imei)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(NexusTokens.monoValue)
-                                NexusActionButton(s.identityGenerateIMEI, systemImage: "die.face.5", variant: .secondary, size: .mini) {
-                                    let tac = DeviceIdentityEngine.presetLibrary.first(where: { $0.id == selectedPresetID })?.tacPrefix ?? "35678911"
-                                    identity.imei = DeviceIdentityEngine.generateValidIMEI(tacPrefix: tac)
-                                }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(s.identityIMEI).font(.system(size: 11)).foregroundStyle(.secondary)
+                            let valid = DeviceIdentityEngine.isValidLuhn(identity.imei)
+                            NexusBadgePill(
+                                text: valid ? s.identityLuhnValid : s.identityLuhnInvalid,
+                                systemImage: valid ? "checkmark.circle.fill" : "xmark.circle.fill",
+                                tint: valid ? NexusTokens.liveForeground(for: colorScheme) : NexusTokens.dangerForeground(for: colorScheme)
+                            )
+                        }
+                        HStack(spacing: 6) {
+                            TextField("IMEI", text: $identity.imei)
+                                .textFieldStyle(.roundedBorder)
+                                .font(NexusTokens.monoValue)
+                            NexusActionButton(s.identityGenerateIMEI, systemImage: "die.face.5", variant: .secondary, size: .mini) {
+                                let tac = DeviceIdentityEngine.presetLibrary.first(where: { $0.id == selectedPresetID })?.tacPrefix ?? "35678911"
+                                identity.imei = DeviceIdentityEngine.generateValidIMEI(tacPrefix: tac)
                             }
                         }
                     }

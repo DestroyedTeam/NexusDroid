@@ -640,10 +640,26 @@ enum CLI {
     // MARK: Identity
 
     private static func identity(args: Args, json: Bool) async throws -> Int32 {
-        let subcommand = try args.requireNext("identity subcommand (show|generate-imei|import-mumu|apply)")
+        let subcommand = try args.requireNext("identity subcommand (presets|show|generate-imei|import-mumu|apply)")
         let service = NexusDroidService()
 
         switch subcommand {
+        case "presets":
+            let brand = args.option(["--brand"])
+            let region = args.option(["--region"])
+            let query = args.option(["--search", "--query"]) ?? ""
+            try args.ensureEmpty("identity presets")
+            let presets = DeviceIdentityEngine.searchPresets(query: query, brand: brand, region: region)
+            if json {
+                try Output.json(presets)
+            } else {
+                print("Device Model Presets (\(presets.count) matching / \(DeviceIdentityEngine.presetLibrary.count) total across \(DeviceIdentityEngine.availableBrands.count) brands)")
+                for preset in presets {
+                    print("  \(Output.padded(preset.id, 30)) \(Output.padded(preset.brand, 10)) \(Output.padded(preset.series, 14)) \(Output.padded(preset.model, 14)) \(Output.padded(preset.region, 8)) \(preset.displayName)")
+                }
+            }
+            return 0
+
         case "show":
             let name = try args.requireNext("AVD name")
             try args.ensureEmpty("identity show")
@@ -713,8 +729,7 @@ enum CLI {
                 guard let preset = DeviceIdentityEngine.presetLibrary.first(where: {
                     $0.id == presetID || $0.model.caseInsensitiveCompare(presetID) == .orderedSame
                 }) else {
-                    let available = DeviceIdentityEngine.presetLibrary.map(\.id).joined(separator: ", ")
-                    throw CLIError.usage("Unknown device preset '\(presetID)'. Available: \(available).")
+                    throw CLIError.usage("Unknown device preset '\(presetID)'. Run 'nexus-droid identity presets' to list all \(DeviceIdentityEngine.presetLibrary.count) models across \(DeviceIdentityEngine.availableBrands.count) brands.")
                 }
                 resolved = DeviceIdentityEngine.generateRandomIdentity(from: preset)
             } else if let muMuKey {

@@ -2,6 +2,36 @@ import AppKit
 import NexusDroidCore
 import SwiftUI
 
+/// Transparent full-size window chrome helper so the sidebar runs smoothly
+/// beneath macOS traffic lights without an orphaned titlebar strip.
+private struct WindowChromeConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            if let window = view.window {
+                configure(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window {
+                configure(window)
+            }
+        }
+    }
+
+    private func configure(_ window: NSWindow) {
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.styleMask.insert(.fullSizeContentView)
+        window.isMovableByWindowBackground = true
+    }
+}
+
 struct MainWindowView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -16,29 +46,31 @@ struct MainWindowView: View {
             // Tahoe Liquid Glass base canvas
             backgroundLayer
 
-            VStack(spacing: 0) {
-                unifiedHeaderBar
+            // Full-bleed OrbStack / Proxyman split layout extending under traffic lights
+            HSplitView {
+                InstanceSidebarView(viewModel: viewModel, localization: localization)
+                    .frame(minWidth: 272, idealWidth: 296, maxWidth: 348)
 
-                Divider()
-                    .opacity(0.6)
+                VStack(spacing: 0) {
+                    workspaceToolbar
 
-                if let errorText = viewModel.errorBanner {
-                    errorBannerView(errorText)
-                }
+                    Divider()
+                        .opacity(colorScheme == .dark ? 0.35 : 0.55)
 
-                if let busyMessage = viewModel.busyMessage {
-                    busyProgressStrip(busyMessage)
-                }
+                    if let errorText = viewModel.errorBanner {
+                        errorBannerView(errorText)
+                    }
 
-                // Workstation Split Layout
-                HSplitView {
-                    InstanceSidebarView(viewModel: viewModel, localization: localization)
-                        .frame(minWidth: 265, idealWidth: 295, maxWidth: 360)
+                    if let busyMessage = viewModel.busyMessage {
+                        busyProgressStrip(busyMessage)
+                    }
 
                     InstanceDetailView(viewModel: viewModel, localization: localization)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+            .ignoresSafeArea(.container, edges: .top)
 
             if let toast = viewModel.toast {
                 toastBanner(toast)
@@ -46,6 +78,7 @@ struct MainWindowView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .background(WindowChromeConfigurator())
         .animation(.easeInOut(duration: 0.2), value: viewModel.toast?.id)
         .animation(.easeInOut(duration: 0.2), value: viewModel.errorBanner)
         .sheet(isPresented: $viewModel.showCreationWizard) {
@@ -67,74 +100,36 @@ struct MainWindowView: View {
             } else {
                 VisualEffectBackground(material: .underWindowBackground, blendingMode: .behindWindow)
                 NexusTokens.pageBackground(for: colorScheme)
-                    .opacity(colorScheme == .dark ? 0.56 : 0.48)
+                    .opacity(colorScheme == .dark ? 0.84 : 0.82)
             }
         }
         .ignoresSafeArea()
     }
 
-    // MARK: - Unified Tahoe Liquid Glass Header
+    // MARK: - Unified Right Workspace Toolbar
 
-    private var unifiedHeaderBar: some View {
+    private var workspaceToolbar: some View {
         HStack(spacing: NexusTokens.spaceSM) {
-            // Clearance for macOS hidden-titlebar traffic lights
-            Spacer()
-                .frame(width: 68)
-
-            // Brand Title
-            HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(NexusTokens.brandGradient)
-                        .frame(width: 26, height: 26)
-                    Image(systemName: "cpu.fill")
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(s.appName)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .lineLimit(1)
-                    Text(s.tagline)
-                        .font(.system(size: 10, weight: .medium))
+            // Active status summary on left of toolbar
+            if let selected = viewModel.selectedInstance {
+                HStack(spacing: 6) {
+                    Text(localization.tr("工作区", "Workspace"))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary.opacity(0.6))
+                    Text(selected.name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                 }
+            } else {
+                Text(s.tagline)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            .fixedSize()
-
-            Spacer(minLength: 8)
-
-            // Live Host RSS Telemetry Pill
-            let rssGB = viewModel.totalRunningRSSMB / 1024.0
-            let hostGB = viewModel.totalPhysicalMemoryGB
-            let rssTint: Color = viewModel.memoryPressureRatio > 0.65
-                ? NexusTokens.warning
-                : (viewModel.runningInstances.isEmpty ? NexusTokens.offline : NexusTokens.brandPrimary)
-            NexusMetricPill(
-                title: localization.tr("宿主 RSS", "Host RSS"),
-                value: String(format: "%.1f / %.0f", rssGB, hostGB),
-                unit: "GB",
-                systemImage: "memorychip",
-                tint: rssTint
-            )
-
-            // SDK Doctor Status Pill
-            let doctorOK = viewModel.doctorReport?.allCriticalOK ?? false
-            Button {
-                viewModel.refreshDoctor()
-                viewModel.showSettingsDoctor = true
-            } label: {
-                NexusBadgePill(
-                    text: doctorOK
-                        ? localization.tr("SDK 就绪", "SDK Ready")
-                        : localization.tr("环境检查", "SDK Check"),
-                    systemImage: doctorOK ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
-                    tint: doctorOK ? NexusTokens.liveForeground(for: colorScheme) : NexusTokens.warningForeground(for: colorScheme)
-                )
-            }
-            .buttonStyle(.plain)
-            .help(s.doctorSubtitle)
 
             // Active Clipboard Sync Target Badge
             if let clipTarget = viewModel.clipboardSyncTargetAVD {
@@ -148,8 +143,11 @@ struct MainWindowView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help(localization.tr("点击关闭剪贴板自动同步", "Click to stop clipboard auto-sync"))
             }
+
+            Spacer(minLength: 8)
 
             // Tile Windows Menu
             Menu {
@@ -170,6 +168,8 @@ struct MainWindowView: View {
                 )
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .focusEffectDisabled()
             .fixedSize()
 
             // Batch Start / Stop Menu
@@ -198,6 +198,8 @@ struct MainWindowView: View {
                 )
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .focusEffectDisabled()
             .fixedSize()
 
             // Appearance Cycle Button
@@ -232,6 +234,8 @@ struct MainWindowView: View {
                     .allowsHitTesting(false)
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .focusEffectDisabled()
             .fixedSize()
             .help(s.settingsLanguage)
 
@@ -253,10 +257,10 @@ struct MainWindowView: View {
                 viewModel.showCreationWizard = true
             }
         }
-        .padding(.horizontal, NexusTokens.spaceMD)
-        .padding(.vertical, 10)
+        .padding(.horizontal, NexusTokens.spaceLG)
+        .frame(height: 50)
         .background(
-            Color.primary.opacity(colorScheme == .dark ? 0.03 : 0.02)
+            Color.primary.opacity(colorScheme == .dark ? 0.025 : 0.015)
         )
     }
 

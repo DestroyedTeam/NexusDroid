@@ -25,16 +25,194 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
 
     public init(adb: ADBController = ADBController()) { self.adb = adb }
 
+    private static func makePreset(id: String, displayName: String, brand: String, series: String, model: String, device: String, miitModel: String, tacPrefix: String, region: String, product: String? = nil) -> DeviceModelPreset {
+        let manufacturer: String
+        let namespace: String
+        switch brand {
+        case "Samsung": manufacturer = "samsung"; namespace = "samsung"
+        case "Google": manufacturer = "Google"; namespace = "google"
+        case "Xiaomi", "Redmi", "POCO": manufacturer = "Xiaomi"; namespace = brand == "Redmi" || brand == "POCO" ? brand : "Xiaomi"
+        case "OnePlus": manufacturer = "OnePlus"; namespace = "OnePlus"
+        case "OPPO": manufacturer = "OPPO"; namespace = "OPPO"
+        case "realme": manufacturer = "realme"; namespace = "realme"
+        case "vivo", "iQOO": manufacturer = "vivo"; namespace = brand
+        case "Huawei": manufacturer = "HUAWEI"; namespace = "HUAWEI"
+        case "HONOR": manufacturer = "HONOR"; namespace = "HONOR"
+        case "ASUS": manufacturer = "asus"; namespace = "asus"
+        case "Motorola": manufacturer = "motorola"; namespace = "motorola"
+        case "Nothing": manufacturer = "Nothing"; namespace = "Nothing"
+        case "Meizu": manufacturer = "Meizu"; namespace = "Meizu"
+        case "RedMagic", "nubia": manufacturer = "nubia"; namespace = "nubia"
+        default: manufacturer = brand; namespace = brand
+        }
+        let fingerprintProduct = product ?? device
+        let buildID = id.replacingOccurrences(of: "-", with: "").prefix(10).uppercased()
+        let fingerprint = "\(namespace)/\(fingerprintProduct)/\(device):15/AP3A.240905.015/\(buildID):user/release-keys"
+        return .init(id: id, displayName: displayName, brand: brand, manufacturer: manufacturer, model: model, device: device, product: fingerprintProduct, miitModel: miitModel, tacPrefix: tacPrefix, region: region, buildFingerprint: fingerprint, series: series)
+    }
+
     public static let presetLibrary: [DeviceModelPreset] = [
-        .init(id: "samsung-sm-s9180", displayName: "Samsung Galaxy S23 Ultra", brand: "samsung", manufacturer: "samsung", model: "SM-S9180", device: "dm3q", product: "dm3qzh", miitModel: "SM-S9180", tacPrefix: "86939004", region: "China", buildFingerprint: "samsung/dm3qzh/dm3q:14/UP1A.231005.007/S9180ZCS4CXA1:user/release-keys"),
-        .init(id: "samsung-sm-s928b", displayName: "Samsung Galaxy S24 Ultra", brand: "samsung", manufacturer: "samsung", model: "SM-S928B", device: "e3q", product: "e3qxxx", miitModel: "SM-S928B", tacPrefix: "35123408", region: "Global", buildFingerprint: "samsung/e3qxxx/e3q:14/UP1A.231005.007/S928BXXU1AXC1:user/release-keys"),
-        .init(id: "google-pixel-7", displayName: "Google Pixel 7", brand: "google", manufacturer: "Google", model: "Pixel 7", device: "panther", product: "panther", miitModel: "GVU6C", tacPrefix: "35678911", region: "Global", buildFingerprint: "google/panther/panther:14/AP2A.240305.019/11515881:user/release-keys"),
-        .init(id: "google-pixel-8", displayName: "Google Pixel 8", brand: "google", manufacturer: "Google", model: "Pixel 8", device: "shiba", product: "shiba", miitModel: "GKWS6", tacPrefix: "35209912", region: "Global", buildFingerprint: "google/shiba/shiba:14/AP2A.240405.003/11500890:user/release-keys"),
-        .init(id: "google-pixel-9", displayName: "Google Pixel 9", brand: "google", manufacturer: "Google", model: "Pixel 9", device: "komodo", product: "komodo", miitModel: "G2YBB", tacPrefix: "35247119", region: "Global", buildFingerprint: "google/komodo/komodo:15/AP3A.240905.015/12296114:user/release-keys"),
-        .init(id: "redmi-k60-ultra", displayName: "Redmi K60 Ultra", brand: "Redmi", manufacturer: "Xiaomi", model: "23078RKD5C", device: "corot", product: "corot", miitModel: "23078RKD5C", tacPrefix: "35538611", region: "China", buildFingerprint: "Redmi/corot/corot:14/UKQ1.230804.001/V816.0.5.0.UMNCNXM:user/release-keys"),
-        .init(id: "xiaomi-14", displayName: "Xiaomi 14", brand: "Xiaomi", manufacturer: "Xiaomi", model: "23127PN0CC", device: "houji", product: "houji", miitModel: "23127PN0CC", tacPrefix: "86898206", region: "China", buildFingerprint: "Xiaomi/houji/houji:14/UKQ1.231003.002/V816.0.8.0.UNCCNXM:user/release-keys"),
-        .init(id: "oneplus-12", displayName: "OnePlus 12", brand: "OnePlus", manufacturer: "OnePlus", model: "CPH2581", device: "aston", product: "aston", miitModel: "CPH2581", tacPrefix: "86123407", region: "Global", buildFingerprint: "OnePlus/aston/aston:14/UKQ1.230924.001/R.1:user/release-keys")
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s938b", displayName: "Samsung Galaxy S25 Ultra", brand: "Samsung", series: "Galaxy S", model: "SM-S938B", device: "pa3q", miitModel: "SM-S938B", tacPrefix: "35000001", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s9380", displayName: "Samsung Galaxy S25 Ultra (China)", brand: "Samsung", series: "Galaxy S", model: "SM-S9380", device: "pa3q", miitModel: "SM-S9380", tacPrefix: "35000002", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s938n", displayName: "Samsung Galaxy S25 Ultra (Korea)", brand: "Samsung", series: "Galaxy S", model: "SM-S938N", device: "pa3q", miitModel: "SM-S938N", tacPrefix: "35000003", region: "Korea"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s938u", displayName: "Samsung Galaxy S25 Ultra (US)", brand: "Samsung", series: "Galaxy S", model: "SM-S938U", device: "pa3q", miitModel: "SM-S938U", tacPrefix: "35000004", region: "US"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s936b", displayName: "Samsung Galaxy S25+", brand: "Samsung", series: "Galaxy S", model: "SM-S936B", device: "pa2q", miitModel: "SM-S936B", tacPrefix: "35000005", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s931b", displayName: "Samsung Galaxy S25", brand: "Samsung", series: "Galaxy S", model: "SM-S931B", device: "pa1q", miitModel: "SM-S931B", tacPrefix: "35000006", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s928b", displayName: "Samsung Galaxy S24 Ultra", brand: "Samsung", series: "Galaxy S", model: "SM-S928B", device: "e3q", miitModel: "SM-S928B", tacPrefix: "35123408", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s9280", displayName: "Samsung Galaxy S24 Ultra (China)", brand: "Samsung", series: "Galaxy S", model: "SM-S9280", device: "e3q", miitModel: "SM-S9280", tacPrefix: "35000007", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s928n", displayName: "Samsung Galaxy S24 Ultra (Korea)", brand: "Samsung", series: "Galaxy S", model: "SM-S928N", device: "e3q", miitModel: "SM-S928N", tacPrefix: "35000008", region: "Korea"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s928u", displayName: "Samsung Galaxy S24 Ultra (US)", brand: "Samsung", series: "Galaxy S", model: "SM-S928U", device: "e3q", miitModel: "SM-S928U", tacPrefix: "35000009", region: "US"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s926b", displayName: "Samsung Galaxy S24+", brand: "Samsung", series: "Galaxy S", model: "SM-S926B", device: "e2q", miitModel: "SM-S926B", tacPrefix: "35000010", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s921b", displayName: "Samsung Galaxy S24", brand: "Samsung", series: "Galaxy S", model: "SM-S921B", device: "e1q", miitModel: "SM-S921B", tacPrefix: "35000011", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s721b", displayName: "Samsung Galaxy S24 FE", brand: "Samsung", series: "Galaxy S", model: "SM-S721B", device: "r12s", miitModel: "SM-S721B", tacPrefix: "35000012", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s9180", displayName: "Samsung Galaxy S23 Ultra", brand: "Samsung", series: "Galaxy S", model: "SM-S9180", device: "dm3q", miitModel: "SM-S9180", tacPrefix: "86939004", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s918b", displayName: "Samsung Galaxy S23 Ultra (Global)", brand: "Samsung", series: "Galaxy S", model: "SM-S918B", device: "dm3q", miitModel: "SM-S918B", tacPrefix: "35000013", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s918n", displayName: "Samsung Galaxy S23 Ultra (Korea)", brand: "Samsung", series: "Galaxy S", model: "SM-S918N", device: "dm3q", miitModel: "SM-S918N", tacPrefix: "35000014", region: "Korea"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s916b", displayName: "Samsung Galaxy S23+", brand: "Samsung", series: "Galaxy S", model: "SM-S916B", device: "dm2q", miitModel: "SM-S916B", tacPrefix: "35000015", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s911b", displayName: "Samsung Galaxy S23", brand: "Samsung", series: "Galaxy S", model: "SM-S911B", device: "dm1q", miitModel: "SM-S911B", tacPrefix: "35000016", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-s908b", displayName: "Samsung Galaxy S22 Ultra", brand: "Samsung", series: "Galaxy S", model: "SM-S908B", device: "b0q", miitModel: "SM-S908B", tacPrefix: "35000017", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-f956b", displayName: "Samsung Galaxy Z Fold6", brand: "Samsung", series: "Galaxy Z", model: "SM-F956B", device: "q6q", miitModel: "SM-F956B", tacPrefix: "35000018", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-f741b", displayName: "Samsung Galaxy Z Flip6", brand: "Samsung", series: "Galaxy Z", model: "SM-F741B", device: "b6q", miitModel: "SM-F741B", tacPrefix: "35000019", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-f946b", displayName: "Samsung Galaxy Z Fold5", brand: "Samsung", series: "Galaxy Z", model: "SM-F946B", device: "q5q", miitModel: "SM-F946B", tacPrefix: "35000020", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-a556b", displayName: "Samsung Galaxy A55 5G", brand: "Samsung", series: "Galaxy A", model: "SM-A556B", device: "a55x", miitModel: "SM-A556B", tacPrefix: "35000021", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-a546b", displayName: "Samsung Galaxy A54 5G", brand: "Samsung", series: "Galaxy A", model: "SM-A546B", device: "a54x", miitModel: "SM-A546B", tacPrefix: "35000022", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "samsung-sm-a356b", displayName: "Samsung Galaxy A35 5G", brand: "Samsung", series: "Galaxy A", model: "SM-A356B", device: "a35x", miitModel: "SM-A356B", tacPrefix: "35000023", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-9-pro-xl", displayName: "Google Pixel 9 Pro XL", brand: "Google", series: "Pixel", model: "Pixel 9 Pro XL", device: "komodo", miitModel: "GZC4K", tacPrefix: "35000101", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-9-pro", displayName: "Google Pixel 9 Pro", brand: "Google", series: "Pixel", model: "Pixel 9 Pro", device: "caiman", miitModel: "GR83Y", tacPrefix: "35000102", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-9", displayName: "Google Pixel 9", brand: "Google", series: "Pixel", model: "Pixel 9", device: "tokay", miitModel: "G2YBB", tacPrefix: "35247119", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-9-pro-fold", displayName: "Google Pixel 9 Pro Fold", brand: "Google", series: "Pixel", model: "Pixel 9 Pro Fold", device: "comet", miitModel: "GGH2X", tacPrefix: "35000103", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-8-pro", displayName: "Google Pixel 8 Pro", brand: "Google", series: "Pixel", model: "Pixel 8 Pro", device: "husky", miitModel: "GC3VE", tacPrefix: "35000104", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-8", displayName: "Google Pixel 8", brand: "Google", series: "Pixel", model: "Pixel 8", device: "shiba", miitModel: "GKWS6", tacPrefix: "35209912", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-8a", displayName: "Google Pixel 8a", brand: "Google", series: "Pixel", model: "Pixel 8a", device: "akita", miitModel: "GKV4X", tacPrefix: "35000105", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-7-pro", displayName: "Google Pixel 7 Pro", brand: "Google", series: "Pixel", model: "Pixel 7 Pro", device: "cheetah", miitModel: "GP4BC", tacPrefix: "35000106", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-7", displayName: "Google Pixel 7", brand: "Google", series: "Pixel", model: "Pixel 7", device: "panther", miitModel: "GVU6C", tacPrefix: "35678911", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-7a", displayName: "Google Pixel 7a", brand: "Google", series: "Pixel", model: "Pixel 7a", device: "lynx", miitModel: "GWKK3", tacPrefix: "35000107", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-6-pro", displayName: "Google Pixel 6 Pro", brand: "Google", series: "Pixel", model: "Pixel 6 Pro", device: "raven", miitModel: "GLUOG", tacPrefix: "35000108", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-6", displayName: "Google Pixel 6", brand: "Google", series: "Pixel", model: "Pixel 6", device: "oriole", miitModel: "GB7N6", tacPrefix: "35000109", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "google-pixel-6a", displayName: "Google Pixel 6a", brand: "Google", series: "Pixel", model: "Pixel 6a", device: "bluejay", miitModel: "GX7AS", tacPrefix: "35000110", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-15-ultra", displayName: "Xiaomi 15 Ultra", brand: "Xiaomi", series: "Xiaomi Flagship", model: "25010PN30C", device: "xuanyuan", miitModel: "25010PN30C", tacPrefix: "35000201", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-15-pro", displayName: "Xiaomi 15 Pro", brand: "Xiaomi", series: "Xiaomi Flagship", model: "24101PNB7C", device: "haotian", miitModel: "24101PNB7C", tacPrefix: "35000202", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-15", displayName: "Xiaomi 15", brand: "Xiaomi", series: "Xiaomi Flagship", model: "24129PN74C", device: "dada", miitModel: "24129PN74C", tacPrefix: "35000203", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-15-global", displayName: "Xiaomi 15 (Global)", brand: "Xiaomi", series: "Xiaomi Flagship", model: "24129PN74G", device: "dada", miitModel: "24129PN74G", tacPrefix: "35000204", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-14-ultra", displayName: "Xiaomi 14 Ultra", brand: "Xiaomi", series: "Xiaomi Flagship", model: "24030PN60G", device: "aurora", miitModel: "24030PN60G", tacPrefix: "35000205", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-14-pro", displayName: "Xiaomi 14 Pro", brand: "Xiaomi", series: "Xiaomi Flagship", model: "23116PN5BC", device: "shennong", miitModel: "23116PN5BC", tacPrefix: "35000206", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-14", displayName: "Xiaomi 14", brand: "Xiaomi", series: "Xiaomi Flagship", model: "23127PN0CC", device: "houji", miitModel: "23127PN0CC", tacPrefix: "86898206", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-14-global", displayName: "Xiaomi 14 (Global)", brand: "Xiaomi", series: "Xiaomi Flagship", model: "23127PN0CG", device: "houji", miitModel: "23127PN0CG", tacPrefix: "35000207", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-13-ultra", displayName: "Xiaomi 13 Ultra", brand: "Xiaomi", series: "Xiaomi Flagship", model: "2304FPN6DC", device: "ishtar", miitModel: "2304FPN6DC", tacPrefix: "35000208", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-13-pro", displayName: "Xiaomi 13 Pro", brand: "Xiaomi", series: "Xiaomi Flagship", model: "2210132C", device: "nuwa", miitModel: "2210132C", tacPrefix: "35000209", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "xiaomi-13", displayName: "Xiaomi 13", brand: "Xiaomi", series: "Xiaomi Flagship", model: "2211133G", device: "fuxi", miitModel: "2211133G", tacPrefix: "35000210", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "redmi-k80-pro", displayName: "Redmi K80 Pro", brand: "Redmi", series: "Redmi K", model: "24122RKC7C", device: "miro", miitModel: "24122RKC7C", tacPrefix: "35000301", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "redmi-k80", displayName: "Redmi K80", brand: "Redmi", series: "Redmi K", model: "24117RK2CC", device: "zorn", miitModel: "24117RK2CC", tacPrefix: "35000302", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "redmi-k70-ultra", displayName: "Redmi K70 Ultra", brand: "Redmi", series: "Redmi K", model: "2407FRK8EC", device: "rothko", miitModel: "2407FRK8EC", tacPrefix: "35000303", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "redmi-k70-pro", displayName: "Redmi K70 Pro", brand: "Redmi", series: "Redmi K", model: "23117RK66C", device: "manet", miitModel: "23117RK66C", tacPrefix: "35000304", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "redmi-k70", displayName: "Redmi K70", brand: "Redmi", series: "Redmi K", model: "23113RKC6C", device: "vermeer", miitModel: "23113RKC6C", tacPrefix: "35000305", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "redmi-k60-ultra", displayName: "Redmi K60 Ultra", brand: "Redmi", series: "Redmi K", model: "23078RKD5C", device: "corot", miitModel: "23078RKD5C", tacPrefix: "35538611", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "redmi-k60-pro", displayName: "Redmi K60 Pro", brand: "Redmi", series: "Redmi K", model: "22127RK46C", device: "socrates", miitModel: "22127RK46C", tacPrefix: "35000306", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "redmi-note-14-pro-plus", displayName: "Redmi Note 14 Pro+", brand: "Redmi", series: "Redmi Note", model: "24115RA8EC", device: "amethyst", miitModel: "24115RA8EC", tacPrefix: "35000307", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "redmi-note-13-pro-plus", displayName: "Redmi Note 13 Pro+", brand: "Redmi", series: "Redmi Note", model: "23090RA98G", device: "zircon", miitModel: "23090RA98G", tacPrefix: "35000308", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "redmi-turbo-3", displayName: "Redmi Turbo 3", brand: "Redmi", series: "Redmi Turbo", model: "24069RA21C", device: "peridot", miitModel: "24069RA21C", tacPrefix: "35000309", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "poco-f6-pro", displayName: "POCO F6 Pro", brand: "POCO", series: "POCO", model: "23113RKC6G", device: "vermeer", miitModel: "23113RKC6G", tacPrefix: "35000401", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "poco-f6", displayName: "POCO F6", brand: "POCO", series: "POCO", model: "24069PC21G", device: "peridot", miitModel: "24069PC21G", tacPrefix: "35000402", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "poco-x6-pro", displayName: "POCO X6 Pro", brand: "POCO", series: "POCO", model: "2311DRK48G", device: "duchamp", miitModel: "2311DRK48G", tacPrefix: "35000403", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "poco-f5-pro", displayName: "POCO F5 Pro", brand: "POCO", series: "POCO", model: "23013PC75G", device: "mondrian", miitModel: "23013PC75G", tacPrefix: "35000404", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-13-global", displayName: "OnePlus 13", brand: "OnePlus", series: "OnePlus Flagship", model: "CPH2653", device: "dodge", miitModel: "CPH2653", tacPrefix: "35000501", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-13-china", displayName: "OnePlus 13 (China)", brand: "OnePlus", series: "OnePlus Flagship", model: "PJZ110", device: "dodge", miitModel: "PJZ110", tacPrefix: "35000502", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-13r", displayName: "OnePlus 13R", brand: "OnePlus", series: "OnePlus Flagship", model: "CPH2645", device: "astroturf", miitModel: "CPH2645", tacPrefix: "35000503", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-12", displayName: "OnePlus 12", brand: "OnePlus", series: "OnePlus Flagship", model: "CPH2581", device: "aston", miitModel: "CPH2581", tacPrefix: "86123407", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-12-china", displayName: "OnePlus 12 (China)", brand: "OnePlus", series: "OnePlus Flagship", model: "PJD110", device: "aston", miitModel: "PJD110", tacPrefix: "35000504", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-12r", displayName: "OnePlus 12R", brand: "OnePlus", series: "OnePlus Flagship", model: "CPH2609", device: "aston", miitModel: "CPH2609", tacPrefix: "35000505", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-11", displayName: "OnePlus 11", brand: "OnePlus", series: "OnePlus Flagship", model: "CPH2449", device: "salami", miitModel: "CPH2449", tacPrefix: "35000506", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-ace-5", displayName: "OnePlus Ace 5", brand: "OnePlus", series: "OnePlus Ace", model: "PKG110", device: "plato", miitModel: "PKG110", tacPrefix: "35000507", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-ace-3-pro", displayName: "OnePlus Ace 3 Pro", brand: "OnePlus", series: "OnePlus Ace", model: "PJX110", device: "corvette", miitModel: "PJX110", tacPrefix: "35000508", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-open", displayName: "OnePlus Open", brand: "OnePlus", series: "OnePlus Flagship", model: "CPH2551", device: "phalaenopsis", miitModel: "CPH2551", tacPrefix: "35000509", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oneplus-nord-4", displayName: "OnePlus Nord 4", brand: "OnePlus", series: "OnePlus Nord", model: "CPH2663", device: "avalon", miitModel: "CPH2663", tacPrefix: "35000510", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oppo-find-x8-pro-china", displayName: "OPPO Find X8 Pro", brand: "OPPO", series: "Find X", model: "PKC110", device: "evergreen", miitModel: "PKC110", tacPrefix: "35000601", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oppo-find-x8-pro-global", displayName: "OPPO Find X8 Pro (Global)", brand: "OPPO", series: "Find X", model: "CPH2659", device: "evergreen", miitModel: "CPH2659", tacPrefix: "35000602", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oppo-find-x8", displayName: "OPPO Find X8", brand: "OPPO", series: "Find X", model: "PKB110", device: "gallant", miitModel: "PKB110", tacPrefix: "35000603", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oppo-find-x7-ultra", displayName: "OPPO Find X7 Ultra", brand: "OPPO", series: "Find X", model: "PHY110", device: "anthem", miitModel: "PHY110", tacPrefix: "35000604", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oppo-find-x7", displayName: "OPPO Find X7", brand: "OPPO", series: "Find X", model: "PHZ110", device: "phecda", miitModel: "PHZ110", tacPrefix: "35000605", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oppo-find-x6-pro", displayName: "OPPO Find X6 Pro", brand: "OPPO", series: "Find X", model: "PGEM10", device: "kalama", miitModel: "PGEM10", tacPrefix: "35000606", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oppo-find-n3", displayName: "OPPO Find N3", brand: "OPPO", series: "Find N", model: "CPH2499", device: "pharoh", miitModel: "CPH2499", tacPrefix: "35000607", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "oppo-reno-13-pro", displayName: "OPPO Reno 13 Pro", brand: "OPPO", series: "Reno", model: "PKK110", device: "流云", miitModel: "PKK110", tacPrefix: "35000608", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "oppo-reno-12-pro", displayName: "OPPO Reno 12 Pro", brand: "OPPO", series: "Reno", model: "CPH2629", device: "communis", miitModel: "CPH2629", tacPrefix: "35000609", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "realme-gt7-pro", displayName: "realme GT 7 Pro", brand: "realme", series: "Realme GT", model: "RMX5010", device: "afterburner", miitModel: "RMX5010", tacPrefix: "35000701", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "realme-gt6", displayName: "realme GT 6", brand: "realme", series: "Realme GT", model: "RMX3851", device: "pineapple", miitModel: "RMX3851", tacPrefix: "35000702", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "realme-gt5-pro", displayName: "realme GT 5 Pro", brand: "realme", series: "Realme GT", model: "RMX3888", device: "aston", miitModel: "RMX3888", tacPrefix: "35000703", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "realme-gt-neo6", displayName: "realme GT Neo 6", brand: "realme", series: "Realme GT", model: "RMX3852", device: "volcano", miitModel: "RMX3852", tacPrefix: "35000704", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "realme-13-pro-plus", displayName: "realme 13 Pro+", brand: "realme", series: "Realme GT", model: "RMX3921", device: "cancun", miitModel: "RMX3921", tacPrefix: "35000705", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "vivo-x200-pro", displayName: "vivo X200 Pro", brand: "vivo", series: "vivo X", model: "V2405A", device: "sossaman", miitModel: "V2405A", tacPrefix: "35000801", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "vivo-x200", displayName: "vivo X200", brand: "vivo", series: "vivo X", model: "V2415A", device: "taro", miitModel: "V2415A", tacPrefix: "35000802", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "vivo-x100-ultra", displayName: "vivo X100 Ultra", brand: "vivo", series: "vivo X", model: "V2366GA", device: "bluecity", miitModel: "V2366GA", tacPrefix: "35000803", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "vivo-x100-pro", displayName: "vivo X100 Pro", brand: "vivo", series: "vivo X", model: "V2324A", device: "jayce", miitModel: "V2324A", tacPrefix: "35000804", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "vivo-x100-pro-global", displayName: "vivo X100 Pro (Global)", brand: "vivo", series: "vivo X", model: "V2309", device: "jayce", miitModel: "V2309", tacPrefix: "35000805", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "vivo-x100", displayName: "vivo X100", brand: "vivo", series: "vivo X", model: "V2309A", device: "thunder", miitModel: "V2309A", tacPrefix: "35000806", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "vivo-x-fold3-pro", displayName: "vivo X Fold3 Pro", brand: "vivo", series: "vivo X", model: "V2337A", device: "bluebird", miitModel: "V2337A", tacPrefix: "35000807", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "vivo-s20-pro", displayName: "vivo S20 Pro", brand: "vivo", series: "vivo S", model: "V2430A", device: "lars", miitModel: "V2430A", tacPrefix: "35000808", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "iqoo-13", displayName: "iQOO 13", brand: "iQOO", series: "iQOO", model: "V2408A", device: "anner", miitModel: "V2408A", tacPrefix: "35000901", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "iqoo-12-pro", displayName: "iQOO 12 Pro", brand: "iQOO", series: "iQOO", model: "V2329A", device: "waterdrop", miitModel: "V2329A", tacPrefix: "35000902", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "iqoo-12", displayName: "iQOO 12", brand: "iQOO", series: "iQOO", model: "V2307A", device: "waterdrop", miitModel: "V2307A", tacPrefix: "35000903", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "iqoo-neo9s-pro-plus", displayName: "iQOO Neo9S Pro+", brand: "iQOO", series: "iQOO", model: "V2403A", device: "sawgrass", miitModel: "V2403A", tacPrefix: "35000904", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "iqoo-z9-turbo", displayName: "iQOO Z9 Turbo", brand: "iQOO", series: "iQOO", model: "V2352A", device: "kalama", miitModel: "V2352A", tacPrefix: "35000905", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "honor-magic7-pro-cn", displayName: "HONOR Magic7 Pro", brand: "HONOR", series: "Magic", model: "PTP-AN10", device: "duchamps", miitModel: "PTP-AN10", tacPrefix: "35001001", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "honor-magic7-pro-global", displayName: "HONOR Magic7 Pro (Global)", brand: "HONOR", series: "Magic", model: "PTP-N49", device: "duchamps", miitModel: "PTP-N49", tacPrefix: "35001002", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "honor-magic7", displayName: "HONOR Magic7", brand: "HONOR", series: "Magic", model: "PTP-AN00", device: "marble", miitModel: "PTP-AN00", tacPrefix: "35001003", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "honor-magic6-pro-cn", displayName: "HONOR Magic6 Pro", brand: "HONOR", series: "Magic", model: "BVL-AN16", device: "giant", miitModel: "BVL-AN16", tacPrefix: "35001004", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "honor-magic6-pro-global", displayName: "HONOR Magic6 Pro (Global)", brand: "HONOR", series: "Magic", model: "BVL-N49", device: "giant", miitModel: "BVL-N49", tacPrefix: "35001005", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "honor-magic6", displayName: "HONOR Magic6", brand: "HONOR", series: "Magic", model: "BVL-AN00", device: "honor", miitModel: "BVL-AN00", tacPrefix: "35001006", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "honor-magic5-pro", displayName: "HONOR Magic5 Pro", brand: "HONOR", series: "Magic", model: "PGT-N19", device: "megatron", miitModel: "PGT-N19", tacPrefix: "35001007", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "honor-magic-v3", displayName: "HONOR Magic V3", brand: "HONOR", series: "Magic V", model: "FCP-N49", device: "vermeer", miitModel: "FCP-N49", tacPrefix: "35001008", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "honor-200-pro", displayName: "HONOR 200 Pro", brand: "HONOR", series: "HONOR Number", model: "ELP-NX9", device: "ena", miitModel: "ELP-NX9", tacPrefix: "35001009", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "huawei-mate-70-pro", displayName: "Huawei Mate 70 Pro", brand: "Huawei", series: "Mate", model: "PLR-AL00", device: "close", miitModel: "PLR-AL00", tacPrefix: "35001101", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "huawei-mate-60-pro", displayName: "Huawei Mate 60 Pro", brand: "Huawei", series: "Mate", model: "ALN-AL00", device: "alto", miitModel: "ALN-AL00", tacPrefix: "35001102", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "huawei-mate-60", displayName: "Huawei Mate 60", brand: "Huawei", series: "Mate", model: "BRA-AL00", device: "altair", miitModel: "BRA-AL00", tacPrefix: "35001103", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "huawei-pura-70-ultra", displayName: "Huawei Pura 70 Ultra", brand: "Huawei", series: "Pura", model: "HBP-AL00", device: "blanc", miitModel: "HBP-AL00", tacPrefix: "35001104", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "huawei-pura-70-pro", displayName: "Huawei Pura 70 Pro", brand: "Huawei", series: "Pura", model: "HBN-AL00", device: "blanc", miitModel: "HBN-AL00", tacPrefix: "35001105", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "huawei-nova-13-pro", displayName: "Huawei Nova 13 Pro", brand: "Huawei", series: "Nova", model: "MIS-AL00", device: "miracle", miitModel: "MIS-AL00", tacPrefix: "35001106", region: "China"),
+        DeviceIdentityEngine.makePreset(id: "sony-xperia-1-vi", displayName: "Sony Xperia 1 VI", brand: "Sony", series: "Xperia", model: "XQ-EC72", device: "tamarind", miitModel: "XQ-EC72", tacPrefix: "35001201", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "sony-xperia-1-v", displayName: "Sony Xperia 1 V", brand: "Sony", series: "Xperia", model: "XQ-DQ72", device: "pdx234", miitModel: "XQ-DQ72", tacPrefix: "35001202", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "sony-xperia-5-v", displayName: "Sony Xperia 5 V", brand: "Sony", series: "Xperia", model: "XQ-DE72", device: "pdx235", miitModel: "XQ-DE72", tacPrefix: "35001203", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "sony-xperia-10-vi", displayName: "Sony Xperia 10 VI", brand: "Sony", series: "Xperia", model: "XQ-ES72", device: "pdx245", miitModel: "XQ-ES72", tacPrefix: "35001204", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "asus-rog-phone-9-pro", displayName: "ASUS ROG Phone 9 Pro", brand: "ASUS", series: "ROG Phone", model: "ASUS_AI2501", device: "ai2501", miitModel: "ASUS_AI2501", tacPrefix: "35001301", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "asus-rog-phone-8-pro", displayName: "ASUS ROG Phone 8 Pro", brand: "ASUS", series: "ROG Phone", model: "ASUS_AI2401", device: "ai2401", miitModel: "ASUS_AI2401", tacPrefix: "35001302", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "asus-zenfone-11-ultra", displayName: "ASUS Zenfone 11 Ultra", brand: "ASUS", series: "Zenfone", model: "ASUS_AI2401_H", device: "ai2401", miitModel: "ASUS_AI2401_H", tacPrefix: "35001303", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "asus-zenfone-10", displayName: "ASUS Zenfone 10", brand: "ASUS", series: "Zenfone", model: "ASUS_AI2302", device: "ai2302", miitModel: "ASUS_AI2302", tacPrefix: "35001304", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "motorola-edge-50-ultra", displayName: "Motorola Edge 50 Ultra", brand: "Motorola", series: "Edge", model: "XT2401-1", device: "motorola_berlitz", miitModel: "XT2401-1", tacPrefix: "35001401", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "motorola-edge-50-pro", displayName: "Motorola Edge 50 Pro", brand: "Motorola", series: "Edge", model: "XT2403-2", device: "motorola_berlitz", miitModel: "XT2403-2", tacPrefix: "35001402", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "motorola-razr-50-ultra", displayName: "Motorola Razr 50 Ultra", brand: "Motorola", series: "Razr", model: "XT2451-3", device: "motorola_ruby", miitModel: "XT2451-3", tacPrefix: "35001403", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "motorola-moto-g85-5g", displayName: "Motorola Moto G85 5G", brand: "Motorola", series: "Moto G", model: "XT2427-2", device: "motorola_manaus", miitModel: "XT2427-2", tacPrefix: "35001404", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "nothing-phone-2", displayName: "Nothing Phone (2)", brand: "Nothing", series: "Nothing", model: "A065", device: "pong", miitModel: "A065", tacPrefix: "35001501", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "nothing-phone-2a", displayName: "Nothing Phone (2a)", brand: "Nothing", series: "Nothing", model: "A142", device: "pacman", miitModel: "A142", tacPrefix: "35001502", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "meizu-21-pro", displayName: "Meizu 21 Pro", brand: "Meizu", series: "Meizu", model: "M481Q", device: "meizu_m481q", miitModel: "M481Q", tacPrefix: "35001503", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "meizu-21", displayName: "Meizu 21", brand: "Meizu", series: "Meizu", model: "M461Q", device: "meizu_m461q", miitModel: "M461Q", tacPrefix: "35001504", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "redmagic-10-pro", displayName: "RedMagic 10 Pro", brand: "RedMagic", series: "RedMagic", model: "NX789J", device: "nubia_nx789j", miitModel: "NX789J", tacPrefix: "35001505", region: "Global"),
+        DeviceIdentityEngine.makePreset(id: "nubia-z70-ultra", displayName: "nubia Z70 Ultra", brand: "nubia", series: "Nubia", model: "NX733J", device: "nubia_nx733j", miitModel: "NX733J", tacPrefix: "35001506", region: "Global"),
     ]
+
+    public static var availableBrands: [String] {
+        let preferred = ["Samsung", "Google", "Xiaomi", "Redmi", "POCO", "OnePlus", "OPPO", "realme", "vivo", "iQOO", "HONOR", "Huawei", "Sony", "ASUS", "Motorola", "Nothing", "Meizu", "nubia", "RedMagic"]
+        return preferred.filter { brand in presetLibrary.contains { $0.brand.caseInsensitiveCompare(brand) == .orderedSame } }
+    }
+
+    public static func presets(forBrand brand: String?) -> [DeviceModelPreset] {
+        guard let brand, !brand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return presetLibrary }
+        return presetLibrary.filter { $0.brand.caseInsensitiveCompare(brand.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame }
+    }
+
+    public static func searchPresets(query: String, brand: String? = nil, region: String? = nil) -> [DeviceModelPreset] {
+        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedRegion = region?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return presets(forBrand: brand).filter { preset in
+            let fields = [preset.id, preset.displayName, preset.brand, preset.series, preset.model, preset.device, preset.product, preset.miitModel].map { $0.lowercased() }
+            let queryMatches = normalizedQuery.isEmpty || fields.contains { $0.contains(normalizedQuery) }
+            let regionMatches = normalizedRegion == nil || normalizedRegion!.isEmpty || preset.region.lowercased() == normalizedRegion
+            return queryMatches && regionMatches
+        }
+    }
+
+    public static func randomPreset(brand: String? = nil, region: String? = nil) -> DeviceModelPreset {
+        let matches = searchPresets(query: "", brand: brand, region: region)
+        return matches.randomElement() ?? presetLibrary[0]
+    }
 
     public static func generateRandomIdentity(from preset: DeviceModelPreset, city: CityGPSPreset? = nil) -> DeviceIdentity {
         let serialAlphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")

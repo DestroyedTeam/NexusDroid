@@ -32,8 +32,61 @@ final class NexusDroidCoreTests: XCTestCase {
             XCTAssertEqual(id1.iccid.count, 19)
             XCTAssertTrue(DeviceIdentityEngine.isValidLuhn(id1.iccid))
             XCTAssertEqual(id1.androidID.count, 16)
+            XCTAssertEqual(preset.tacPrefix.count, 8)
+            XCTAssertTrue(preset.tacPrefix.allSatisfy(\.isNumber))
         }
         XCTAssertFalse(DeviceIdentityEngine.isValidLuhn("123456789012345"))
+    }
+
+    func testPresetCatalogCoverageAndMetadata() {
+        let presets = DeviceIdentityEngine.presetLibrary
+        XCTAssertGreaterThanOrEqual(presets.count, 90)
+        XCTAssertEqual(Set(presets.map(\.id)).count, presets.count)
+        XCTAssertGreaterThanOrEqual(Set(presets.map(\.brand)).count, 12)
+        XCTAssertTrue(presets.allSatisfy {
+            !$0.brand.isEmpty && !$0.manufacturer.isEmpty && !$0.series.isEmpty
+                && !$0.model.isEmpty && !$0.device.isEmpty && !$0.product.isEmpty
+                && !$0.miitModel.isEmpty && !$0.region.isEmpty && !$0.buildFingerprint.isEmpty
+        })
+    }
+
+    func testPresetBrandSearchAndRegionFiltering() {
+        XCTAssertTrue(DeviceIdentityEngine.availableBrands.contains("Samsung"))
+        XCTAssertGreaterThan(DeviceIdentityEngine.presets(forBrand: "samsung").count, 18)
+        XCTAssertTrue(DeviceIdentityEngine.searchPresets(query: "S24 Ultra", brand: "Samsung").allSatisfy {
+            $0.brand == "Samsung" && $0.displayName.localizedCaseInsensitiveContains("S24 Ultra")
+        })
+        XCTAssertTrue(DeviceIdentityEngine.searchPresets(query: "Pixel", region: "Global").allSatisfy {
+            $0.region == "Global"
+        })
+        XCTAssertEqual(DeviceIdentityEngine.searchPresets(query: "not-a-real-device").count, 0)
+    }
+
+    func testDeviceModelPresetDecodesLegacyPayloadWithoutSeries() throws {
+        let legacy = """
+        {"id":"legacy","displayName":"Legacy Phone","brand":"Acme","manufacturer":"Acme","model":"A1","device":"a1","product":"a1","miitModel":"A1","tacPrefix":"35000000","region":"Global","buildFingerprint":"Acme/a1/a1:14/UP1A.1/legacy:user/release-keys"}
+        """
+        let preset = try JSONDecoder().decode(DeviceModelPreset.self, from: Data(legacy.utf8))
+        XCTAssertEqual(preset.series, "")
+        XCTAssertEqual(preset.id, "legacy")
+    }
+
+    func testSnapshotTableParserHandlesConsoleTableAndSimpleNames() {
+        let output = """
+        List of snapshots present on all disks:
+        ID        TAG                 VM SIZE                DATE       VM CLOCK
+        --        default_boot        123M 2026-12-09 14:37:12   00:05:12.345
+        --        clean_v1             456M 2026-12-09 15:01:02   00:12:40.000
+        OK
+        """
+        XCTAssertEqual(
+            AVDManager.parseSnapshotListOutput(output),
+            [
+                SnapshotInfo(tag: "default_boot", sizeDescription: "123M", createdAt: "2026-12-09 14:37:12"),
+                SnapshotInfo(tag: "clean_v1", sizeDescription: "456M", createdAt: "2026-12-09 15:01:02")
+            ]
+        )
+        XCTAssertEqual(AVDManager.parseSnapshotListOutput("snap1\n"), [SnapshotInfo(tag: "snap1")])
     }
 
     func testMuMuBackupImport() throws {

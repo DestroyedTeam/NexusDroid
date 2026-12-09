@@ -177,33 +177,45 @@ struct InstanceDetailView: View {
                             }
 
                             if rootStatus.isRooted {
+                                let shortMagisk = rootStatus.magiskVersion?
+                                    .split(separator: ":").first
+                                    .map { "Magisk \($0)" } ?? s.rootRooted
                                 NexusBadgePill(
-                                    text: rootStatus.magiskVersion.map { "Magisk \($0)" } ?? s.rootRooted,
+                                    text: shortMagisk,
                                     systemImage: "shield.lefthalf.filled",
                                     tint: NexusTokens.accentForeground(for: colorScheme)
                                 )
                             }
                         }
 
-                        HStack(spacing: 8) {
-                            Text("Android API \(instance.hardware.apiLevel) · \(instance.hardware.imageTag.displayName) · \(instance.hardware.abi)")
+                        HStack(spacing: 6) {
+                            let shortABI = instance.hardware.abi == "arm64-v8a" ? "arm64" : instance.hardware.abi
+                            Text("API \(instance.hardware.apiLevel) · \(shortImageLabel(instance.hardware.imageTag)) · \(shortABI)")
                                 .font(NexusTokens.monoCaption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                             if let serial = instance.adbSerial, isRunning {
-                                Text("· \(serial)")
+                                Text("·")
+                                    .foregroundStyle(.secondary.opacity(0.6))
+                                Text(serial)
                                     .font(NexusTokens.monoCaption)
                                     .foregroundStyle(NexusTokens.accentForeground(for: colorScheme))
+                                    .lineLimit(1)
                             }
                             if let tel = instance.telemetry, isRunning {
-                                Text(String(format: "· %.2f GB RSS · %.1f%% CPU", tel.rssMB / 1024.0, tel.cpuPercent))
+                                Text("·")
+                                    .foregroundStyle(.secondary.opacity(0.6))
+                                Text(String(format: "%.2f GB · %.0f%% CPU", tel.rssMB / 1024.0, tel.cpuPercent))
                                     .font(NexusTokens.monoCaption)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
+                                    .lineLimit(1)
                             }
                         }
                     }
+                    .layoutPriority(0)
 
-                    Spacer()
+                    Spacer(minLength: 8)
 
                     // Primary Instance Controls
                     HStack(spacing: 6) {
@@ -269,8 +281,11 @@ struct InstanceDetailView: View {
                                 .allowsHitTesting(false)
                         }
                         .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .focusEffectDisabled()
                         .fixedSize()
                     }
+                    .fixedSize()
                 }
 
                 // Protected AVD Notice with confirmation-gated Manage Protection (RELEASE-P2-02)
@@ -352,6 +367,14 @@ struct InstanceDetailView: View {
             }
         }
     }
+
+    private func shortImageLabel(_ tag: SystemImageTag) -> String {
+        switch tag {
+        case .googleApisPlaystore: return "Google Play"
+        case .googleApis: return "Google APIs"
+        default: return tag.displayName
+        }
+    }
 }
 
 // MARK: - Overview Tab
@@ -365,7 +388,7 @@ private struct InstanceOverviewTab: View {
 
     @State private var customLat: String = "37.5665"
     @State private var customLon: String = "126.9780"
-    @State private var clipDraft: String = "你好 Nexus Droid 🚀 UTF-8 测试"
+    @State private var clipDraft: String = ""
     @State private var pulledClip: String = ""
     @State private var newSnapshotTag: String = ""
     @State private var isAPKDropTargeted: Bool = false
@@ -375,16 +398,21 @@ private struct InstanceOverviewTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: NexusTokens.spaceMD) {
-            // Row 1: Live Egress IP + Quick Actions
-            HStack(alignment: .top, spacing: NexusTokens.spaceMD) {
-                egressCard
-                quickActionsCard
-            }
+            // Equal-height 2-Column Bento Grid for Row 1 & Row 2
+            Grid(alignment: .topLeading, horizontalSpacing: NexusTokens.spaceMD, verticalSpacing: NexusTokens.spaceMD) {
+                GridRow {
+                    egressCard
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    quickActionsCard
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
 
-            // Row 2: Virtual GPS + Bidirectional UTF-8 Clipboard Tester
-            HStack(alignment: .top, spacing: NexusTokens.spaceMD) {
-                virtualGPSCard
-                clipboardTesterCard
+                GridRow {
+                    virtualGPSCard
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    clipboardTesterCard
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
             }
 
             // Row 3: Drag-and-Drop APK Installer Zone
@@ -440,8 +468,9 @@ private struct InstanceOverviewTab: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                 }
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
@@ -481,8 +510,9 @@ private struct InstanceOverviewTab: View {
                     }
                     .disabled(!isRunning)
                 }
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
@@ -526,6 +556,8 @@ private struct InstanceOverviewTab: View {
                         NexusMenuLabel(title: localization.tr("更多", "More"), size: .mini)
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .focusEffectDisabled()
                     .fixedSize()
                     .disabled(!isRunning)
                 }
@@ -546,8 +578,9 @@ private struct InstanceOverviewTab: View {
                     }
                     .disabled(!isRunning)
                 }
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
@@ -612,8 +645,9 @@ private struct InstanceOverviewTab: View {
                             .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
                     )
                 }
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 

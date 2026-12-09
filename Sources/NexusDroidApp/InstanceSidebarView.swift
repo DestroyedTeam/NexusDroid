@@ -54,6 +54,7 @@ private enum SidebarFilter: String, CaseIterable, Identifiable, Hashable {
 
 struct InstanceSidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @Bindable var viewModel: DroidViewModel
     let localization: LocalizationStore
@@ -94,7 +95,51 @@ struct InstanceSidebarView: View {
     }
 
     var body: some View {
-        VStack(spacing: NexusTokens.spaceSM) {
+        VStack(spacing: 0) {
+            // Full-bleed Sidebar Brand Lockup (sits cleanly beneath traffic lights)
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(NexusTokens.brandGradient)
+                        .frame(width: 28, height: 28)
+                        .shadow(color: NexusTokens.brandPrimary.opacity(0.28), radius: 5, x: 0, y: 2)
+                    Image(systemName: "cpu.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 5) {
+                        Text(s.appName)
+                            .font(.system(size: 13.5, weight: .bold))
+                            .lineLimit(1)
+                        Text("v\(viewModel.appVersion)")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06))
+                            )
+                    }
+                    Text(localization.tr("Android 虚拟工作站", "Android Workstation"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                NexusIconButton(systemImage: "arrow.clockwise", dimension: 24, iconSize: 11) {
+                    Task { await viewModel.refreshInstances(silent: false) }
+                }
+                .help(s.actionRefresh)
+            }
+            .padding(.horizontal, NexusTokens.spaceMD)
+            .padding(.top, 38)
+            .padding(.bottom, NexusTokens.spaceSM)
+
             // Search & Filter Bar
             VStack(spacing: NexusTokens.spaceSM) {
                 HStack(spacing: 6) {
@@ -113,17 +158,14 @@ struct InstanceSidebarView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .focusEffectDisabled()
                     }
-                    NexusIconButton(systemImage: "arrow.clockwise", dimension: 22, iconSize: 10.5) {
-                        Task { await viewModel.refreshInstances(silent: false) }
-                    }
-                    .help(s.actionRefresh)
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .background(
                     RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.06) : Color.white.opacity(0.75))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
@@ -150,7 +192,7 @@ struct InstanceSidebarView: View {
                 )
             }
             .padding(.horizontal, NexusTokens.spaceMD)
-            .padding(.top, NexusTokens.spaceMD)
+            .padding(.bottom, NexusTokens.spaceSM)
 
             // Instance Cards List
             ScrollView {
@@ -187,10 +229,27 @@ struct InstanceSidebarView: View {
                     }
                 }
                 .padding(.horizontal, NexusTokens.spaceMD)
-                .padding(.bottom, NexusTokens.spaceLG)
+                .padding(.bottom, NexusTokens.spaceMD)
+            }
+
+            Divider().opacity(colorScheme == .dark ? 0.35 : 0.55)
+
+            // Pinned Sidebar Telemetry & SDK Health Footer
+            sidebarStatusFooter
+        }
+        .background {
+            if reduceTransparency {
+                Color(nsColor: .windowBackgroundColor)
+                    .ignoresSafeArea(.all, edges: .top)
+            } else {
+                VisualEffectBackground(material: .sidebar, blendingMode: .behindWindow)
+                    .overlay(
+                        (colorScheme == .dark ? Color.black.opacity(0.18) : Color.white.opacity(0.24))
+                            .allowsHitTesting(false)
+                    )
+                    .ignoresSafeArea(.all, edges: .top)
             }
         }
-        .background(Color.primary.opacity(colorScheme == .dark ? 0.025 : 0.015))
         .alert(
             localization.tr("克隆实例", "Clone Instance"),
             isPresented: Binding(
@@ -229,6 +288,79 @@ struct InstanceSidebarView: View {
                 Text(localization.tr("将永久删除 \(target.name) 及其所有数据，无法恢复。", "This permanently removes \(target.name) and its disk data."))
             }
         }
+    }
+
+    private var sidebarStatusFooter: some View {
+        let rssGB = viewModel.totalRunningRSSMB / 1024.0
+        let hostGB = viewModel.totalPhysicalMemoryGB
+        let ratio = min(max(viewModel.memoryPressureRatio, 0), 1)
+        let doctorOK = viewModel.doctorReport?.allCriticalOK ?? false
+        let barColor: Color = ratio > 0.65
+            ? NexusTokens.warning
+            : (viewModel.runningInstances.isEmpty ? NexusTokens.offline : NexusTokens.brandPrimary)
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "memorychip")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(barColor)
+                Text(localization.tr("宿主 RSS", "Host RSS"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "%.1f / %.0f GB", rssGB, hostGB))
+                    .font(NexusTokens.monoCaption)
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08))
+                    Capsule(style: .continuous)
+                        .fill(barColor)
+                        .frame(width: max(4, geo.size.width * ratio))
+                }
+            }
+            .frame(height: 4)
+
+            HStack {
+                Button {
+                    viewModel.refreshDoctor()
+                    viewModel.showSettingsDoctor = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(doctorOK ? NexusTokens.live : NexusTokens.warning)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(
+                            doctorOK
+                                ? localization.tr("SDK 就绪", "SDK Ready")
+                                : localization.tr("环境检查", "SDK Check")
+                        )
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .help(s.doctorSubtitle)
+
+                Spacer()
+
+                Text(
+                    localization.tr(
+                        "\(viewModel.runningInstances.count) 台运行中",
+                        "\(viewModel.runningInstances.count) running"
+                    )
+                )
+                .font(NexusTokens.monoCaption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, NexusTokens.spaceMD)
+        .padding(.vertical, 10)
     }
 
     private func sectionLabel(_ title: String, count: Int) -> some View {
@@ -437,7 +569,7 @@ private struct InstanceSidebarCard: View {
                         )
                     } else if let boundNode = instance.metadata.boundProxyNode, !boundNode.isEmpty {
                         NexusBadgePill(
-                            text: "\(flag ?? "🌐") \(boundNode)",
+                            text: Self.deduplicatedProxyLabel(boundNode: boundNode, flag: flag),
                             tint: NexusTokens.infoForeground(for: colorScheme)
                         )
                     }
@@ -500,5 +632,19 @@ private struct InstanceSidebarCard: View {
             guard instance.state == .running else { return false }
             return DroppedFileURLCollector.handleDrop(providers: providers, onURLs: onDropAPK)
         }
+    }
+
+    /// Prevents duplicate flag emojis like `🇰🇷 🇰🇷 UR-KR-SKB-Seoul` when the
+    /// Clash node name already starts with a regional-indicator flag pair.
+    private static func deduplicatedProxyLabel(boundNode: String, flag: String?) -> String {
+        let trimmed = boundNode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let firstScalar = trimmed.unicodeScalars.first,
+           (0x1F1E6...0x1F1FF).contains(firstScalar.value) {
+            return trimmed
+        }
+        if let flag, !flag.isEmpty {
+            return "\(flag) \(trimmed)"
+        }
+        return "🌐 \(trimmed)"
     }
 }

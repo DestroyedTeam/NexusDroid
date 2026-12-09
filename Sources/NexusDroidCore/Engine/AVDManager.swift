@@ -313,10 +313,43 @@ public final class AVDManager: @unchecked Sendable {
         try ProtectedAVDGuard.validateAVDName(avdName)
         let serial = try await runningSerial(avdName)
         let output = try await adb.runADB(["-s", serial, "emu", "avd", "snapshot", "list"])
-        return output.stdout.split(whereSeparator: \.isNewline).compactMap { line in
-            let s = String(line).trimmingCharacters(in: .whitespaces)
-            guard !s.isEmpty, !s.lowercased().contains("snapshot"), s != "OK" else { return nil }
-            return SnapshotInfo(tag: s)
+        return Self.parseSnapshotListOutput(output.stdout)
+    }
+
+    /// Parses the whitespace-delimited table emitted by `adb emu avd snapshot list`.
+    /// Kept pure so console output can be tested without a running emulator.
+    public static func parseSnapshotListOutput(_ output: String) -> [SnapshotInfo] {
+        output.split(whereSeparator: \.isNewline).compactMap { rawLine in
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { return nil }
+
+            let lowercased = line.lowercased()
+            guard line != "OK",
+                  !lowercased.hasPrefix("list of snapshots"),
+                  !lowercased.hasPrefix("no snapshots") else {
+                return nil
+            }
+
+            let columns = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard !columns.isEmpty else { return nil }
+
+            // Preserve the small one-token mock format used by older callers.
+            if columns.count == 1 {
+                return SnapshotInfo(tag: columns[0])
+            }
+
+            let firstColumnIsID = columns[0] == "--" || Int(columns[0]) != nil
+            let isHeader = columns[0].uppercased().hasPrefix("ID")
+                && lowercased.contains("tag")
+                && lowercased.contains("vm size")
+            guard firstColumnIsID, columns.count >= 2, !isHeader else { return nil }
+
+            let createdAt = columns.count >= 5 ? "\(columns[3]) \(columns[4])" : ""
+            return SnapshotInfo(
+                tag: columns[1],
+                sizeDescription: columns.count >= 3 ? columns[2] : "",
+                createdAt: createdAt
+            )
         }
     }
 

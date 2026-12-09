@@ -5,30 +5,32 @@ import SwiftUI
 
 /// macOS Tahoe Liquid Glass visual language for Nexus Droid.
 ///
-/// The Nexus-family signature accent is an emerald-cyan oceanic teal:
-/// `#0D9488` (primary), `#14B8A6` (hover), `#0F766E` (deep).
-/// It harmonizes with the Android green (`#3DDC84`) and the Nexus cyan
-/// (`#06B6D4`) while every foreground/background pair below is tuned to
-/// stay at or above WCAG AA (4.5:1 for normal text, 3:1 for large text and
-/// non-text UI boundaries) in Light, Dark, and Increased Contrast modes.
+/// Calibrated under UI Quality OS (`liquid-glass` Express Studio) to harmonize
+/// with the Nexus macOS workstation family (`Nexus Menu Bar`):
+/// - Signature Oceanic Cyan: `#0891B2` (primary), `#06B6D4` (hover), `#0E7490` (deep)
+/// - Semantic Droid Emerald: `#10B981` / `#22C55E` strictly for live/connected/VPN status
+/// - Crisp elevated Light Mode cards (`white @ 0.88`) over a soft `#F2F5F9` canvas
+/// - Calibrated Tahoe Dark Mode cards (`#1B212C`) over a `#11151C` backdrop
+/// Every foreground/background pair maintains WCAG AA contrast across Light, Dark,
+/// and Increased Contrast modes.
 enum NexusTokens {
 
     // MARK: Brand Palette
 
-    /// Nexus Droid primary emerald teal — `#0D9488`.
-    static let brandPrimary = color(0x0D, 0x94, 0x88)
-    /// Nexus Droid hover / luminous teal — `#14B8A6`.
-    static let brandPrimaryHover = color(0x14, 0xB8, 0xA6)
-    /// Nexus Droid deep teal for text on light surfaces — `#0F766E`.
-    static let brandDeepTeal = color(0x0F, 0x76, 0x6E)
-    /// Deepest teal used for AA-safe primary button gradients.
-    static let brandAbyss = color(0x11, 0x5E, 0x59)
-    /// Nexus-family cyan, used only as a secondary luminous accent.
-    static let brandCyan = color(0x06, 0xB6, 0xD4)
-    /// Android-inspired green used for verified/connected signals.
-    static let androidGreen = color(0x3D, 0xDC, 0x84)
-    /// Near-black teal ink that stays AA on `#0D9488` in dark mode.
-    static let brandInk = color(0x01, 0x22, 0x1F)
+    /// Nexus Oceanic Cyan primary — `#0891B2`.
+    static let brandPrimary = color(0x08, 0x91, 0xB2)
+    /// Nexus Luminous Cyan hover — `#06B6D4`.
+    static let brandPrimaryHover = color(0x06, 0xB6, 0xD4)
+    /// Nexus Deep Cyan for AA-safe text on light surfaces — `#0E7490`.
+    static let brandDeepTeal = color(0x0E, 0x74, 0x90)
+    /// Deepest Oceanic Teal for AA-safe Light Mode primary button gradients — `#155E75`.
+    static let brandAbyss = color(0x15, 0x5E, 0x75)
+    /// Luminous sky-cyan secondary accent — `#22D3EE`.
+    static let brandCyan = color(0x22, 0xD3, 0xEE)
+    /// Android-inspired emerald reserved for live / verified / drop-target signals — `#10B981`.
+    static let androidGreen = color(0x10, 0xB9, 0x81)
+    /// Near-black cyan ink that stays AA on luminous cyan in dark mode.
+    static let brandInk = color(0x04, 0x20, 0x29)
     static let brandAccentSurface = brandPrimary.opacity(0.14)
 
     static let brandGradient = LinearGradient(
@@ -39,40 +41,47 @@ enum NexusTokens {
 
     // MARK: Semantic Palette
 
-    static let live = color(0x22, 0xC5, 0x5E)          // #22C55E
+    static let live = color(0x10, 0xB9, 0x81)          // #10B981 Droid Emerald
     static let offline = color(0x94, 0xA3, 0xB8)       // #94A3B8
     static let warning = color(0xF5, 0x9E, 0x0B)       // #F59E0B
     static let danger = color(0xEF, 0x44, 0x44)        // #EF4444
-    static let info = color(0x38, 0xBD, 0xF8)          // #38BDF8
+    static let info = color(0x0E, 0xA5, 0xE9)          // #0EA5E9
 
     // MARK: Surface Helpers
 
     static func pageBackground(for scheme: ColorScheme, highContrast: Bool = false) -> Color {
         if highContrast {
-            return scheme == .dark ? color(0x0B, 0x12, 0x12) : color(0xFF, 0xFF, 0xFF)
+            return scheme == .dark ? color(0x0B, 0x0E, 0x14) : color(0xFF, 0xFF, 0xFF)
         }
-        return scheme == .dark ? color(0x10, 0x18, 0x18) : color(0xF6, 0xFA, 0xF9)
+        return scheme == .dark ? color(0x11, 0x15, 0x1C) : color(0xF2, 0xF5, 0xF9)
+    }
+
+    static func cardSurface(for scheme: ColorScheme, highContrast: Bool = false) -> Color {
+        if highContrast {
+            return scheme == .dark ? color(0x16, 0x1B, 0x24) : color(0xFF, 0xFF, 0xFF)
+        }
+        return scheme == .dark ? color(0x1B, 0x21, 0x2C).opacity(0.86) : Color.white.opacity(0.88)
     }
 
     static func glassRim(for scheme: ColorScheme, highContrast: Bool = false) -> Color {
         if highContrast {
             return scheme == .dark ? Color.white.opacity(0.46) : Color.black.opacity(0.30)
         }
-        return scheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.58)
+        return scheme == .dark ? Color.white.opacity(0.14) : Color.white.opacity(0.75)
     }
 
     static func subtleStroke(for scheme: ColorScheme, highContrast: Bool = false) -> Color {
         if highContrast {
-            return scheme == .dark ? Color.white.opacity(0.34) : Color.black.opacity(0.26)
+            return scheme == .dark ? Color.white.opacity(0.34) : Color.black.opacity(0.28)
         }
-        return scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
+        return scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.085)
     }
 
     static func controlStroke(for scheme: ColorScheme, highContrast: Bool = false) -> Color {
         if highContrast {
             return scheme == .dark ? Color.white.opacity(0.40) : Color.black.opacity(0.32)
         }
-        return scheme == .dark ? Color.primary.opacity(0.16) : Color.primary.opacity(0.12)
+        return scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.11)
     }
 
     // MARK: Accessible Foregrounds
@@ -80,41 +89,39 @@ enum NexusTokens {
     /// Brand-colored text/icons on standard window surfaces.
     static func accentForeground(for scheme: ColorScheme, highContrast: Bool = false) -> Color {
         if highContrast {
-            return scheme == .dark ? color(0xB8, 0xFF, 0xF8) : color(0x0B, 0x4F, 0x4A)
+            return scheme == .dark ? color(0xA5, 0xF3, 0xFC) : color(0x0C, 0x4A, 0x6E)
         }
-        return scheme == .dark ? brandPrimaryHover : brandDeepTeal
+        return scheme == .dark ? brandCyan : brandDeepTeal
     }
 
     /// Text/icons placed on top of `primaryButtonGradient(for:)`.
     static func onBrandForeground(for scheme: ColorScheme, highContrast: Bool = false) -> Color {
         if highContrast {
-            return scheme == .dark ? color(0x00, 0x1A, 0x18) : Color.white
+            return scheme == .dark ? color(0x02, 0x19, 0x21) : Color.white
         }
-        // Light mode uses deep gradient + white (>= 5.4:1).
-        // Dark mode uses bright teal gradient + near-black ink (>= 4.7:1 at #0D9488).
         return scheme == .dark ? brandInk : Color.white
     }
 
-    /// AA-safe primary button gradient. The brand tokens themselves remain untouched.
+    /// AA-safe primary button gradient.
     static func primaryButtonGradient(
         for scheme: ColorScheme,
         highContrast: Bool = false
     ) -> LinearGradient {
         if highContrast {
             let colors: [Color] = scheme == .dark
-                ? [color(0x2D, 0xD4, 0xBF), color(0x14, 0xB8, 0xA6)]
+                ? [color(0x67, 0xE8, 0xF9), color(0x22, 0xD3, 0xEE)]
                 : [brandDeepTeal, brandAbyss]
             return LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
         }
         if scheme == .dark {
             return LinearGradient(
-                colors: [brandPrimaryHover, brandPrimary],
+                colors: [brandCyan, brandPrimaryHover],
                 startPoint: .top,
                 endPoint: .bottom
             )
         }
         return LinearGradient(
-            colors: [brandDeepTeal, brandAbyss],
+            colors: [brandPrimary, brandDeepTeal],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -250,7 +257,7 @@ struct LiquidGlassCard<Content: View>: View {
                                 .fill(
                                     LinearGradient(
                                         colors: [
-                                            Color.white.opacity(colorScheme == .dark ? 0.06 : 0.34),
+                                            Color.white.opacity(colorScheme == .dark ? 0.05 : 0.45),
                                             Color.clear
                                         ],
                                         startPoint: .top,
@@ -265,19 +272,19 @@ struct LiquidGlassCard<Content: View>: View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
                         isHighlighted
-                            ? highlightColor.opacity(0.78)
+                            ? highlightColor.opacity(colorScheme == .dark ? 0.78 : 0.68)
                             : NexusTokens.subtleStroke(
                                 for: colorScheme,
                                 highContrast: isHighContrast
                             ),
-                        lineWidth: isHighlighted ? 1.5 : 1
+                        lineWidth: isHighlighted ? 1.5 : 0.85
                     )
             }
             .shadow(
-                color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.07),
-                radius: isHighlighted ? 12 : 7,
+                color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.055),
+                radius: isHighlighted ? 12 : 8,
                 x: 0,
-                y: 2
+                y: isHighlighted ? 3 : 2
             )
     }
 
@@ -285,7 +292,7 @@ struct LiquidGlassCard<Content: View>: View {
         if reduceTransparency {
             return AnyShapeStyle(Color(nsColor: .controlBackgroundColor))
         }
-        return AnyShapeStyle(.regularMaterial)
+        return AnyShapeStyle(NexusTokens.cardSurface(for: colorScheme, highContrast: isHighContrast))
     }
 }
 
@@ -513,6 +520,7 @@ struct NexusActionButton<Label: View>: View {
                 .contentShape(buttonShape)
         }
         .buttonStyle(NexusInteractiveButtonStyle())
+        .focusEffectDisabled()
         .opacity(isEnabled ? 1.0 : 0.48)
         .onHover { hovering in
             withAnimation(
@@ -722,6 +730,7 @@ struct NexusIconButton: View {
                 .contentShape(buttonShape)
         }
         .buttonStyle(NexusInteractiveButtonStyle())
+        .focusEffectDisabled()
         .opacity(isEnabled ? 1.0 : 0.45)
         .onHover { hovering in
             withAnimation(
@@ -831,6 +840,7 @@ struct NexusChipToggle: View {
             .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(NexusInteractiveButtonStyle())
+        .focusEffectDisabled()
         .opacity(isEnabled ? 1.0 : 0.45)
         .onHover { hovering in
             withAnimation(
@@ -1039,6 +1049,7 @@ private struct NexusSwitchBody: View {
                 .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .onHover { hovering in
                 isHovered = hovering
             }
@@ -1134,6 +1145,7 @@ struct NexusSegmentedControl<Option: Identifiable & Hashable>: View {
                     .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(NexusInteractiveButtonStyle(pressedScale: 0.97))
+                .focusEffectDisabled()
                 .onHover { hovering in
                     hoveredID = hovering ? option.id : (hoveredID == option.id ? nil : hoveredID)
                 }
