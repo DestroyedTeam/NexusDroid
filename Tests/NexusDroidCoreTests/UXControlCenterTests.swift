@@ -193,4 +193,90 @@ final class UXControlCenterTests: XCTestCase {
         XCTAssertEqual(config["hw.keyboard.charmap"], "qwerty2")
         XCTAssertEqual(config["hw.keyboard.lid"], "yes")
     }
+
+    func testDisplayNameDefaultsSanitizationAndAll19BrandIcons() throws {
+        // 1. All 19 built-in brands resolve to a non-generic DeviceBrandIcon
+        for brand in DeviceIdentityEngine.availableBrands {
+            let resolved = DeviceBrandIcon.resolve(brand: brand)
+            XCTAssertNotEqual(resolved, .generic, "Brand '\(brand)' must map to a dedicated DeviceBrandIcon")
+            XCTAssertFalse(resolved.monogram.isEmpty)
+            XCTAssertTrue(resolved.accentHex.hasPrefix("#"))
+        }
+        XCTAssertEqual(DeviceBrandIcon.resolve(avdName: "Pixel_9_API_36_Daily"), .google)
+        XCTAssertEqual(DeviceBrandIcon.resolve(brand: "Redmi", model: "K60 Ultra"), .redmi)
+        XCTAssertEqual(DeviceBrandIcon.resolve(brand: "RedMagic", model: "9 Pro"), .redmagic)
+
+        // 2. Display name fallback order: custom displayName -> Brand Model -> avdName
+        var meta = InstanceMetadata(avdName: "AVD_KR_Seoul", managedByNexusDroid: true)
+        XCTAssertEqual(meta.resolvedDisplayName, "AVD_KR_Seoul")
+        meta.deviceIdentity = DeviceIdentity(
+            brand: "Redmi", manufacturer: "Redmi", model: "K60 Ultra",
+            device: "corot", product: "corot", imei: "355386113615557",
+            androidID: "abcdef0123456789"
+        )
+        XCTAssertEqual(meta.resolvedDisplayName, "Redmi K60 Ultra")
+        XCTAssertEqual(meta.resolvedBrandIcon, .redmi)
+
+        meta.displayName = InstanceMetadata.sanitizedDisplayName("  Seoul Daily\nInjected  ")
+        XCTAssertEqual(meta.resolvedDisplayName, "Seoul DailyInjected")
+        meta.customBrandIcon = .samsung
+        XCTAssertEqual(meta.resolvedBrandIcon, .samsung)
+    }
+
+    func testServiceUpdateDisplayBrandingSyncsConfigAndBlocksProtectedAVD() async throws {
+        let (root, paths) = try paths()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func seed(_ name: String, managed: Bool) throws -> URL {
+            let avdDir = paths.avdHome.appendingPathComponent("\(name).avd", isDirectory: true)
+            try FileManager.default.createDirectory(at: avdDir, withIntermediateDirectories: true)
+            let cfgURL = avdDir.appendingPathComponent("config.ini")
+            try AVDConfigINI().applying(HardwareSpec()).write(to: cfgURL)
+            try Data("path=\(avdDir.path)\n".utf8).write(to: paths.avdHome.appendingPathComponent("\(name).ini"))
+            if managed {
+                try MetadataStore(baseDirectory: paths.appSupportDir, avdHome: paths.avdHome)
+                    .save(InstanceMetadata(avdName: name, managedByNexusDroid: true))
+            }
+            return cfgURL
+        }
+
+        let managedCfg = try seed("AVD_Rename_Test", managed: true)
+        let protectedCfg = try seed("Pixel_9_API_36_Daily", managed: false)
+        let protectedBefore = try Data(contentsOf: protectedCfg)
+
+        let runner = UXControlCenterRunner()
+        let service = NexusDroidService(
+            paths: paths,
+            metadataStore: MetadataStore(baseDirectory: paths.appSupportDir, avdHome: paths.avdHome),
+            runner: runner
+        )
+
+        // 1. Managed AVD rename writes config.ini avd.ini.displayname + sidecar displayName/customBrandIcon + guest device_name
+        let updated = try await service.updateDisplayBranding(
+            avdName: "AVD_Rename_Test",
+            displayName: "Seoul K60 Work",
+            customBrandIcon: .redmi
+        )
+        XCTAssertEqual(updated.effectiveDisplayName, "Seoul K60 Work")
+        XCTAssertEqual(updated.effectiveBrandIcon, .redmi)
+        let iniAfter = try AVDConfigINI(url: managedCfg)
+        XCTAssertEqual(iniAfter.displayName, "Seoul K60 Work")
+        XCTAssertEqual(iniAfter["avd.ini.displayname"], "Seoul K60 Work")
+
+        // 2. Reset displayName falls back cleanly to model default / avdName
+        let reset = try await service.updateDisplayBranding(
+            avdName: "AVD_Rename_Test",
+            displayName: nil,
+            clearCustomBrandIcon: true
+        )
+        XCTAssertEqual(reset.effectiveDisplayName, "AVD_Rename_Test")
+        XCTAssertNil(reset.metadata.customBrandIcon)
+
+        // 3. Protected AVD is strictly blocked and config.ini remains byte-identical
+        do {
+            _ = try await service.updateDisplayBranding(avdName: "Pixel_9_API_36_Daily", displayName: "ShouldFail")
+            XCTFail("Protected AVD rename must fail")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: protectedCfg), protectedBefore)
+    }
 }

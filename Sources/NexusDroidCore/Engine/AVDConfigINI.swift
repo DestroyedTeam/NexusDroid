@@ -52,6 +52,17 @@ public struct AVDConfigINI: Sendable, Equatable {
 
     public var hardware: HardwareSpec { hardwareSpec }
 
+    public var displayName: String? {
+        get { InstanceMetadata.sanitizedDisplayName(values["avd.ini.displayname"]) }
+        set {
+            if let clean = InstanceMetadata.sanitizedDisplayName(newValue) {
+                values["avd.ini.displayname"] = clean
+            } else {
+                values.removeValue(forKey: "avd.ini.displayname")
+            }
+        }
+    }
+
     public mutating func apply(_ hardware: HardwareSpec) { self = applying(hardware) }
 
     public func data() -> Data { Data(serialized.utf8) }

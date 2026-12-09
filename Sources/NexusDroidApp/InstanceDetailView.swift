@@ -13,6 +13,7 @@ struct InstanceDetailView: View {
     @State private var showCloneAlert: Bool = false
     @State private var cloneName: String = ""
     @State private var showUnlockProtectionConfirm: Bool = false
+    @State private var showBrandingEditor: Bool = false
 
     private var s: DroidStrings { localization.strings }
 
@@ -20,7 +21,19 @@ struct InstanceDetailView: View {
         if let instance = viewModel.selectedInstance {
             VStack(spacing: 0) {
                 instanceHeaderCard(instance)
-                    .padding(.horizontal, NexusTokens.spaceLG)
+                    .sheet(isPresented: $showBrandingEditor) {
+                    InstanceBrandingEditorSheet(instance: instance, localization: localization) { displayName, icon, clearIcon in
+                        Task {
+                            await viewModel.updateDisplayBranding(
+                                for: instance,
+                                displayName: displayName,
+                                customBrandIcon: icon,
+                                clearCustomBrandIcon: clearIcon
+                            )
+                        }
+                    }
+                }
+                .padding(.horizontal, NexusTokens.spaceLG)
                     .padding(.top, NexusTokens.spaceMD)
                     .padding(.bottom, NexusTokens.spaceSM)
 
@@ -32,6 +45,18 @@ struct InstanceDetailView: View {
                         title: { tab in s.tabTitle(tab) }
                     )
                     .padding(.vertical, 1)
+                }
+                .sheet(isPresented: $showBrandingEditor) {
+                    InstanceBrandingEditorSheet(instance: instance, localization: localization) { displayName, icon, clearIcon in
+                        Task {
+                            await viewModel.updateDisplayBranding(
+                                for: instance,
+                                displayName: displayName,
+                                customBrandIcon: icon,
+                                clearCustomBrandIcon: clearIcon
+                            )
+                        }
+                    }
                 }
                 .padding(.horizontal, NexusTokens.spaceLG)
                 .padding(.bottom, NexusTokens.spaceSM)
@@ -174,20 +199,44 @@ struct InstanceDetailView: View {
         return LiquidGlassCard(cornerRadius: NexusTokens.radiusPanel, padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 7) {
-                    // Row 1: Status dot + Name + Badges (never truncated!)
+                    // Row 1: Brand icon + Status dot + Display Name + Rename button + Badges
                     HStack(alignment: .center, spacing: 8) {
-                        Circle()
-                            .fill(stateDotColor(instance.state))
-                            .frame(width: 10, height: 10)
-                            .shadow(color: isRunning ? NexusTokens.live.opacity(0.65) : .clear, radius: 5)
+                        ZStack(alignment: .bottomTrailing) {
+                            BrandIconBadgeView(brand: instance.effectiveBrandIcon, size: 28)
+                            Circle()
+                                .fill(stateDotColor(instance.state))
+                                .frame(width: 8.5, height: 8.5)
+                                .overlay(Circle().stroke(.background, lineWidth: 1.4))
+                                .shadow(color: isRunning ? NexusTokens.live.opacity(0.65) : .clear, radius: 4)
+                                .offset(x: 2, y: 2)
+                        }
 
                         if let flag = viewModel.countryFlag(for: instance) {
                             Text(flag).font(.system(size: 14))
                         }
-                        Text(instance.name)
+                        Text(instance.effectiveDisplayName)
                             .font(.system(size: 15.5, weight: .bold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+
+                        if !instance.isProtected {
+                            Button {
+                                showBrandingEditor = true
+                            } label: {
+                                Image(systemName: "pencil.line")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help(localization.tr("自定义名称与品牌图标", "Customize Name & Brand Icon"))
+                        }
+
+                        if instance.effectiveDisplayName != instance.name {
+                            Text(instance.name)
+                                .font(NexusTokens.monoCaption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
 
                         NexusBadgePill(
                             text: s.stateTitle(instance.state),

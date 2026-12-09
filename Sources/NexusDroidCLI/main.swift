@@ -309,6 +309,8 @@ enum CLI {
             return try await list(args: args, json: json)
         case "create":
             return try await create(args: args, json: json)
+        case "rename":
+            return try await rename(args: args, json: json)
         case "start":
             return try await start(args: args, json: json)
         case "stop":
@@ -442,7 +444,12 @@ enum CLI {
     // MARK: Creation
 
     private static func create(args: Args, json: Bool) async throws -> Int32 {
+        if args.flag("--help") || args.flag("-h") {
+            printHelp()
+            return 0
+        }
         let name = try args.requireNext("AVD name")
+        let customDisplayName = args.option(["--display-name"])
 
         let scenario: ScenarioPreset
         if let raw = args.option(["--preset"]) {
@@ -519,6 +526,7 @@ enum CLI {
 
         let request = AVDCreationRequest(
             name: name,
+            displayName: customDisplayName,
             scenario: scenario,
             hardware: hardware,
             deviceIdentity: identity,
@@ -701,6 +709,51 @@ enum CLI {
             try Output.json(HardwareActionReport(action: action.rawValue, avd: name))
         } else {
             print("Sent \(action.rawValue) to '\(name)'.")
+        }
+        return 0
+    }
+
+    private static func rename(args: Args, json: Bool) async throws -> Int32 {
+        if args.flag("--help") || args.flag("-h") {
+            printHelp()
+            return 0
+        }
+        let name = try args.requireNext("AVD name")
+        let newDisplayName = args.option(["--name", "--display-name"])
+        let resetName = args.flag("--reset-name")
+        let iconRaw = args.option(["--icon", "--brand-icon"])
+        try args.ensureEmpty("rename")
+
+        if newDisplayName == nil && !resetName && iconRaw == nil {
+            throw CLIError.usage("Provide --name <displayName>, --reset-name, or --icon <brand|auto>.")
+        }
+
+        var customIcon: DeviceBrandIcon? = nil
+        var clearIcon = false
+        if let iconRaw {
+            if iconRaw.lowercased() == "auto" || iconRaw.lowercased() == "default" {
+                clearIcon = true
+            } else if let parsed = DeviceBrandIcon(rawValue: iconRaw.lowercased()) {
+                customIcon = parsed
+            } else {
+                let choices = DeviceBrandIcon.allCases.map(\.rawValue).joined(separator: ", ")
+                throw CLIError.usage("Unknown brand icon '\(iconRaw)'. Choose 'auto' or one of: \(choices).")
+            }
+        }
+
+        let service = NexusDroidService()
+        let current = try await instance(service, named: name)
+        let targetName: String? = resetName ? nil : (newDisplayName ?? current.metadata.displayName)
+        let updated = try await service.updateDisplayBranding(
+            avdName: name,
+            displayName: targetName,
+            customBrandIcon: customIcon,
+            clearCustomBrandIcon: clearIcon
+        )
+        if json {
+            try Output.json(updated)
+        } else {
+            print("Updated '\(updated.name)': displayName='\(updated.effectiveDisplayName)', brandIcon=\(updated.effectiveBrandIcon.displayName)")
         }
         return 0
     }
@@ -1798,6 +1851,8 @@ enum CLI {
               stop <name>            Stop an AVD
               stop-all               Stop every running AVD (protected AVDs are skipped)
               clone <src> <dst>      Clone an AVD
+              rename <name>          Customize display name & brand icon (syncs config.ini + Android)
+                  --name <label> | --reset-name   --icon <brand|auto>
               delete <name>          Delete an AVD (protected AVDs are always blocked)
                   --confirm-dangerous  Required explicit confirmation (--yes is an alias)
 
