@@ -81,6 +81,7 @@ public final class AVDManager: @unchecked Sendable {
     public let portAllocator: PortAllocator
     private let stateLock = NSLock()
     private var stoppingAVDs: Set<String> = []
+    private var startingAVDs: Set<String> = []
     private var seenRunningPIDs: [String: Int32] = [:]
 
     /// Internal seams for deterministic lifecycle unit tests (default to real Darwin/ps probes in production).
@@ -89,6 +90,7 @@ public final class AVDManager: @unchecked Sendable {
     internal var stopGracefulTimeoutSeconds: TimeInterval = 15
     internal var stopSignalTimeoutSeconds: TimeInterval = 3
     internal var stopPollIntervalMilliseconds: UInt64 = 250
+    internal var stoppingMarkerTTLSeconds: TimeInterval = 30
 
     public init(
         paths: SDKPaths = SDKLocator.detect(),
@@ -312,10 +314,44 @@ public final class AVDManager: @unchecked Sendable {
         let hardware = try AVDConfigINI(url: configURL).hardwareSpec
         let instanceMetadata = metadata.load(avdName: avdName)
 
+        let isLiveHostCheck = liveTelemetryOverride != nil || (runner is SystemProcessRunner)
+        let liveTelemetry = isLiveHostCheck ? await currentHostTelemetry()[avdName] : nil
+        if isStopping(avdName, livePID: liveTelemetry?.pid) {
+            throw NexusDroidError.commandFailed(
+                command: "start \(avdName)",
+                exitCode: 16,
+                stderr: "AVD '\(avdName)' is currently stopping; wait for shutdown to finish before starting"
+            )
+        }
+
         if let already = try await adb.mapRunningAVDs()[avdName] {
             return try await listInstances().first { $0.name == avdName }
                 ?? AVDInstance(name: avdName, avdDirectoryPath: configURL.deletingLastPathComponent().path, iniPath: "", isProtected: metadata.isProtected(avdName, avdHome: paths.avdHome), state: .running, adbSerial: already.serial, consolePort: already.port, hardware: hardware, metadata: instanceMetadata)
         }
+
+        if let liveTelemetry {
+            throw NexusDroidError.commandFailed(
+                command: "start \(avdName)",
+                exitCode: 16,
+                stderr: "AVD '\(avdName)' already has a live QEMU process (PID \(liveTelemetry.pid))"
+            )
+        }
+
+        let claimedStart: Bool = stateLock.withLock {
+            if startingAVDs.contains(avdName) || stoppingAVDs.contains(avdName) {
+                return false
+            }
+            startingAVDs.insert(avdName)
+            return true
+        }
+        guard claimedStart else {
+            throw NexusDroidError.commandFailed(
+                command: "start \(avdName)",
+                exitCode: 16,
+                stderr: "AVD '\(avdName)' already has a lifecycle transition in progress"
+            )
+        }
+        defer { stateLock.withLock { _ = startingAVDs.remove(avdName) } }
 
         let usedConsolePorts = Set((try await adb.mapRunningAVDs()).values.map(\.port))
         let (port, grpcPort) = try portAllocator.allocateFreePorts(usedConsolePorts: usedConsolePorts)
@@ -371,10 +407,10 @@ public final class AVDManager: @unchecked Sendable {
                 if hardware.disableAnimations {
                     try? await adb.disableAnimations(serial: serial)
                 }
-                // Quick Boot snapshot self-healing (EB-003): verify display text language is strictly en-US or zh-CN
-                // without disturbing timezone, GPS, or VPN node settings.
+                // Quick Boot snapshot self-healing (EB-003 / R10-P1-03): verify display text language is strictly en-US or zh-CN
+                // without disturbing timezone, GPS, or VPN node settings. Fail closed on locale verification error.
                 let desiredLocale = DeviceIdentity.normalizedDisplayLocale(instanceMetadata.deviceIdentity?.locale, allowNonDefault: false)
-                _ = try? await identityEngine.enforceDisplayLocaleIfNeeded(
+                _ = try await identityEngine.enforceDisplayLocaleIfNeeded(
                     serial: serial,
                     targetLocale: desiredLocale,
                     allowZygoteSoftRestart: true
@@ -405,13 +441,28 @@ public final class AVDManager: @unchecked Sendable {
             throw NexusDroidError.avdNotRunning(avdName)
         }
 
-        setStopping(avdName, true, pid: initialTelemetry?.pid)
+        let targetPID = initialTelemetry?.pid
+        let targetSerial = running?.serial
+
+        setStopping(avdName, true, pid: targetPID)
         defer {
             setStopping(avdName, false)
-            clearSeenRunning(avdName)
+            if let targetPID {
+                clearSeenRunningIfMatches(avdName, pid: targetPID)
+            } else {
+                clearSeenRunning(avdName)
+            }
         }
 
-        let isStillAlive: () async -> Bool = {
+        // Pin exit/signal tracking strictly to the target QEMU PID generation (R10-P1-01)
+        // so a stop call can NEVER signal or kill a newer replacement QEMU process.
+        let isTargetStillAlive: () async -> Bool = {
+            if isLiveHostCheck, let targetPID {
+                return await self.currentHostTelemetry()[avdName]?.pid == targetPID
+            }
+            if let targetSerial {
+                return ((try? await self.adb.mapRunningAVDs())?[avdName]?.serial) == targetSerial
+            }
             let adbAlive = ((try? await self.adb.mapRunningAVDs())?[avdName]) != nil
             let qemuAlive = isLiveHostCheck ? (await self.currentHostTelemetry()[avdName] != nil) : false
             return adbAlive || qemuAlive
@@ -420,20 +471,20 @@ public final class AVDManager: @unchecked Sendable {
         let waitForExit: (TimeInterval) async throws -> Bool = { timeout in
             let deadline = Date().addingTimeInterval(timeout)
             while Date() < deadline {
-                if !(await isStillAlive()) {
+                if !(await isTargetStillAlive()) {
                     return true
                 }
                 try await Task.sleep(for: .milliseconds(self.stopPollIntervalMilliseconds))
             }
-            return !(await isStillAlive())
+            return !(await isTargetStillAlive())
         }
 
         let commandLabel: String
         if let running {
             commandLabel = "adb -s \(running.serial) emu kill"
             _ = try? await adb.runADB(["-s", running.serial, "emu", "kill"])
-        } else if let pid = initialTelemetry?.pid {
-            // Booting instance whose ADB daemon is not yet online: terminate QEMU cleanly via SIGTERM.
+        } else if let pid = targetPID {
+            // Booting instance whose ADB daemon is not yet online: terminate pinned QEMU PID via SIGTERM.
             commandLabel = "kill -TERM \(pid)"
             _ = sendSignal(pid, SIGTERM)
         } else {
@@ -445,8 +496,8 @@ public final class AVDManager: @unchecked Sendable {
             return
         }
 
-        // Graceful shutdown exceeded timeout: escalate to SIGTERM on remaining QEMU PID.
-        if let pid = (isLiveHostCheck ? await currentHostTelemetry()[avdName]?.pid : nil) ?? initialTelemetry?.pid {
+        // Graceful shutdown exceeded timeout: escalate to SIGTERM ONLY on the pinned targetPID.
+        if let pid = targetPID, await currentHostTelemetry()[avdName]?.pid == pid {
             _ = sendSignal(pid, SIGTERM)
             if try await waitForExit(stopSignalTimeoutSeconds) {
                 if isLiveHostCheck { cleanupStalePIDFiles() }
@@ -454,8 +505,8 @@ public final class AVDManager: @unchecked Sendable {
             }
         }
 
-        // Still alive after SIGTERM: force-terminate via SIGKILL.
-        if let pid = (isLiveHostCheck ? await currentHostTelemetry()[avdName]?.pid : nil) ?? initialTelemetry?.pid {
+        // Still alive after SIGTERM: force-terminate ONLY the pinned targetPID via SIGKILL.
+        if let pid = targetPID, await currentHostTelemetry()[avdName]?.pid == pid {
             _ = sendSignal(pid, SIGKILL)
             if try await waitForExit(stopSignalTimeoutSeconds) {
                 if isLiveHostCheck { cleanupStalePIDFiles() }
@@ -789,7 +840,7 @@ public final class AVDManager: @unchecked Sendable {
             for file in files where file.lastPathComponent.hasPrefix("pid_") && file.pathExtension == "ini" {
                 let stem = file.deletingPathExtension().lastPathComponent
                 let rawPID = String(stem.dropFirst("pid_".count))
-                guard let pid = Int32(rawPID), pid > 0, kill(pid, 0) != 0 else { continue }
+                guard let pid = Int32(rawPID), pid > 0, kill(pid, 0) != 0 && errno == ESRCH else { continue }
                 try? fm.removeItem(at: file)
             }
         }
@@ -824,16 +875,25 @@ public final class AVDManager: @unchecked Sendable {
             try? fm.createDirectory(at: runtimeStateDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         let url = markerURL(prefix: prefix, avdName: avdName)
-        let content = pid.map(String.init) ?? ""
+        let ts = Int(Date().timeIntervalSince1970)
+        let content = "\(pid ?? 0):\(ts)"
         try? Data(content.utf8).write(to: url, options: .atomic)
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    private func readPIDMarker(prefix: String, avdName: String) -> (exists: Bool, pid: Int32?) {
+    private func readPIDMarker(prefix: String, avdName: String) -> (exists: Bool, pid: Int32?, timestamp: TimeInterval?) {
         let url = markerURL(prefix: prefix, avdName: avdName)
-        guard FileManager.default.fileExists(atPath: url.path) else { return (false, nil) }
+        guard FileManager.default.fileExists(atPath: url.path) else { return (false, nil, nil) }
         let raw = (try? String(contentsOf: url, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return (true, Int32(raw))
+        let fileMTime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)?.timeIntervalSince1970
+        let parts = raw.split(separator: ":", maxSplits: 1).map(String.init)
+        if parts.count == 2 {
+            let parsedPID = Int32(parts[0]).flatMap { $0 > 0 ? $0 : nil }
+            let parsedTS = TimeInterval(parts[1]) ?? fileMTime
+            return (true, parsedPID, parsedTS)
+        }
+        let parsedPID = Int32(raw).flatMap { $0 > 0 ? $0 : nil }
+        return (true, parsedPID, fileMTime)
     }
 
     private func removePIDMarker(prefix: String, avdName: String) {
@@ -845,6 +905,7 @@ public final class AVDManager: @unchecked Sendable {
         if inMem { return true }
         let marker = readPIDMarker(prefix: "stopping", avdName: name)
         guard marker.exists else { return false }
+        let now = Date().timeIntervalSince1970
         if let markerPID = marker.pid, markerPID > 0 {
             if let livePID {
                 if markerPID == livePID { return true }
@@ -856,7 +917,21 @@ public final class AVDManager: @unchecked Sendable {
                 removePIDMarker(prefix: "stopping", avdName: name)
                 return false
             }
+            if let ts = marker.timestamp, (now - ts) > max(stoppingMarkerTTLSeconds * 4, 120) {
+                removePIDMarker(prefix: "stopping", avdName: name)
+                return false
+            }
             return true
+        }
+        // PID-less stopping marker expires automatically after short TTL so a crashed process
+        // can never permanently shadow future starts (R10-P2-01).
+        if let ts = marker.timestamp, (now - ts) > stoppingMarkerTTLSeconds {
+            removePIDMarker(prefix: "stopping", avdName: name)
+            return false
+        }
+        if marker.timestamp == nil {
+            removePIDMarker(prefix: "stopping", avdName: name)
+            return false
         }
         return livePID != nil
     }
@@ -888,5 +963,21 @@ public final class AVDManager: @unchecked Sendable {
     private func clearSeenRunning(_ name: String) {
         stateLock.withLock { _ = seenRunningPIDs.removeValue(forKey: name) }
         removePIDMarker(prefix: "running", avdName: name)
+    }
+
+    private func clearSeenRunningIfMatches(_ name: String, pid: Int32) {
+        let shouldClearMarker: Bool = stateLock.withLock {
+            if seenRunningPIDs[name] == pid {
+                seenRunningPIDs.removeValue(forKey: name)
+                return true
+            }
+            return seenRunningPIDs[name] == nil
+        }
+        if shouldClearMarker {
+            let marker = readPIDMarker(prefix: "running", avdName: name)
+            if !marker.exists || marker.pid == nil || marker.pid == pid {
+                removePIDMarker(prefix: "running", avdName: name)
+            }
+        }
     }
 }

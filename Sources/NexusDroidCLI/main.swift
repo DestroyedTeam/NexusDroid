@@ -1813,7 +1813,7 @@ enum CLI {
               identity generate-imei [--tac <prefix>]
               identity import-mumu [--file <path>]
               identity apply <name> [--preset <id>] [--import-mumu <vmKey>] [--imei <imei>]
-                  [--locale en-US|zh-CN|<custom>] [--allow-custom-locale]
+                  [--locale en-US|zh-CN]
 
               root <name>            Patch the AVD ramdisk with Magisk (default action)
                   --confirm-dangerous   Required for patching, --grant-shell, --zygisk,

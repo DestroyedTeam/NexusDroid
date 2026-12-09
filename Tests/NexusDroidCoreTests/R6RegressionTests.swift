@@ -943,4 +943,194 @@ final class R6RegressionTests: XCTestCase {
         XCTAssertEqual(result.configLocale, "en-US")
         XCTAssertTrue(result.softRestarted)
     }
+
+    func testR10P101StartRefusesWhileStoppingAndStopNeverSignalsReplacementPID() async throws {
+        let root = try temp("r10-pid-generation")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+        try makeAVD(p, name: "AVD_Race", managed: true)
+
+        final class RaceState: @unchecked Sendable {
+            let lock = NSLock()
+            var livePID: Int32? = 70001
+            var polls = 0
+            var signals: [(Int32, Int32)] = []
+        }
+        let state = RaceState()
+
+        let runner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "List of devices attached\n", stderr: ""))
+        let manager = AVDManager(
+            paths: p,
+            metadata: MetadataStore(baseDirectory: p.appSupportDir, avdHome: p.avdHome),
+            runner: runner
+        )
+        manager.stopPollIntervalMilliseconds = 20
+        manager.stopGracefulTimeoutSeconds = 0.2
+        manager.stopSignalTimeoutSeconds = 0.2
+        manager.liveTelemetryOverride = {
+            state.lock.withLock {
+                guard let pid = state.livePID else { return [:] }
+                return ["AVD_Race": HostProcessTelemetry(pid: pid, rssMB: 1000, physFootprintMB: 1200, cpuPercent: 5)]
+            }
+        }
+        manager.processSignalHandler = { pid, sig in
+            state.lock.withLock {
+                state.signals.append((pid, sig))
+                if pid == 70001 {
+                    // Simulate old PID 70001 exiting and a new replacement PID 70002 immediately taking over
+                    state.livePID = 70002
+                }
+            }
+            return 0
+        }
+
+        // Subtest A: startInstance refuses when a live QEMU PID already exists (even without ADB online)
+        do {
+            _ = try await manager.startInstance(avdName: "AVD_Race", waitForBoot: false)
+            XCTFail("startInstance must refuse while live QEMU PID exists")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("live QEMU process"))
+        }
+
+        // Subtest B: startInstance refuses when a fresh stopping marker exists
+        let stateDir = p.appSupportDir.appendingPathComponent("state", isDirectory: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        let nowTS = Int(Date().timeIntervalSince1970)
+        try Data("70001:\(nowTS)".utf8).write(to: stateDir.appendingPathComponent("stopping-AVD_Race.pid"))
+        do {
+            _ = try await manager.startInstance(avdName: "AVD_Race", waitForBoot: false)
+            XCTFail("startInstance must refuse while stopping marker is active")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("currently stopping"))
+        }
+        try? FileManager.default.removeItem(at: stateDir.appendingPathComponent("stopping-AVD_Race.pid"))
+
+        // Subtest C: stopInstance pins PID 70001 and NEVER signals replacement PID 70002
+        try await manager.stopInstance(avdName: "AVD_Race")
+        let signals = state.lock.withLock { state.signals }
+        XCTAssertTrue(signals.contains { $0.0 == 70001 && $0.1 == SIGTERM })
+        XCTAssertFalse(signals.contains { $0.0 == 70002 }, "stopInstance must NEVER signal replacement PID 70002: \(signals)")
+    }
+
+    func testR10P103LocaleEnforcementNonRootFallbackAndFailClosedOnEmptyConfigLine() async throws {
+        let root = try temp("r10-locale-failclosed")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+
+        let id = DeviceIdentity(
+            brand: "Redmi", manufacturer: "Redmi", model: "K60 Ultra",
+            device: "corot", product: "corot", imei: "355386113615557",
+            serialNo: "S123", androidID: "abcdef0123456789",
+            locale: "en-US", timezone: "Asia/Seoul"
+        )
+
+        // Subtest A: verifyAppliedIdentity MUST fail closed when CONFIG_LINE is empty or unparseable
+        for badConfig in ["", "unparseable-no-brackets"] {
+            let runner = MockProcessRunner(defaultResult: ProcessResult(
+                exitCode: 0,
+                stdout: """
+                BRAND=Redmi
+                MANUFACTURER=Redmi
+                MODEL=K60 Ultra
+                DEVICE=corot
+                SERIAL=S123
+                IMEI=355386113615557
+                AID=abcdef0123456789
+                LOCALE=en-US
+                SYS_LOCALES=en-US
+                CONFIG_LINE=\(badConfig)
+                TZ=Asia/Seoul
+                LATE_BYTES=360
+                """,
+                stderr: ""
+            ))
+            let engine = DeviceIdentityEngine(adb: ADBController(paths: p, runner: runner))
+            let check = try await engine.verifyAppliedIdentity(serial: "emulator-5554", expected: id)
+            XCTAssertFalse(check.allMatched, "Empty/unparseable CONFIG_LINE must fail closed")
+            XCTAssertTrue(check.mismatchedFields.contains("activity.mConfiguration.locales"))
+        }
+
+        // Subtest B: Non-rooted AVD (su fails -> falls back to non-root `adb shell sh` to write system_locales)
+        final class NonRootState: @unchecked Sendable {
+            let lock = NSLock()
+            var sysLocale = "ko-KR"
+            var usedNonRootApply = false
+        }
+        let nonRoot = NonRootState()
+        let nonRootRunner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "", stderr: ""))
+        nonRootRunner.dynamicHandler = { executable, arguments, stdinData in
+            guard executable == p.adbURL.path else { return nil }
+            let stdinText = stdinData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            if arguments.contains("su") {
+                return ProcessResult(exitCode: 127, stdout: "", stderr: "/system/bin/sh: su: inaccessible or not found")
+            }
+            if arguments.contains("sh") {
+                if stdinText.contains("PROP_LOCALE=") {
+                    let sys = nonRoot.lock.withLock { nonRoot.sysLocale }
+                    return ProcessResult(
+                        exitCode: 0,
+                        stdout: "PROP_LOCALE=en-US\nSYS_LOCALES=\(sys)\nCONFIG_LINE=mGlobalConfig={1.0 [en_US] ldltr}\n",
+                        stderr: ""
+                    )
+                }
+                if stdinText.contains("settings put system system_locales 'en-US'") {
+                    nonRoot.lock.withLock {
+                        nonRoot.sysLocale = "en-US"
+                        nonRoot.usedNonRootApply = true
+                    }
+                    return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+                }
+            }
+            return nil
+        }
+        let nonRootEngine = DeviceIdentityEngine(adb: ADBController(paths: p, runner: nonRootRunner))
+        let res = try await nonRootEngine.enforceDisplayLocaleIfNeeded(serial: "emulator-5554", targetLocale: "en-US", allowZygoteSoftRestart: true)
+        XCTAssertEqual(res.systemLocales, "en-US")
+        XCTAssertFalse(res.softRestarted)
+        XCTAssertTrue(nonRoot.lock.withLock { nonRoot.usedNonRootApply })
+
+        // Subtest C: Rooted AVD where CONFIG_LINE stays empty/unparseable MUST fail closed (throw verificationFailed)
+        let brokenCfgRunner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "", stderr: ""))
+        brokenCfgRunner.dynamicHandler = { executable, arguments, stdinData in
+            guard executable == p.adbURL.path else { return nil }
+            let stdinText = stdinData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            if stdinText.contains("PROP_LOCALE=") {
+                return ProcessResult(exitCode: 0, stdout: "PROP_LOCALE=en-US\nSYS_LOCALES=en-US\nCONFIG_LINE=\n", stderr: "")
+            }
+            return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let brokenCfgEngine = DeviceIdentityEngine(adb: ADBController(paths: p, runner: brokenCfgRunner))
+        do {
+            _ = try await brokenCfgEngine.enforceDisplayLocaleIfNeeded(serial: "emulator-5554", targetLocale: "en-US", allowZygoteSoftRestart: false)
+            XCTFail("Empty CONFIG_LINE must fail closed instead of returning success")
+        } catch let error as NexusDroidError {
+            XCTAssertTrue(error.localizedDescription.contains("Display locale enforcement failed"))
+        }
+    }
+
+    func testR10P201ExpiredEmptyStoppingMarkerAutoClearsAndDoesNotShadowStart() async throws {
+        let root = try temp("r10-ttl-marker")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let p = paths(root: root)
+        try makeAVD(p, name: "AVD_TTL", managed: true)
+
+        let stateDir = p.appSupportDir.appendingPathComponent("state", isDirectory: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        let markerURL = stateDir.appendingPathComponent("stopping-AVD_TTL.pid")
+        let expiredTS = Int(Date().timeIntervalSince1970) - 120
+        try Data("0:\(expiredTS)".utf8).write(to: markerURL)
+
+        let runner = MockProcessRunner(defaultResult: ProcessResult(exitCode: 0, stdout: "List of devices attached\n", stderr: ""))
+        let manager = AVDManager(
+            paths: p,
+            metadata: MetadataStore(baseDirectory: p.appSupportDir, avdHome: p.avdHome),
+            runner: runner
+        )
+        manager.stoppingMarkerTTLSeconds = 10
+        manager.liveTelemetryOverride = { [:] }
+
+        let inst = try await manager.listInstances().first { $0.name == "AVD_TTL" }
+        XCTAssertEqual(inst?.state, .stopped, "Expired PID-less stopping marker must auto-clear and report .stopped")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path), "Expired stopping marker file should be removed")
+    }
 }

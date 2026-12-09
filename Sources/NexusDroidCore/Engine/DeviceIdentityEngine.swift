@@ -682,13 +682,24 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         let language = localeParts.first ?? "en"
         let country = localeParts.count > 1 ? localeParts[1] : "US"
 
-        func probe() async throws -> (prop: String, sys: String, cfg: String?, hasProbeKeys: Bool) {
+        func runShell(_ script: String, timeout: TimeInterval) async throws -> (result: ProcessResult, usedRoot: Bool) {
+            if let rootRes = try? await adb.runRootScript(serial: serial, script: script, timeout: timeout),
+               rootRes.succeeded {
+                return (rootRes, true)
+            }
+            // Non-root fallback for stock/unrooted AVDs (R10-P1-03)
+            let payload = script.hasSuffix("\n") ? script + "exit\n" : script + "\nexit\n"
+            let shellRes = try await adb.runADB(["-s", serial, "shell", "sh"], stdin: payload, timeout: timeout)
+            return (shellRes, false)
+        }
+
+        func probe() async throws -> (prop: String, sys: String, cfg: String?, hasProbeKeys: Bool, usedRoot: Bool) {
             let script = """
             echo "PROP_LOCALE=$(getprop persist.sys.locale)"
             echo "SYS_LOCALES=$(settings get system system_locales)"
             echo "CONFIG_LINE=$(dumpsys activity | grep -m1 -E 'mGlobalConfig=|mGlobalConfiguration=|mConfiguration=|CurrentConfiguration=' || dumpsys window | grep -m1 -E 'mGlobalConfiguration=|mConfiguration=' || true)"
             """
-            let res = try await adb.runRootScript(serial: serial, script: script, timeout: 20)
+            let (res, usedRoot) = try await runShell(script, timeout: 20)
             var map: [String: String] = [:]
             for line in res.stdout.split(whereSeparator: \.isNewline) {
                 let s = String(line)
@@ -701,7 +712,7 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
             let rawSys = map["SYS_LOCALES"] ?? ""
             let sys = (rawSys.isEmpty || rawSys.lowercased() == "null") ? "" : Self.canonicalizeLocaleTag(rawSys)
             let cfg = map["CONFIG_LINE"].flatMap { Self.parsePrimaryLocaleFromConfiguration($0) }
-            return (prop, sys, cfg, hasKeys)
+            return (prop, sys, cfg, hasKeys, usedRoot)
         }
 
         let before = try await probe()
@@ -711,31 +722,40 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
 
         let propMatches = before.prop == effectiveLocale
         let sysMatches = before.sys == effectiveLocale
-        let cfgMatches = before.cfg == nil || before.cfg == effectiveLocale
+        // R10-P1-03: Fail closed — nil/unparseable CONFIG_LINE is NOT considered matched.
+        let cfgMatches = (before.cfg == effectiveLocale)
         if propMatches && sysMatches && cfgMatches {
             return (before.prop, before.sys, before.cfg, false)
         }
 
-        let applyScript = """
-        set -e
-        if command -v resetprop >/dev/null 2>&1; then
-          resetprop -n ro.product.locale \(shellQuote(effectiveLocale))
-          resetprop -n persist.sys.locale \(shellQuote(effectiveLocale))
-          resetprop -n persist.sys.language \(shellQuote(language))
-          resetprop -n persist.sys.country \(shellQuote(country))
-        else
-          setprop persist.sys.locale \(shellQuote(effectiveLocale))
-          setprop persist.sys.language \(shellQuote(language))
-          setprop persist.sys.country \(shellQuote(country))
-        fi
-        settings put system system_locales \(shellQuote(effectiveLocale))
-        """
-        _ = try await adb.runRootScript(serial: serial, script: applyScript, timeout: 20)
+        if before.usedRoot {
+            let applyScript = """
+            set -e
+            if command -v resetprop >/dev/null 2>&1; then
+              resetprop -n ro.product.locale \(shellQuote(effectiveLocale))
+              resetprop -n persist.sys.locale \(shellQuote(effectiveLocale))
+              resetprop -n persist.sys.language \(shellQuote(language))
+              resetprop -n persist.sys.country \(shellQuote(country))
+            else
+              setprop persist.sys.locale \(shellQuote(effectiveLocale))
+              setprop persist.sys.language \(shellQuote(language))
+              setprop persist.sys.country \(shellQuote(country))
+            fi
+            settings put system system_locales \(shellQuote(effectiveLocale))
+            """
+            _ = try await adb.runRootScript(serial: serial, script: applyScript, timeout: 20)
+        } else {
+            let nonRootScript = """
+            set -e
+            settings put system system_locales \(shellQuote(effectiveLocale))
+            """
+            _ = try await adb.runADB(["-s", serial, "shell", "sh"], stdin: nonRootScript + "\nexit\n", timeout: 20)
+        }
 
         var current = try await probe()
         var softRestarted = false
-        if allowZygoteSoftRestart, let cfg = current.cfg, cfg != effectiveLocale {
-            // Framework ActivityTaskManagerService still holds stale locale (e.g. Quick Boot snapshot residual ko-KR).
+        if allowZygoteSoftRestart, current.usedRoot, current.cfg != effectiveLocale {
+            // Framework ActivityTaskManagerService still holds stale or unparseable locale (e.g. Quick Boot residual ko-KR).
             // Soft-restart Android framework (`stop && start`) so SystemUI / Launcher / Settings reload en-US/zh-CN live.
             _ = try? await adb.runRootScript(serial: serial, script: "stop && start", timeout: 20)
             try await Task.sleep(for: .seconds(2))
@@ -743,6 +763,12 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
             _ = try? await adb.runRootScript(serial: serial, script: "settings put system system_locales \(shellQuote(effectiveLocale))", timeout: 15)
             softRestarted = true
             current = try await probe()
+        }
+
+        if current.sys != effectiveLocale || (current.usedRoot && (current.prop != effectiveLocale || current.cfg != effectiveLocale)) {
+            throw NexusDroidError.verificationFailed(
+                "Display locale enforcement failed on \(serial): expected \(effectiveLocale), got prop=\(current.prop), system_locales=\(current.sys), mConfiguration=\(current.cfg ?? "nil")"
+            )
         }
 
         return (current.prop, current.sys, current.cfg, softRestarted)
@@ -845,9 +871,10 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
                 mismatches.append("settings.system_locales")
             }
         }
-        if let configLine = map["CONFIG_LINE"], !configLine.isEmpty {
-            if let cfgPrimary = Self.parsePrimaryLocaleFromConfiguration(configLine),
-               cfgPrimary != expectedEffectiveLocale {
+        if let configLine = map["CONFIG_LINE"] {
+            // R10-P1-03: Fail closed whenever full probe includes CONFIG_LINE and it is empty, unparseable, or mismatched.
+            let cfgPrimary = configLine.isEmpty ? nil : Self.parsePrimaryLocaleFromConfiguration(configLine)
+            if cfgPrimary != expectedEffectiveLocale {
                 mismatches.append("activity.mConfiguration.locales")
             }
         }

@@ -544,8 +544,14 @@ final class DroidViewModel {
             }
         }
 
-        if startTasksByAVD[avdName] == task {
+        let isCurrentTask = (startTasksByAVD[avdName] == task)
+        if isCurrentTask {
             startTasksByAVD.removeValue(forKey: avdName)
+        }
+        // R10-P1-02: Never clear busy/booting/message or trigger a stale refresh if this start task
+        // was superseded by a newer startInstance or an in-flight stopInstance.
+        guard isCurrentTask, !stoppingAVDs.contains(avdName) else {
+            return
         }
         bootingAVDs.remove(avdName)
         busyAVDs.remove(avdName)
