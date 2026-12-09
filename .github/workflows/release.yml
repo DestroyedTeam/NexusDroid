@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: "Git tag to build and publish (e.g. v0.1.2)"
+        description: "Git tag to build and publish (e.g. v0.1.3)"
         required: true
         type: string
   push:
@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing Git tag to build and publish (e.g. v0.1.2)"
+        description: "Existing Git tag to build and publish (e.g. v0.1.3)"
         required: true
         type: string
 
@@ -23,10 +23,12 @@ concurrency:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-and-release:
-    name: "Build, sign, package & publish macOS arm64 Release"
+    name: "Build, sign, attest & publish macOS arm64 Release"
     runs-on: macos-15
     timeout-minutes: 60
 
@@ -54,11 +56,13 @@ jobs:
           ref: ${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
-      - name: Run full Swift test suite
+      - name: Run full Swift test suite & release script self-tests
         shell: bash
         run: |
           set -euo pipefail
           swift --version
+          python3 scripts/auto-version.py --self-test
+          python3 scripts/render-homebrew-cask.py --self-test
           swift test
 
       - name: Configure optional Apple Developer ID signing keychain
@@ -96,7 +100,7 @@ jobs:
             HAS_CERT=true
             echo "Developer ID signing configured."
           else
-            echo "Apple Developer ID Secrets not configured; falling back to ad-hoc bundle signing."
+            echo "Apple Developer ID Secrets not configured; using zero-cost open-source inside-out ad-hoc signing."
           fi
 
           if [[ "${HAS_CERT}" == "true" && -n "${APPLE_ID}" && -n "${APPLE_TEAM_ID}" && -n "${APPLE_APP_SPECIFIC_PASSWORD}" ]]; then
@@ -107,26 +111,29 @@ jobs:
           echo "has_cert=${HAS_CERT}" >> "${GITHUB_OUTPUT}"
           echo "has_notary=${HAS_NOTARY}" >> "${GITHUB_OUTPUT}"
 
-      - name: Build & sign app bundle + embedded CLI
+      - name: Build & sign app bundle + embedded CLI (inside-out)
         shell: bash
         env:
           NEXUS_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          HAS_CERT: ${{ steps.signing.outputs.has_cert }}
         run: |
           set -euo pipefail
           COMMIT_SHA="$(git rev-parse --verify HEAD)"
           BUILD_ARGS=(--no-install "--version=${RELEASE_VERSION}")
-          if [[ "${{ steps.signing.outputs.has_cert }}" == "true" ]]; then
+          if [[ "${HAS_CERT}" == "true" ]]; then
             BUILD_ARGS+=(--release-sign)
           fi
           NEXUS_GIT_COMMIT="${COMMIT_SHA}" ./scripts/build-and-install.sh "${BUILD_ARGS[@]}"
 
-      - name: Package zip, dmg & CLI tarball (with optional notarization)
+      - name: Package zip, dmg, CLI tarball, checksums & Homebrew Cask
         shell: bash
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          HAS_CERT: ${{ steps.signing.outputs.has_cert }}
+          HAS_NOTARY: ${{ steps.signing.outputs.has_notary }}
         run: |
           set -euo pipefail
           ASSETS_DIR="release-assets"
@@ -141,7 +148,7 @@ jobs:
           CLI_ASSET="${ASSETS_DIR}/nexus-droid-${RELEASE_TAG}-arm64-macos.tar.gz"
 
           # 1. Optional notarization + stapling of the .app bundle before final packaging
-          if [[ "${{ steps.signing.outputs.has_notary }}" == "true" ]]; then
+          if [[ "${HAS_NOTARY}" == "true" ]]; then
             NOTARY_ZIP="/tmp/nexus-droid-notary-app.zip"
             ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${NOTARY_ZIP}"
             xcrun notarytool submit "${NOTARY_ZIP}" \
@@ -157,9 +164,36 @@ jobs:
           # 2. Archive signed .app preserving code signatures & extended attributes
           ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_ASSET}"
 
-          # 3. Create drag-to-Applications DMG
+          # 3. Create drag-to-Applications DMG with honest First-Run Guide
           ditto "${APP_BUNDLE}" "${DMG_STAGE}/Nexus Droid.app"
           ln -s /Applications "${DMG_STAGE}/Applications"
+          cat > "${DMG_STAGE}/First-Run-Guide.txt" <<EOF
+          Nexus Droid ${RELEASE_TAG} — First-Run & Verification Guide
+          ===========================================================
+
+          1. Drag "Nexus Droid.app" into the "Applications" folder.
+
+          2. Verify integrity & GitHub SLSA v1.0 build provenance (recommended):
+               shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+               gh attestation verify Nexus-Droid-${RELEASE_TAG}-arm64-macos.dmg \\
+                 --repo ${GITHUB_REPOSITORY}
+
+          3. Open-Source Ad-Hoc Signing Note (EN / 中文):
+             Open-source releases default to inside-out ad-hoc signing (not
+             Apple-notarized). If macOS Gatekeeper warns on first launch after a
+             browser download, verify the checksum/attestation above first, then
+             clear quarantine only on the installed app bundle:
+
+               xattr -dr com.apple.quarantine "/Applications/Nexus Droid.app"
+
+             开源版本默认采用零成本 ad-hoc 逐层签名 + SLSA 溯源证明（非付费 Apple 公证）。
+             若首次打开提示“已损坏”或“无法验证开发者”，请先核验 SHA256SUMS.txt 或
+             gh attestation verify，再执行上述 xattr 命令放行。
+
+          4. Or install via Homebrew Cask (recommended):
+               brew install --cask destroyedteam/tap/nexus-droid --no-quarantine
+          EOF
+
           hdiutil create \
             -volname "Nexus Droid ${RELEASE_TAG}" \
             -srcfolder "${DMG_STAGE}" \
@@ -167,10 +201,10 @@ jobs:
             "${DMG_ASSET}"
           rm -rf "${DMG_STAGE}"
 
-          if [[ "${{ steps.signing.outputs.has_cert }}" == "true" ]]; then
+          if [[ "${HAS_CERT}" == "true" ]]; then
             codesign --force --sign "${APPLE_SIGNING_IDENTITY}" --timestamp "${DMG_ASSET}"
           fi
-          if [[ "${{ steps.signing.outputs.has_notary }}" == "true" ]]; then
+          if [[ "${HAS_NOTARY}" == "true" ]]; then
             xcrun notarytool submit "${DMG_ASSET}" \
               --apple-id "${APPLE_ID}" \
               --team-id "${APPLE_TEAM_ID}" \
@@ -183,8 +217,24 @@ jobs:
           # 4. Standalone CLI tarball
           tar -czf "${CLI_ASSET}" -C "$(dirname "${CLI_BIN}")" "$(basename "${CLI_BIN}")"
 
-          # 5. Copy provenance & generate release-wide SHA256SUMS.txt
+          # 5. Copy provenance (updating notarized=true ONLY after stapler validate passed)
           cp dist/PROVENANCE.json "${ASSETS_DIR}/PROVENANCE.json"
+          if [[ "${HAS_NOTARY}" == "true" ]]; then
+            python3 - "${ASSETS_DIR}/PROVENANCE.json" <<'PY'
+          import json
+          import sys
+
+          path = sys.argv[1]
+          with open(path, encoding="utf-8") as handle:
+              data = json.load(handle)
+          data["notarized"] = True
+          with open(path, "w", encoding="utf-8") as handle:
+              json.dump(data, handle, indent=2, sort_keys=True)
+              handle.write("\n")
+          PY
+          fi
+
+          # 6. Generate release-wide SHA256SUMS.txt
           (
             cd "${ASSETS_DIR}"
             shasum -a 256 \
@@ -193,29 +243,67 @@ jobs:
               "$(basename "${CLI_ASSET}")" \
               "PROVENANCE.json" > SHA256SUMS.txt
           )
+
+          # 7. Render matching Homebrew Cask definition as a release asset
+          python3 scripts/render-homebrew-cask.py \
+            --tag "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums "${ASSETS_DIR}/SHA256SUMS.txt" \
+            --output "${ASSETS_DIR}/nexus-droid.rb"
+
           ls -lh "${ASSETS_DIR}"
           cat "${ASSETS_DIR}/SHA256SUMS.txt"
+
+      - name: Attest build provenance (SLSA v1.0 / Sigstore OIDC)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/Nexus-Droid-${{ env.RELEASE_TAG }}-arm64-macos.zip
+            release-assets/Nexus-Droid-${{ env.RELEASE_TAG }}-arm64-macos.dmg
+            release-assets/nexus-droid-${{ env.RELEASE_TAG }}-arm64-macos.tar.gz
+            release-assets/PROVENANCE.json
+            release-assets/SHA256SUMS.txt
 
       - name: Publish or update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HAS_CERT: ${{ steps.signing.outputs.has_cert }}
+          HAS_NOTARY: ${{ steps.signing.outputs.has_notary }}
         run: |
           set -euo pipefail
           NOTES_FILE="/tmp/nexus-release-notes.md"
-          if [[ "${{ steps.signing.outputs.has_notary }}" == "true" ]]; then
-            SIGN_STATUS="Signed with Apple Developer ID (Hardened Runtime) and notarized via \`notarytool\`."
-          elif [[ "${{ steps.signing.outputs.has_cert }}" == "true" ]]; then
-            SIGN_STATUS="Signed with Apple Developer ID (Hardened Runtime). Notarization Secrets were not configured for this build."
+          if [[ "${HAS_NOTARY}" == "true" ]]; then
+            SIGN_STATUS="\`developer-id\` (Hardened Runtime, notarized & stapled via \`notarytool\`)."
+          elif [[ "${HAS_CERT}" == "true" ]]; then
+            SIGN_STATUS="\`developer-id\` (Hardened Runtime; \`notarized: false\` — Apple notarization Secrets not configured)."
           else
-            SIGN_STATUS="Ad-hoc signed build (Apple Developer ID Secrets are not yet configured in repository Settings → Secrets). If macOS Gatekeeper warns on first launch, run \`xattr -cr \"/Applications/Nexus Droid.app\"\`."
+            SIGN_STATUS="\`ad-hoc\` inside-out open-source signature (\`notarized: false\`, zero paid Apple Developer certificate required — see \`docs/OpenSourceSigningPolicy.md\`)."
           fi
 
           printf '%s\n' \
-            "### Build & Signing Status" \
-            "- **Version**: \`${RELEASE_VERSION}\` (\`${RELEASE_TAG}\`, Apple Silicon \`arm64\`)" \
+            "### Build, Signing & Supply-Chain Provenance" \
+            "- **Version**: \`${RELEASE_VERSION}\` (\`${RELEASE_TAG}\`, Apple Silicon \`arm64\`, macOS 15+)" \
             "- **Signing**: ${SIGN_STATUS}" \
-            "- **Artifacts**: \`.dmg\` (drag-to-Applications installer), \`.zip\` (\`ditto\` signature-preserving archive), standalone \`nexus-droid\` CLI \`.tar.gz\`, \`PROVENANCE.json\`, and \`SHA256SUMS.txt\`." \
+            "- **SLSA v1.0 Attestation**: Signed via GitHub OIDC (\`actions/attest-build-provenance@v2\`). Verify any artifact locally:" \
+            '```bash' \
+            "shasum -a 256 -c SHA256SUMS.txt --ignore-missing" \
+            "gh attestation verify Nexus-Droid-${RELEASE_TAG}-arm64-macos.zip --repo ${GITHUB_REPOSITORY}" \
+            '```' \
+            "" \
+            "### Install" \
+            "- **Homebrew Cask (Recommended)**:" \
+            '```bash' \
+            "brew install --cask destroyedteam/tap/nexus-droid --no-quarantine" \
+            '```' \
+            "- **Verified One-Click Script** (verifies SHA-256 + \`codesign --verify --strict\` before installing):" \
+            '```bash' \
+            "curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${RELEASE_TAG}/scripts/install.sh | bash -s -- --version ${RELEASE_TAG}" \
+            '```' \
+            "- **Manual \`.dmg\` / \`.zip\` First Launch**: After verifying \`SHA256SUMS.txt\` or \`gh attestation verify\`, if macOS Gatekeeper warns on an ad-hoc build, run:" \
+            '```bash' \
+            'xattr -dr com.apple.quarantine "/Applications/Nexus Droid.app"' \
+            '```' \
             > "${NOTES_FILE}"
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
@@ -227,6 +315,45 @@ jobs:
               --notes-file "${NOTES_FILE}" \
               --generate-notes
           fi
+
+      - name: Optional Homebrew Tap PR sync (DestroyedTeam/homebrew-tap)
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; rendered Casks/nexus-droid.rb is attached to the Release."
+            exit 0
+          fi
+
+          TAP_DIR="/tmp/homebrew-tap"
+          rm -rf "${TAP_DIR}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/DestroyedTeam/homebrew-tap.git" "${TAP_DIR}"
+          BRANCH="cask/nexus-droid-${RELEASE_TAG}"
+          (
+            cd "${TAP_DIR}"
+            git checkout -B "${BRANCH}"
+            mkdir -p Casks
+            cp "${GITHUB_WORKSPACE}/release-assets/nexus-droid.rb" Casks/nexus-droid.rb
+            if git diff --quiet && [[ -z "$(git status --porcelain Casks/nexus-droid.rb)" ]]; then
+              echo "Homebrew Cask already up to date."
+              exit 0
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Casks/nexus-droid.rb
+            git commit -m "chore(cask): update nexus-droid to ${RELEASE_TAG}"
+            git push -f origin "${BRANCH}"
+            GH_TOKEN="${HOMEBREW_TAP_TOKEN}" gh pr create \
+              --repo DestroyedTeam/homebrew-tap \
+              --head "${BRANCH}" \
+              --base main \
+              --title "chore(cask): update nexus-droid to ${RELEASE_TAG}" \
+              --body "Automated Cask update from ${GITHUB_REPOSITORY} release \`${RELEASE_TAG}\`." \
+              || echo "PR already open for ${BRANCH}; branch updated."
+          )
+          rm -rf "${TAP_DIR}"
 
       - name: Clean up ephemeral signing keychain
         if: always()

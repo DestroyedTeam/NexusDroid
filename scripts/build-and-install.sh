@@ -196,6 +196,26 @@ if ! identity_is_available "${SIGNING_IDENTITY}"; then
     exit 1
 fi
 
+# Resolve truthful signing_mode for PROVENANCE.json (never misrepresent ad-hoc
+# or local development signatures as Developer ID or Apple notarization).
+RESOLVED_IDENTITY_LABEL="${SIGNING_IDENTITY}"
+if [[ "${SIGNING_IDENTITY}" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+    MATCHED_LINE="$(printf '%s\n' "${IDENTITIES_RAW}" | grep -im1 -F -- "${SIGNING_IDENTITY}" || true)"
+    MATCHED_NAME="$(printf '%s\n' "${MATCHED_LINE}" | sed -n 's/^.*"\([^"]*\)".*$/\1/p')"
+    if [[ -n "${MATCHED_NAME}" ]]; then
+        RESOLVED_IDENTITY_LABEL="${MATCHED_NAME}"
+    fi
+fi
+
+if [[ "${SIGNING_IDENTITY}" == "-" ]]; then
+    SIGNING_MODE="ad-hoc"
+elif [[ "${RESOLVED_IDENTITY_LABEL}" == "Developer ID Application:"* ]]; then
+    SIGNING_MODE="developer-id"
+else
+    SIGNING_MODE="local-development"
+fi
+NOTARIZED="false"
+
 # ---------------------------------------------------------------------------
 # Build provenance
 # ---------------------------------------------------------------------------
@@ -277,7 +297,9 @@ render_provenance_json() {
     ND_BUILT_AT="${BUILT_AT_UTC}" \
     ND_ARCH="${ARCH}" \
     ND_SIGNING_IDENTITY="${SIGNING_IDENTITY}" \
+    ND_SIGNING_MODE="${SIGNING_MODE}" \
     ND_HARDENED_RUNTIME="${HARDENED_RUNTIME}" \
+    ND_NOTARIZED="${NOTARIZED}" \
     ND_COMMIT_SOURCE="${PROVENANCE_COMMIT_SOURCE}" \
     ND_MAIN_REL="Contents/MacOS/${EXECUTABLE_NAME}" \
     ND_CLI_REL="Contents/Resources/bin/${CLI_EXECUTABLE_NAME}" \
@@ -312,7 +334,9 @@ document = {
     "built_at_utc": os.environ["ND_BUILT_AT"],
     "arch": os.environ["ND_ARCH"],
     "signing_identity": os.environ["ND_SIGNING_IDENTITY"],
+    "signing_mode": os.environ["ND_SIGNING_MODE"],
     "hardened_runtime": os.environ["ND_HARDENED_RUNTIME"] == "true",
+    "notarized": os.environ["ND_NOTARIZED"] == "true",
     "sha256": {cli_rel: sha256(os.path.join(app_root, cli_rel))},
 }
 
@@ -409,7 +433,7 @@ cat > "${DIST_APP}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "    Signing identity: ${SIGNING_IDENTITY} (hardened runtime: ${HARDENED_RUNTIME})"
+echo "    Signing identity: ${SIGNING_IDENTITY} (mode: ${SIGNING_MODE}, hardened runtime: ${HARDENED_RUNTIME}, notarized: ${NOTARIZED})"
 echo "    Provenance commit: ${GIT_COMMIT} (source: ${PROVENANCE_COMMIT_SOURCE}, dirty: ${GIT_DIRTY})"
 
 echo "==> [4/8] Signing embedded CLI (identifier ${CLI_BUNDLE_ID})..."

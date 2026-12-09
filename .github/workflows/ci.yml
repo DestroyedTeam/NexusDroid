@@ -57,6 +57,7 @@ jobs:
           cd "${FRESH_CLONE_DIR}"
           test -f Package.swift
           python3 scripts/auto-version.py --self-test
+          python3 scripts/render-homebrew-cask.py --self-test
           swift build
           swift test --enable-code-coverage
 
@@ -77,6 +78,10 @@ jobs:
           assert payload["git_commit"] != "uncommitted"
           assert payload["git_dirty"] is False, payload["git_dirty"]
           assert payload["git_commit_source"] == "environment", payload["git_commit_source"]
+          assert payload["signing_mode"] in ("ad-hoc", "developer-id", "local-development"), payload["signing_mode"]
+          assert payload["notarized"] is False, payload["notarized"]
+          if payload["signing_identity"] == "-":
+              assert payload["signing_mode"] == "ad-hoc", payload["signing_mode"]
           print("fresh-export provenance:", json.dumps(payload, indent=2, sort_keys=True))
           PY
 
@@ -159,7 +164,8 @@ jobs:
               payload = json.load(handle)
           required = {
               "version", "build", "git_commit", "git_dirty", "git_commit_source",
-              "built_at_utc", "arch", "signing_identity", "hardened_runtime", "sha256",
+              "built_at_utc", "arch", "signing_identity", "signing_mode",
+              "hardened_runtime", "notarized", "sha256",
           }
           missing = required - set(payload)
           assert not missing, "missing keys: %s" % sorted(missing)
@@ -167,6 +173,10 @@ jobs:
           assert payload["git_commit"] == expected, (payload["git_commit"], expected)
           assert payload["git_commit"] != "uncommitted"
           assert payload["git_commit_source"] == "git-worktree", payload["git_commit_source"]
+          assert payload["signing_mode"] in ("ad-hoc", "developer-id", "local-development"), payload["signing_mode"]
+          assert payload["notarized"] is False, payload["notarized"]
+          if payload["signing_identity"] == "-":
+              assert payload["signing_mode"] == "ad-hoc", payload["signing_mode"]
           assert len(payload["sha256"]) == 2, payload["sha256"]
           root = "dist/Nexus Droid.app/"
           bad = [
@@ -183,6 +193,57 @@ jobs:
           assert "Contents/MacOS/NexusDroid" in embedded["sha256_excluded"]
           print(json.dumps(payload, indent=2, sort_keys=True))
           PY
+
+          # Verify scripts/install.sh (tampered SHA-256 fail-closed + isolated happy path)
+          # and scripts/render-homebrew-cask.py against a real packaged zip from dist/.
+          INSTALL_TEST_ROOT="/tmp/nexus-droid-install-ci-test"
+          rm -rf "${INSTALL_TEST_ROOT}"
+          mkdir -p "${INSTALL_TEST_ROOT}/release" "${INSTALL_TEST_ROOT}/apps" "${INSTALL_TEST_ROOT}/bin"
+          TEST_TAG="v$(python3 -c 'import json; print(json.load(open("dist/PROVENANCE.json"))["version"])')"
+          ZIP_NAME="Nexus-Droid-${TEST_TAG}-arm64-macos.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/Nexus Droid.app" "${INSTALL_TEST_ROOT}/release/${ZIP_NAME}"
+          (
+            cd "${INSTALL_TEST_ROOT}/release"
+            shasum -a 256 "${ZIP_NAME}" > SHA256SUMS.txt
+          )
+
+          # Render Cask from real SHA256SUMS.txt and syntax-check with ruby
+          python3 scripts/render-homebrew-cask.py \
+            --tag "${TEST_TAG}" \
+            --checksums "${INSTALL_TEST_ROOT}/release/SHA256SUMS.txt" \
+            --output "${INSTALL_TEST_ROOT}/nexus-droid.rb"
+          ruby -c "${INSTALL_TEST_ROOT}/nexus-droid.rb"
+
+          # Negative test: tampered SHA-256 MUST fail closed and leave target dir empty
+          cp -r "${INSTALL_TEST_ROOT}/release" "${INSTALL_TEST_ROOT}/tampered"
+          printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "${ZIP_NAME}" \
+            > "${INSTALL_TEST_ROOT}/tampered/SHA256SUMS.txt"
+          set +e
+          bash scripts/install.sh \
+            --version "${TEST_TAG}" \
+            --from-local-dir "${INSTALL_TEST_ROOT}/tampered" \
+            --install-dir "${INSTALL_TEST_ROOT}/apps" \
+            --bin-dir "${INSTALL_TEST_ROOT}/bin" \
+            > "${INSTALL_TEST_ROOT}/tampered.log" 2>&1
+          tampered_status=$?
+          set -e
+          cat "${INSTALL_TEST_ROOT}/tampered.log"
+          if [[ "${tampered_status}" -eq 0 ]]; then
+            echo "::error::scripts/install.sh succeeded on tampered SHA256SUMS.txt; it must fail closed."
+            exit 1
+          fi
+          test ! -e "${INSTALL_TEST_ROOT}/apps/Nexus Droid.app"
+
+          # Happy-path test: verified unpack + strict codesign + atomic install + CLI symlink
+          bash scripts/install.sh \
+            --version "${TEST_TAG}" \
+            --from-local-dir "${INSTALL_TEST_ROOT}/release" \
+            --install-dir "${INSTALL_TEST_ROOT}/apps" \
+            --bin-dir "${INSTALL_TEST_ROOT}/bin"
+          test -d "${INSTALL_TEST_ROOT}/apps/Nexus Droid.app"
+          test -L "${INSTALL_TEST_ROOT}/bin/nexus-droid"
+          "${INSTALL_TEST_ROOT}/bin/nexus-droid" --version
+          rm -rf "${INSTALL_TEST_ROOT}"
 
       - name: "Hardened Runtime release-sign gate (R6-P1-10 / RELEASE-P2-01)"
         shell: bash

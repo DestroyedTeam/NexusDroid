@@ -26,6 +26,8 @@ concurrency:
 permissions:
   contents: write
   pull-requests: read
+  id-token: write
+  attestations: write
 
 jobs:
   decide-and-tag:
