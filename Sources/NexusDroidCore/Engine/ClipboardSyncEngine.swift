@@ -1,7 +1,36 @@
 import AppKit
 import Foundation
 
-/// Symmetric privacy firewall enforcing Security Boundary SB-04 / Red Line #6 (F-P1-004, RUNTIME-F-06, F-P2-001):
+public struct BidirectionalClipboardVerificationResult: Codable, Equatable, Sendable {
+    public let chineseUTF8OK: Bool
+    public let emptyStringOK: Bool
+    public let longText64KBOK: Bool
+    public let androidToMacReverseOK: Bool
+    public let privacyFilterOK: Bool
+    public let longTextBytes: Int
+
+    public var allPassed: Bool {
+        chineseUTF8OK && emptyStringOK && longText64KBOK && androidToMacReverseOK && privacyFilterOK
+    }
+
+    public init(
+        chineseUTF8OK: Bool,
+        emptyStringOK: Bool,
+        longText64KBOK: Bool,
+        androidToMacReverseOK: Bool,
+        privacyFilterOK: Bool,
+        longTextBytes: Int
+    ) {
+        self.chineseUTF8OK = chineseUTF8OK
+        self.emptyStringOK = emptyStringOK
+        self.longText64KBOK = longText64KBOK
+        self.androidToMacReverseOK = androidToMacReverseOK
+        self.privacyFilterOK = privacyFilterOK
+        self.longTextBytes = longTextBytes
+    }
+}
+
+/// Symmetric privacy firewall enforcing Security Boundary SB-04 / Red Line #6 (F-P1-004, RUNTIME-F-06, F-P2-001, R6-P1-05):
 /// applies to BOTH Mac → Android AND Android → Mac clipboard transfers!
 public enum ClipboardPrivacyFilter {
     public static let maxPayloadBytes = 256 * 1024
@@ -13,31 +42,57 @@ public enum ClipboardPrivacyFilter {
         "com.agilebits.onepassword",
         "com.bitwarden.desktop",
         "com.apple.password-manager",
+        "com.apple.keychain",
+        "com.lastpass.LastPass",
+        "com.dashlane.dashlanephonefinal",
+        "org.keepassxc.keepassxc",
         "de.petermaurer.TransientPasteboardType"
     ]
 
     private static let sensitiveContentPatterns: [NSRegularExpression] = [
-        try? NSRegularExpression(pattern: #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#),
-        try? NSRegularExpression(pattern: #"(?i)\b(ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z\-_]{30,})\b"#),
-        try? NSRegularExpression(pattern: #"(?i)^Bearer\s+[A-Za-z0-9._~+/=-]{20,}$"#)
+        // PEM / OpenSSH / PKCS private keys
+        try? NSRegularExpression(pattern: ["-----BEGIN ", "[^\\r\\n]*PRIVATE KEY-----"].joined()),
+        // Password / passwd / pwd key-value assignments (query, env, YAML, JSON, headers)
+        try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:password|passwd|pwd)\s*["'`]?\s*[:=]"#),
+        // Client secrets, API keys, OAuth access/refresh tokens, secret keys
+        try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:client_secret|api_key|apikey|access_token|refresh_token|secret_key)\s*["'`]?\s*[:=]"#),
+        // HTTP Cookie / Set-Cookie headers, session IDs, XSRF / CSRF tokens
+        try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:cookie|set-cookie)\s*["'`]?\s*:"#),
+        try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:session_id|sessionid)\s*["'`]?\s*[:=]"#),
+        try? NSRegularExpression(pattern: #"(?i)\b(?:x-)?(?:xsrf-token|csrf-token)\b"#),
+        // Authorization: Bearer / Basic headers and standalone Bearer tokens
+        try? NSRegularExpression(pattern: #"(?i)\bauthorization\s*["'`]?\s*:\s*["'`]?\s*(?:bearer|basic)\s+\S+"#),
+        try? NSRegularExpression(pattern: #"(?i)^Bearer\s+[A-Za-z0-9._~+/=-]{16,}$"#),
+        // Three-segment Base64URL JWTs (eyJ...)
+        try? NSRegularExpression(pattern: #"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#),
+        // Provider API tokens: OpenAI/Anthropic sk-, GitHub ghp_/gho_/ghu_/ghs_/github_pat_, Google AIza, AWS AKIA/ASIA, Slack xox[baprs]-
+        try? NSRegularExpression(pattern: #"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|ghu_[A-Za-z0-9]{20,}|ghs_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z\-_]{30,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b"#)
     ].compactMap { $0 }
 
     /// Checks whether pasteboard types + text are allowed to cross the Mac ↔ Android trust boundary.
     /// Empty string `""` is explicitly allowed when types are safe so clearing clipboard round-trips cleanly (F-P2-001).
     public static func isAllowed(types: [String], text: String, allowEmpty: Bool = false) -> Bool {
-        if text.isEmpty { return allowEmpty }
         guard text.utf8.count <= maxPayloadBytes else { return false }
         for t in types {
             if blockedTypeIdentifiers.contains(t) { return false }
             let lower = t.lowercased()
-            if lower.contains("concealed") || lower.contains("transient") || lower.contains("onepassword") || lower.contains("bitwarden") {
+            if lower.contains("concealed")
+                || lower.contains("transient")
+                || lower.contains("onepassword")
+                || lower.contains("bitwarden")
+                || lower.contains("password-manager")
+                || lower.contains("keepass")
+                || lower.contains("lastpass")
+                || lower.contains("one-time-code")
+                || lower.contains("otp") {
                 return false
             }
         }
+        if text.isEmpty { return allowEmpty }
         return isAndroidOriginTextAllowed(text, allowEmpty: allowEmpty)
     }
 
-    /// Symmetric filter for Android → Mac clipboard strings (blocks >256 KB payloads and private-key/API-token leaks — F-P1-004).
+    /// Symmetric filter for Android → Mac clipboard strings (blocks >256 KB payloads and credentials/tokens/JWTs/cookies — F-P1-004, R6-P1-05).
     public static func isAndroidOriginTextAllowed(_ text: String, allowEmpty: Bool = true) -> Bool {
         if text.isEmpty { return allowEmpty }
         guard text.utf8.count <= maxPayloadBytes else { return false }
@@ -48,6 +103,48 @@ public enum ClipboardPrivacyFilter {
             }
         }
         return true
+    }
+
+    /// Runs a comprehensive self-test verifying symmetric blocking across all required credential classes (R6-P1-05).
+    public static func verifySymmetricRulesSelfCheck() -> Bool {
+        let forbiddenSamples = [
+            "password=letmein123",
+            "password: \"my secret phrase\"",
+            "passwd=admin",
+            "pwd=qwerty",
+            "client_secret=sec_abc123",
+            "client_secret: topsecret",
+            "api_key=key_12345",
+            "apikey=key_12345",
+            "access_token=tok_abcdef",
+            "refresh_token=ref_abcdef",
+            "secret_key=sk_val",
+            "Cookie: session=xyz",
+            "Set-Cookie: sid=12345; HttpOnly",
+            "session_id=abcdef12345",
+            "sessionid=abcdef12345",
+            "X-XSRF-TOKEN: token123",
+            "csrf-token=token123",
+            "Authorization: Bearer secret-jwt-or-token",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRvZSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ["-----BEGIN ", "RSA PRIVATE KEY-----\nabc"].joined(),
+            ["sk-", "abcdefghijklmnopqrstuvwxyz123456"].joined(),
+            ["ghp_", "123456789012345678901234567890"].joined(),
+            ["gho_", "123456789012345678901234567890"].joined(),
+            ["AKIA", "IOSFODNN7EXAMPLE"].joined(),
+            "xoxb-123456789012-abcdef",
+            String(repeating: "A", count: maxPayloadBytes + 1)
+        ]
+        for sample in forbiddenSamples {
+            if isAllowed(types: ["public.utf8-plain-text"], text: sample) { return false }
+            if isAndroidOriginTextAllowed(sample) { return false }
+        }
+        if isAllowed(types: ["org.nspasteboard.ConcealedType", "public.utf8-plain-text"], text: "hello") {
+            return false
+        }
+        return isAllowed(types: ["public.utf8-plain-text"], text: "你好 Nexus Droid 🇰🇷🇬🇧")
+            && isAndroidOriginTextAllowed("你好 Nexus Droid 🇰🇷🇬🇧")
     }
 
     @MainActor
@@ -197,7 +294,11 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
         guard ClipboardPrivacyFilter.isAndroidOriginTextAllowed(text, allowEmpty: true) else {
             throw NexusDroidError.invalidConfig("Clipboard payload blocked by privacy filter or exceeds 256 KB limit")
         }
+        try await writeAndroidClipboardRaw(serial: serial, text: text)
+        await state.setMac(text)
+    }
 
+    private func writeAndroidClipboardRaw(serial: String, text: String) async throws {
         if let endpoint = EmulatorGRPCClipCodec.discoverGRPCEndpoint(forSerial: serial) {
             let frame = EmulatorGRPCClipCodec.encodeClipDataFrame(text: text)
             var args = [
@@ -216,10 +317,9 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
                 environment: [:],
                 workingDirectory: nil,
                 stdinData: frame,
-                timeout: 10
+                timeout: 15
             )
             if res.succeeded {
-                await state.setMac(text)
                 return
             }
         }
@@ -237,8 +337,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
           exit 0
         fi
         """
-        _ = try await adb.runADB(["-s", serial, "shell", "sh"], stdin: script + "\nexit\n", timeout: 20)
-        await state.setMac(text)
+        _ = try await adb.runADB(["-s", serial, "shell", "sh"], stdin: script + "\nexit\n", timeout: 25)
     }
 
     public func pullAndroidClipboard(serial: String) async throws -> String {
@@ -262,7 +361,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
                 environment: [:],
                 workingDirectory: nil,
                 stdinData: frame,
-                timeout: 10
+                timeout: 15
             )
             if res.succeeded, let decoded = EmulatorGRPCClipCodec.decodeClipDataFrame(res.stdoutData) {
                 rawText = decoded
@@ -277,17 +376,126 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
               printf '%s' "$OUT"
             fi
             """
-            let result = try await adb.runADB(["-s", serial, "shell", "sh"], stdin: script + "\nexit\n", timeout: 20)
+            let result = try await adb.runADB(["-s", serial, "shell", "sh"], stdin: script + "\nexit\n", timeout: 25)
             rawText = result.stdout.trimmingCharacters(in: .newlines)
         }
 
         let text = rawText ?? ""
-        // Symmetric Android → Mac privacy & size gate (F-P1-004, RUNTIME-F-06)
+        // Symmetric Android → Mac privacy & size gate (F-P1-004, RUNTIME-F-06, R6-P1-05)
         guard ClipboardPrivacyFilter.isAndroidOriginTextAllowed(text, allowEmpty: true) else {
             throw NexusDroidError.invalidConfig("Android clipboard content blocked by privacy/size filter")
         }
         await state.setAndroid(text)
         return text
+    }
+
+    /// Executes one real Android → macOS `NSPasteboard` poll/sync cycle (used by both live `startSync` and `verifyBidirectionalClipboard`).
+    @discardableResult
+    public func syncAndroidToMacOnce(serial: String, pasteboardName: String? = nil) async throws -> Bool {
+        let (lastMac, lastAndroid) = await state.snapshot()
+        let android = try await pullAndroidClipboard(serial: serial)
+        guard lastAndroid != android, lastMac != android,
+              ClipboardPrivacyFilter.isAndroidOriginTextAllowed(android, allowEmpty: true) else {
+            return false
+        }
+        await MainActor.run {
+            let pb = pasteboardName.map { NSPasteboard(name: NSPasteboard.Name($0)) } ?? NSPasteboard.general
+            pb.clearContents()
+            pb.setString(android, forType: .string)
+        }
+        await state.setMac(android)
+        return true
+    }
+
+    /// End-to-end verification covering Chinese UTF-8 + Emoji, empty string, 64 KB UTF-8 long text,
+    /// and real Android → macOS `NSPasteboard` reverse sync with lossless Mac pasteboard restoration (R6-P1-05 / V7).
+    public func verifyBidirectionalClipboard(
+        serial: String,
+        pasteboardName: String? = nil
+    ) async throws -> BidirectionalClipboardVerificationResult {
+        let savedState = await state.snapshot()
+        let savedPasteboardItems: [[(String, Data)]] = await MainActor.run {
+            let pb = pasteboardName.map { NSPasteboard(name: NSPasteboard.Name($0)) } ?? NSPasteboard.general
+            return (pb.pasteboardItems ?? []).map { item in
+                item.types.compactMap { type in
+                    item.data(forType: type).map { (type.rawValue, $0) }
+                }
+            }
+        }
+
+        do {
+            // 1. Chinese UTF-8 + Emoji round-trip
+            let cnProbe = "你好 Nexus Droid 验收测试 🇰🇷🇬🇧🇺🇸 — 双向剪贴板 UTF-8 🚀"
+            try await pushMacTextToAndroid(serial: serial, text: cnProbe)
+            let pulledCN = try await pullAndroidClipboard(serial: serial)
+            let cnOK = (pulledCN == cnProbe)
+
+            // 2. Empty string round-trip
+            try await pushMacTextToAndroid(serial: serial, text: "")
+            let pulledEmpty = try await pullAndroidClipboard(serial: serial)
+            let emptyOK = (pulledEmpty == "")
+
+            // 3. Long UTF-8 text round-trip (64 KB multi-byte UTF-8 payload, well under 256 KB cap)
+            let chunk = "长文本UTF8剪贴板稳定性验证-🇰🇷🇬🇧-0123456789ABCDEF|" // 54 UTF-8 bytes
+            let repeatCount = (64 * 1024) / chunk.utf8.count
+            let longProbe = String(repeating: chunk, count: repeatCount)
+            let longBytes = longProbe.utf8.count
+            try await pushMacTextToAndroid(serial: serial, text: longProbe)
+            let pulledLong = try await pullAndroidClipboard(serial: serial)
+            let longOK = (pulledLong == longProbe && longBytes >= 60 * 1024)
+
+            // 4. Real Android → macOS NSPasteboard reverse sync
+            let reverseMarker = "NexusDroid-AndroidToMac-反向同步-\(UUID().uuidString)"
+            await state.setMac("__prior_mac_state__")
+            await state.setAndroid("__prior_android_state__")
+            try await writeAndroidClipboardRaw(serial: serial, text: reverseMarker)
+            let synced = try await syncAndroidToMacOnce(serial: serial, pasteboardName: pasteboardName)
+            let macReceived: String? = await MainActor.run {
+                let pb = pasteboardName.map { NSPasteboard(name: NSPasteboard.Name($0)) } ?? NSPasteboard.general
+                return pb.string(forType: .string)
+            }
+            let reverseOK = synced && (macReceived == reverseMarker)
+
+            // 5. Symmetric privacy filter self-check
+            let privacyOK = ClipboardPrivacyFilter.verifySymmetricRulesSelfCheck()
+
+            await restoreMacPasteboard(savedPasteboardItems, pasteboardName: pasteboardName)
+            await state.setMac(savedState.mac)
+            await state.setAndroid(savedState.android)
+
+            return BidirectionalClipboardVerificationResult(
+                chineseUTF8OK: cnOK,
+                emptyStringOK: emptyOK,
+                longText64KBOK: longOK,
+                androidToMacReverseOK: reverseOK,
+                privacyFilterOK: privacyOK,
+                longTextBytes: longBytes
+            )
+        } catch {
+            await restoreMacPasteboard(savedPasteboardItems, pasteboardName: pasteboardName)
+            await state.setMac(savedState.mac)
+            await state.setAndroid(savedState.android)
+            throw error
+        }
+    }
+
+    private func restoreMacPasteboard(_ savedItems: [[(String, Data)]], pasteboardName: String?) async {
+        await MainActor.run {
+            let pb = pasteboardName.map { NSPasteboard(name: NSPasteboard.Name($0)) } ?? NSPasteboard.general
+            pb.clearContents()
+            guard !savedItems.isEmpty else { return }
+            let restored: [NSPasteboardItem] = savedItems.compactMap { representations in
+                guard !representations.isEmpty else { return nil }
+                let item = NSPasteboardItem()
+                for (rawType, data) in representations {
+                    item.setData(data, forType: NSPasteboard.PasteboardType(rawType))
+                }
+                return item
+            }
+            if !restored.isEmpty {
+                pb.writeObjects(restored)
+            }
+        }
     }
 
     /// Starts single-target bidirectional clipboard sync for the explicitly selected/focused AVD.
@@ -298,16 +506,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
             guard let self else { return }
             while !Task.isCancelled {
                 do {
-                    let android = try await self.pullAndroidClipboard(serial: serial)
-                    let (lastMac, lastAndroid) = await self.state.snapshot()
-                    if lastAndroid != android, lastMac != android,
-                       ClipboardPrivacyFilter.isAndroidOriginTextAllowed(android, allowEmpty: true) {
-                        await MainActor.run {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(android, forType: .string)
-                        }
-                        await self.state.setMac(android)
-                    }
+                    _ = try await self.syncAndroidToMacOnce(serial: serial)
 
                     if let mac = await MainActor.run(body: { ClipboardPrivacyFilter.readSafeMacPasteboardText() }) {
                         let current = await self.state.snapshot()

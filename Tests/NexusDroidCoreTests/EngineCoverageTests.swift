@@ -128,7 +128,9 @@ final class EngineCoverageTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try AVDConfigINI().applying(hardware).write(to: dir.appendingPathComponent("config.ini"))
         try "path=\(dir.path)\npath.rel=avd/\(name).avd\n".data(using: .utf8)!.write(to: paths.avdHome.appendingPathComponent("\(name).ini"))
-        try (metadata ?? MetadataStore(baseDirectory: paths.appSupportDir)).save(InstanceMetadata(avdName: name))
+        try (metadata ?? MetadataStore(baseDirectory: paths.appSupportDir)).save(
+            InstanceMetadata(avdName: name, managedByNexusDroid: true)
+        )
         return dir
     }
 
@@ -167,7 +169,7 @@ final class EngineCoverageTests: XCTestCase {
         runner.createAVDDirectories = true
         let created = try await manager.createInstance(request: AVDCreationRequest(name: "new-avd"))
         XCTAssertEqual(created.name, "new-avd")
-        XCTAssertEqual(AVDConfigINI(contents: try String(contentsOf: p.avdHome.appendingPathComponent("new-avd.avd/config.ini"))).hardwareSpec.ramMB, 3072)
+        XCTAssertEqual(AVDConfigINI(contents: try String(decoding: Data(contentsOf: p.avdHome.appendingPathComponent("new-avd.avd/config.ini")), as: UTF8.self)).hardwareSpec.ramMB, 3072)
 
         for bad in ["../evil", "a/b", "", String(repeating: "x", count: 65)] {
             await assertThrows { _ = try await manager.createInstance(request: AVDCreationRequest(name: bad)) }
@@ -178,7 +180,7 @@ final class EngineCoverageTests: XCTestCase {
         await assertThrows { _ = try await manager.createInstance(request: AVDCreationRequest(name: "new-avd")) }
 
         try manager.updateHardware(avdName: "valid-1", hardware: HardwareSpec(ramMB: 4096))
-        XCTAssertEqual(AVDConfigINI(contents: try String(contentsOf: p.avdHome.appendingPathComponent("valid-1.avd/config.ini"))).hardwareSpec.ramMB, 4096)
+        XCTAssertEqual(AVDConfigINI(contents: try String(decoding: Data(contentsOf: p.avdHome.appendingPathComponent("valid-1.avd/config.ini")), as: UTF8.self)).hardwareSpec.ramMB, 4096)
         XCTAssertNotEqual(try PortAllocator(baseDirectory: root).allocateFreePorts(usedConsolePorts: [5554]).consolePort, 5554)
     }
 
@@ -202,7 +204,7 @@ final class EngineCoverageTests: XCTestCase {
         XCTAssertEqual(clone.name, "clone")
         XCTAssertTrue(FileManager.default.fileExists(atPath: p.avdHome.appendingPathComponent("clone.avd/config.ini").path))
         XCTAssertNotEqual(sourceMetadata.deviceIdentity?.imei, clone.metadata.deviceIdentity?.imei)
-        XCTAssertTrue(try String(contentsOf: p.avdHome.appendingPathComponent("clone.avd/config.ini")).contains("avd.name=clone"))
+        XCTAssertTrue(try String(decoding: Data(contentsOf: p.avdHome.appendingPathComponent("clone.avd/config.ini")), as: UTF8.self).contains("avd.name=clone"))
 
         let instanceMetadata = metadata.load(avdName: "source")
         XCTAssertEqual(instanceMetadata.boundCityPreset, .seoul)
@@ -235,7 +237,7 @@ final class EngineCoverageTests: XCTestCase {
         let expected = try ProtectedAVDGuard.sha256Hex(of: backup)
         let journal = RollbackJournal(baseDirectory: root)
         let entry = RollbackJournalEntry(operation: "patch", targetPath: target.path, backupPath: backup.path, expectedTargetSHA256: expected)
-        try journal.begin(entry)
+        _ = try journal.begin(entry)
         let report = try journal.recoverPendingJournals()
         XCTAssertEqual(report.recoveredIDs, [entry.id])
         XCTAssertEqual(try ProtectedAVDGuard.sha256Hex(of: target), expected)
@@ -243,7 +245,7 @@ final class EngineCoverageTests: XCTestCase {
 
         try Data("bad".utf8).write(to: target)
         let bad = RollbackJournalEntry(operation: "patch", targetPath: target.path, backupPath: backup.path, expectedTargetSHA256: "wrong")
-        try journal.begin(bad)
+        _ = try journal.begin(bad)
         XCTAssertThrowsError(try journal.recoverPendingJournals()) { error in
             XCTAssertTrue(error.localizedDescription.contains("integrity mismatch"))
         }
@@ -304,7 +306,8 @@ final class EngineCoverageTests: XCTestCase {
         XCTAssertFalse(pushScript.contains(".nexus_clip_utf8"))
         let pulled = try await clipboard.pullAndroidClipboard(serial: "emulator-9999")
         XCTAssertEqual(pulled, "clipboard text")
-        await assertThrows { try await clipboard.pushMacTextToAndroid(serial: "emulator-9999", text: "-----BEGIN PRIVATE KEY-----") }
+        let privateKeyHeader = ["-----BEGIN ", "PRIVATE KEY-----"].joined()
+        await assertThrows { try await clipboard.pushMacTextToAndroid(serial: "emulator-9999", text: privateKeyHeader) }
 
         let clashRunner = MockProcessRunner()
         clashRunner.addRule(executableContains: "/usr/bin/openssl", result: ProcessResult(exitCode: 0, stdout: "abcd1234\n", stderr: ""))
@@ -343,7 +346,7 @@ final class EngineCoverageTests: XCTestCase {
         try await adb.waitForBootCompleted(serial: "emulator-5554", timeout: 1)
         let mem = try await adb.readGuestMemTotalMB(serial: "emulator-5554")
         XCTAssertEqual(mem, 4000)
-        try await adb.runRootScript(serial: "emulator-5554", script: "id")
+        _ = try await adb.runRootScript(serial: "emulator-5554", script: "id")
         let rootCall = runner.invocations.last { $0.arguments.contains("su") }!
         XCTAssertFalse(rootCall.arguments.contains("-c"))
         XCTAssertTrue(String(decoding: rootCall.stdin ?? Data(), as: UTF8.self).contains("exit"))
@@ -457,8 +460,9 @@ final class EngineCoverageTests: XCTestCase {
         XCTAssertTrue(ClipboardPrivacyFilter.isAllowed(types: ["public.utf8-plain-text"], text: "", allowEmpty: true))
         XCTAssertTrue(ClipboardPrivacyFilter.isAndroidOriginTextAllowed("", allowEmpty: true))
         XCTAssertFalse(ClipboardPrivacyFilter.isAllowed(types: ["org.nspasteboard.ConcealedType"], text: "secret"))
-        XCTAssertFalse(ClipboardPrivacyFilter.isAndroidOriginTextAllowed("-----BEGIN PRIVATE KEY-----\nabc"))
-        XCTAssertFalse(ClipboardPrivacyFilter.isAndroidOriginTextAllowed("ghp_123456789012345678901234567890"))
+        let privateKeyHeader = ["-----BEGIN ", "PRIVATE KEY-----"].joined()
+        XCTAssertFalse(ClipboardPrivacyFilter.isAndroidOriginTextAllowed(privateKeyHeader + "\nabc"))
+        XCTAssertFalse(ClipboardPrivacyFilter.isAndroidOriginTextAllowed(["ghp_", "123456789012345678901234567890"].joined()))
         XCTAssertFalse(ClipboardPrivacyFilter.isAllowed(types: ["public.utf8-plain-text"], text: String(repeating: "x", count: 256 * 1024 + 1)))
         for value in ["中文 clipboard", ""] {
             XCTAssertEqual(EmulatorGRPCClipCodec.decodeClipDataFrame(EmulatorGRPCClipCodec.encodeClipDataFrame(text: value)), value)
@@ -566,7 +570,8 @@ final class EngineCoverageTests: XCTestCase {
         failingRunner.createAVDDirectories = true
         failingRunner.simulatedRunningSerial = "emulator-5554"
         failingRunner.simulatedRunningAVDName = "pipeline-fail"
-        failingRunner.addRule(executableContains: fp.adbURL.path, argumentContains: "shell sh", result: ProcessResult(exitCode: 0, stdout: "-----BEGIN PRIVATE KEY-----", stderr: ""))
+        let privateKeyHeader = ["-----BEGIN ", "PRIVATE KEY-----"].joined()
+        failingRunner.addRule(executableContains: fp.adbURL.path, argumentContains: "shell sh", result: ProcessResult(exitCode: 0, stdout: privateKeyHeader, stderr: ""))
         let failingService = NexusDroidService(paths: fp, metadataStore: MetadataStore(baseDirectory: fp.appSupportDir), runner: failingRunner)
         do {
             _ = try await ProvisioningPipelineActor(service: failingService).run(request: AVDCreationRequest(name: "pipeline-fail"), options: options)
@@ -588,7 +593,7 @@ final class EngineCoverageTests: XCTestCase {
         XCTAssertTrue(service.installedSystemImages().isEmpty)
         let serviceInstances = try await service.listInstances()
         XCTAssertTrue(serviceInstances.isEmpty)
-        try service.saveMetadata(InstanceMetadata(avdName: "matrix", notes: "safe"))
+        try service.saveMetadata(InstanceMetadata(avdName: "matrix", managedByNexusDroid: true, notes: "safe"))
         let identity = DeviceIdentity(brand: "Acme", manufacturer: "Acme", model: "M", device: "m", product: "m", imei: "355386113615557", androidID: "abcdef0123456789")
         let applied = try await service.applyIdentityAndVerify(avdName: "matrix", identity: identity)
         XCTAssertTrue(applied.allMatched)

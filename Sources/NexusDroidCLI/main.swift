@@ -125,6 +125,7 @@ struct StopAllReport: Codable {
 
     var ok: Bool = true
     var stopped: [String]
+    var skippedProtected: [String]
     var failed: [Failure]
 }
 
@@ -575,14 +576,12 @@ enum CLI {
     private static func stopAll(args: Args, json: Bool) async throws -> Int32 {
         try args.ensureEmpty("stop-all")
         let service = NexusDroidService()
-        let running = try await service.listInstances().filter { $0.state == .running }
+        let allRunning = try await service.listInstances().filter { $0.state == .running }
+        let skippedProtected = allRunning.filter(\.isProtected).map(\.name)
+        let running = allRunning.filter { !$0.isProtected }
         var stopped: [String] = []
         var failures: [StopAllReport.Failure] = []
         for instance in running {
-            if instance.isProtected {
-                failures.append(.init(name: instance.name, error: "Protected AVD skipped."))
-                continue
-            }
             do {
                 try await service.stopInstance(avdName: instance.name)
                 stopped.append(instance.name)
@@ -591,11 +590,12 @@ enum CLI {
             }
         }
         if json {
-            try Output.json(StopAllReport(stopped: stopped, failed: failures))
+            try Output.json(StopAllReport(stopped: stopped, skippedProtected: skippedProtected, failed: failures))
         } else {
             for name in stopped { print("Stopped '\(name)'.") }
+            for name in skippedProtected { print("Skipped protected '\(name)'.") }
             for failure in failures { Output.error("Failed to stop '\(failure.name)': \(failure.error)") }
-            if stopped.isEmpty, failures.isEmpty { print("No running AVDs.") }
+            if stopped.isEmpty, skippedProtected.isEmpty, failures.isEmpty { print("No running AVDs.") }
         }
         return failures.isEmpty ? 0 : 1
     }
@@ -1330,6 +1330,7 @@ enum CLI {
         let expectedCountry = args.option(["--expected-country"])?.uppercased()
         let coldReboot = args.flag("--cold-reboot")
         let noGoogle = args.flag("--no-google")
+        let testReconnect = args.flag("--test-reconnect")
         let screenshotsDir = args.option(["--screenshots-dir"])
         try args.ensureEmpty("verify")
 
@@ -1351,7 +1352,8 @@ enum CLI {
             expectedCountry: expectedCountry,
             coldRebootFirst: coldReboot,
             includeGoogleBlackBox: !noGoogle,
-            screenshotDir: screenshotURL
+            screenshotDir: screenshotURL,
+            testReconnect: testReconnect
         )
 
         if json {
@@ -1479,6 +1481,9 @@ enum CLI {
         let heartbeatBefore = report.grpcHeartbeatBefore.map { String($0) } ?? "n/a"
         let heartbeatAfter = report.grpcHeartbeatAfter.map { String($0) } ?? "n/a"
         print("  gRPC heartbeat: \(heartbeatBefore) → \(heartbeatAfter) \(report.heartbeatOK ? "✓" : "✗")")
+        let uptimeBefore = report.grpcUptimeBeforeMs.map { String($0) } ?? "n/a"
+        let uptimeAfter = report.grpcUptimeAfterMs.map { String($0) } ?? "n/a"
+        print("  gRPC uptime: \(uptimeBefore) ms → \(uptimeAfter) ms")
         print(
             "  Root: \(report.rootStatus.isRooted ? "✓ rooted" : "✗ not rooted") "
                 + "(Magisk \(report.rootStatus.magiskVersion ?? "n/a"))"
@@ -1494,7 +1499,7 @@ enum CLI {
         if let leak = report.vpnLeakCheck {
             print(
                 "  VPN leak guard: tun0=\(leak.tun0Up) ipv6Blocked=\(leak.ipv6Blocked) "
-                    + "tunnelDNS=\(leak.tunnelDNSActive) \(leak.allPassed ? "✓" : "✗")"
+                    + "tunnelDNSActive=\(leak.tunnelDNSActive) guestRouteViaTun0=\(leak.guestRouteViaTun0) \(leak.allPassed ? "✓" : "✗")"
             )
             if !leak.details.isEmpty { print("    \(leak.details)") }
         } else {
@@ -1512,15 +1517,18 @@ enum CLI {
         print(
             "  Clipboard: UTF-8 \(report.clipboardChineseOK ? "✓" : "✗") · "
                 + "empty \(report.clipboardEmptyOK ? "✓" : "✗") · "
+                + "long-64KB \(report.clipboardLongTextOK ? "✓" : "✗") · "
+                + "reverse-Mac \(report.clipboardReverseMacOK ? "✓" : "✗") · "
                 + "privacy \(report.clipboardPrivacyBlockedOK ? "✓" : "✗")"
         )
+        print("  VPN reconnect: \(report.vpnReconnectOK.map { $0 ? "✓" : "✗" } ?? "not requested")")
         print("  Google black-box checks (\(report.googleChecks.count)):")
         if report.googleChecks.isEmpty {
             print("    (skipped)")
         } else {
             for check in report.googleChecks {
                 let ok = check.installed && check.launched && check.uiVerified
-                print("    \(ok ? "✓" : "✗") \(check.name) [\(check.packageName)] \(check.detail)")
+                print("    \(ok ? "✓" : "✗") \(check.name) [\(check.packageName)] uiVerified=\(check.uiVerified) currentFocus=\(check.detail)")
                 if let path = check.screenshotPath { print("      Screenshot: \(path)") }
             }
         }
@@ -1611,7 +1619,7 @@ enum CLI {
 
               protect lock|unlock <name> [--confirm-dangerous]
                                      Lock/unlock the ProtectedAVDGuard baseline
-              verify <name> [--expected-country KR|GB] [--cold-reboot]
+              verify <name> [--expected-country KR|GB] [--cold-reboot] [--test-reconnect]
                   [--no-google] [--screenshots-dir <path>] [--json]
                                      Run the end-to-end real-device acceptance suite
               mcp                    Run the stdio JSON-RPC 2.0 MCP server

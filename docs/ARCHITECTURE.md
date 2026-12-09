@@ -98,7 +98,7 @@ flowchart LR
 | **`NexusDroidTransport`** (`Sources/NexusDroidTransport`) | 与运行中 AVD 的三栖通信（gRPC、Console TCP、ADB）及发现文件监控 | `DiscoveryFileWatcher`、`EmulatorGRPCClient`（包装生成的 `EmulatorController`/`SnapshotService`/`UiController` 桩代码）、`EmulatorConsoleClient` (`NWConnection`)、`ADBClient`、`RootShellPipe` | `grpc-swift-2`、`grpc-swift-nio-transport`、`grpc-swift-protobuf`、`swift-protobuf`、Network.framework |
 | **`NexusDroidProvisioning`** (`Sources/NexusDroidProvisioning`) | 场景配机、改机指纹、非污染 Root、模块管理、Clash Meta 固定家宽与系统 CA 注入流水线 | `ScenarioPresetFactory`、`IdentityGenerator`（Luhn IMEI/MAC/Android ID）、`MuMuProfileImporter`、`IdentitySpoofApplier`、`RootAVDEngine`、`RamdiskCacheManager`、`MagiskModuleInstaller`、`ClashConfigParser`、`ClashProfileBuilder`、`CMFARoomInjector`、`EgressVerifier`、`SystemCAInjector` | `Yams`（仅解析 Clash YAML）、系统 `libsqlite3`、`CryptoKit` |
 | **`NexusDroidClipboard`** (`Sources/NexusDroidClipboard`) | Mac ↔ Android 双向剪贴板同步、隐私过滤、防回环去重与中文直输兜底 | `PasteboardMonitor`、`ClipboardPrivacyFilter`、`ClipboardSyncCoordinator`、`CJKFallbackInjector` | AppKit (`NSPasteboard`)、`CryptoKit` |
-| **`NexusDroidCore`** (`Sources/NexusDroidCore`) | 顶层领域聚合、并发编排 Actors、原子化状态持久化、日志脱敏、Keychain 桥接、窗口平铺与 MCP Handler | `DroidEngine`、`InstanceLifecycleActor`、`ProvisioningPipelineActor`、`WorkspaceStore`、`RollbackJournal`、`SecretRedactor`、`KeychainStore`、`WindowTilingCoordinator`、`MCPServerHandler` | Security.framework、`os.Logger` |
+| **`NexusDroidCore`** (`Sources/NexusDroidCore`) | 顶层领域聚合、并发编排 Actors、原子化状态持久化、日志脱敏、Keychain 桥接、窗口平铺与 MCP Handler | `DroidEngine`、`InstanceLifecycleActor`、`ProvisioningPipelineActor`、`WorkspaceStore`、`RollbackJournal`、`SecretRedactor`、`KeychainStore`、`WindowTiler`、`MCPServerHandler` | Security.framework、`os.Logger`、ApplicationServices、CoreGraphics、AppKit |
 | **`NexusDroid`** (`Sources/NexusDroid`) | 原生 macOS SwiftUI + AppKit 工作站界面与可选状态栏悬浮面板 | `NexusDroidApp`、`DesignTokens`（继承 Liquid Glass）、`L10n`、`WorkstationWindowController`、`MenuBarPopoverController`、`DashboardView`、`InstanceInspectorView`、`CreateAVDWizardSheet`、`LogcatViewerView` | SwiftUI、AppKit、ApplicationServices (可选 AX 窗口平铺) |
 | **`NexusDroidCLI`** (`Sources/NexusDroidCLI`) | `nexus-droid` CLI 参数解析、TTY/JSON 双模输出与 `nexus-droid mcp` stdio JSON-RPC 2.0 入口 | `main.swift`、`CLICommandRouter`、`JSONOutputFormatter`、`StdioMCPTransport` | `swift-argument-parser`（可选）或轻量零依赖解析器 |
 | **`NexusDroidTests`** (`Tests/NexusDroidTests`) | 单元测试、真实格式契约测试、Mock 传输集成测试与显式开关驱动的本机实机验收测试 | `ConfigINITests`、`LuhnIMEITests`、`MuMuImporterTests`、`ClashChainParserTests`、`CMFARoomSQLiteTests`、`SecretRedactorTests`、`ClipboardLoopTests`、`ProtectionGuardTests`、`LiveDogfoodE2ETests` | Swift Testing (`Testing`) |
@@ -441,16 +441,16 @@ sequenceDiagram
   - `WorkstationWindowController`（`NSWindow`）：`.fullSizeContentView` + `.unified` 透明标题栏 + `VisualEffectBackground(.underWindowBackground)`；
   - 完整移植并扩展 `nexus-menu-bar` 的设计基元：`LiquidGlassCard`、`NexusBadgePill`、`NexusActionButton`、`NexusIconButton`、`NexusChipToggle`、`NexusSegmentedControl`、`NexusSwitchStyle`；
   - 统一 `AppAppearanceMode` (`system`/`light`/`dark`) 与 `AppleInterfaceThemeChangedNotification` 监听；
-  - **窗口平铺引擎 (`WindowTilingCoordinator`)**：通过 `CGWindowListCopyWindowInfo` 识别由 Nexus Droid 启动的 QEMU/Emulator 窗口 PID，使用 `AXUIElement`（用户授权辅助功能时）自动排布网格/并排位置；若未授权辅助功能，优雅降级并给出清晰的引导卡片，绝不崩溃。
+  - **窗口平铺引擎 (`WindowTiler` + `NexusDroidService.tileWindowsWithReport`)**：`WindowTiler` 先用 `CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])` 按窗口 owner/名称匹配 `Android Emulator` 与 `qemu-system-aarch64` 并去重 PID；再用 `AXIsProcessTrusted()` 检查辅助功能 TCC 授权。**未授权时不移动任何窗口**，返回 `WindowTilingResult(tiledCount: 0, accessibilityGranted: false, warning: ...)`，由 GUI 卡片与 CLI `tile` 输出明确的系统设置引导；已授权时按 `ceil(sqrt(n))`（或用 `--columns` 指定）计算网格，通过 `NSAppleScript` 驱动 System Events 设置窗口位置（等价于脚本化 `osascript`），逐窗口收集错误并以 `warning` 返回，绝不崩溃。
 
 ### 6.2 打包、签名与发布流水线（对齐 `nexus-menu-bar/scripts/build-and-install.sh`）
 - `scripts/generate-icon.py`：生成高分辨率 `assets/NexusDroid.icns`（呼应 Nexus 家族液态玻璃青绿几何标识）。
 - `scripts/build-and-install.sh`：
   1. `swift build -c release --arch arm64` 构建 `NexusDroid` 与 `nexus-droid`；
   2. 组装 `dist/Nexus Droid.app`（`Contents/MacOS/NexusDroid`、`Contents/Resources/bin/nexus-droid`、`Contents/Resources/NexusDroid.icns`、规范 `Info.plist`，`CFBundleIdentifier = dev.nexus.droid`，`LSMinimumSystemVersion = 15.0`）；
-  3. 先签名内嵌 CLI，再签名主 `.app`（支持 `"Nexus Local Development"` / ad-hoc `"-"`，由于 100% 使用公开 API，可原生启用 Hardened Runtime），强制执行 `codesign --verify --deep --strict`；
+  3. **inside-out 逐层签名**：内嵌 CLI（`dev.nexus.droid.cli`）→ 主 GUI 二进制（`dev.nexus.droid`）→ 外层 `.app`；默认允许 `"Nexus Local Development"` 或 ad-hoc `"-"`（无 Hardened Runtime），`--release-sign` 则强制非 ad-hoc 证书并附加 `--options runtime`，ad-hoc 会被 fail-closed 拒绝；每层均用 `codesign --verify --strict --verbose=2` 独立验证（不再使用废弃的深层签名捷径）；
   4. 原子化替换 `/Applications/Nexus Droid.app` 并原子软链 `~/.local/bin/nexus-droid`。
-- `.github/workflows/ci.yml` & `release.yml`：PR 自动运行 `swift test` + 密钥/二进制红线扫描；打 `v*` Tag 时产出 `.zip`、`.dmg`、独立 CLI `.tar.gz` 与 `SHA256SUMS.txt`（需先经独立冷峻终审官 `PASS` 门禁）。
+- `.github/workflows/ci.yml`（仓库当前唯一 CI 工作流）：`push` / `pull_request` 运行全新克隆导出编译 + `swift test` + 密钥/二进制红线扫描 + `--no-install` 打包/签名 dry-run；导出树通过 `NEXUS_GIT_COMMIT="${GITHUB_SHA}"` 写入真实 `git_commit` 并断言 `PROVENANCE.json` 绝不为 `"uncommitted"`；有开发证书时验证 `--release-sign` 的 `hardened_runtime == true` 与 `flags=0x10000(runtime)`，无证书时验证 ad-hoc `--release-sign` 必须非零退出。仓库当前**不含** Tag 自动发布工作流，`.zip` / `.dmg` / 独立 CLI `.tar.gz` 发布产物属于后续里程碑（发布前须经独立冷峻终审官 `PASS` 门禁）。
 
 ---
 

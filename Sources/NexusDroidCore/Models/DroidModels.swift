@@ -24,15 +24,37 @@ public struct ProtectedAVDState: Codable, Equatable, Sendable {
     }
 }
 
-public struct ProtectedAssetBaseline: Codable, Equatable, Sendable {
+public struct ProtectedBaselineSnapshot: Codable, Equatable, Sendable {
     public let capturedAt: Date
     public let fileHashes: [String: String]
+    public let existence: [String: Bool]
+    public let backupBytes: [String: Data]
 
-    public init(capturedAt: Date = Date(), fileHashes: [String: String]) {
+    public init(
+        capturedAt: Date = Date(),
+        fileHashes: [String: String],
+        existence: [String: Bool] = [:],
+        backupBytes: [String: Data] = [:]
+    ) {
         self.capturedAt = capturedAt
         self.fileHashes = fileHashes
+        self.existence = existence
+        self.backupBytes = backupBytes
+    }
+
+    private enum CodingKeys: String, CodingKey { case capturedAt, fileHashes, existence, backupBytes }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        capturedAt = try c.decodeIfPresent(Date.self, forKey: .capturedAt) ?? Date()
+        fileHashes = try c.decodeIfPresent([String: String].self, forKey: .fileHashes) ?? [:]
+        existence = try c.decodeIfPresent([String: Bool].self, forKey: .existence)
+            ?? Dictionary(uniqueKeysWithValues: fileHashes.keys.map { ($0, true) })
+        backupBytes = try c.decodeIfPresent([String: Data].self, forKey: .backupBytes) ?? [:]
     }
 }
+
+public typealias ProtectedAssetBaseline = ProtectedBaselineSnapshot
 
 public enum ProtectedAVDGuard {
     /// Default protected AVD names that Nexus Droid must NEVER modify, root, or delete.
@@ -82,37 +104,70 @@ public enum ProtectedAVDGuard {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    public static func captureProtectedBaseline(paths: SDKPaths, protectedNames: Set<String> = defaultProtectedNames) -> ProtectedAssetBaseline {
+    public static func captureProtectedBaseline(paths: SDKPaths, protectedNames: Set<String> = defaultProtectedNames) -> ProtectedBaselineSnapshot {
         var hashes: [String: String] = [:]
+        var existence: [String: Bool] = [:]
+        var backups: [String: Data] = [:]
         let fm = FileManager.default
-        for name in protectedNames.sorted() {
-            let ini = paths.avdHome.appendingPathComponent("\(name).ini")
-            let cfg = paths.avdHome.appendingPathComponent("\(name).avd/config.ini")
-            for url in [ini, cfg] where fm.fileExists(atPath: url.path) {
-                if let h = try? sha256Hex(of: url) {
-                    hashes[url.path] = h
-                }
-            }
+        var names = protectedNames
+        names.formUnion(MetadataStore(baseDirectory: paths.appSupportDir, avdHome: paths.avdHome).allProtectedAVDNames(in: paths.avdHome))
+        func track(_ url: URL) {
+            let exists = fm.fileExists(atPath: url.path)
+            existence[url.path] = exists
+            guard exists, let data = try? Data(contentsOf: url) else { return }
+            backups[url.path] = data
+            hashes[url.path] = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        for name in names.sorted() {
+            track(paths.avdHome.appendingPathComponent("\(name).ini"))
+            track(paths.avdHome.appendingPathComponent("\(name).avd/config.ini"))
         }
         for img in SDKLocator.installedSystemImages(paths: paths) {
             let dir = paths.sdkRoot.appendingPathComponent("system-images/android-\(img.apiLevel)/\(img.tag)/\(img.abi)", isDirectory: true)
-            for name in ["ramdisk.img.orig", "ramdisk.img"] {
-                let url = dir.appendingPathComponent(name)
-                if fm.fileExists(atPath: url.path), let h = try? sha256Hex(of: url) {
-                    hashes[url.path] = h
-                }
-            }
+            track(dir.appendingPathComponent("ramdisk.img.orig"))
         }
-        return ProtectedAssetBaseline(fileHashes: hashes)
+        return ProtectedBaselineSnapshot(fileHashes: hashes, existence: existence, backupBytes: backups)
     }
 
-    public static func verifyProtectedBaseline(_ baseline: ProtectedAssetBaseline) throws {
-        for (path, expected) in baseline.fileHashes.sorted(by: { $0.key < $1.key }) {
-            let url = URL(fileURLWithPath: path)
-            let actual = (try? sha256Hex(of: url)) ?? "<MISSING>"
-            guard actual == expected else {
-                throw NexusDroidError.baselineHashMismatch(path: path, expected: expected, actual: actual)
+    public static func verifyProtectedBaseline(_ baseline: ProtectedBaselineSnapshot) throws {
+        var mismatch: (path: String, expected: String, actual: String)?
+        var restoreFailures: [String] = []
+        let trackedPaths = Set(baseline.existence.keys).union(baseline.fileHashes.keys)
+        let fm = FileManager.default
+        func restore(_ url: URL, existed: Bool, bytes: Data?) throws {
+            if !existed {
+                if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+                return
             }
+            guard let bytes else { throw NexusDroidError.verificationFailed("No captured backup bytes for \(url.path)") }
+            let staging = url.deletingLastPathComponent().appendingPathComponent(".baseline-restore-\(UUID().uuidString)")
+            try bytes.write(to: staging, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: url)
+            }
+        }
+        for path in trackedPaths.sorted() {
+            let url = URL(fileURLWithPath: path)
+            let expectedExists = baseline.existence[path] ?? (baseline.fileHashes[path] != nil)
+            let actualExists = fm.fileExists(atPath: path)
+            let expected = baseline.fileHashes[path] ?? "<MISSING>"
+            let actual = actualExists ? ((try? sha256Hex(of: url)) ?? "<UNREADABLE>") : "<MISSING>"
+            guard expectedExists == actualExists && (!expectedExists || actual == expected) else {
+                mismatch = mismatch ?? (path, expected, actual)
+                do {
+                    try restore(url, existed: expectedExists, bytes: baseline.backupBytes[path])
+                } catch {
+                    restoreFailures.append("\(path): \(error.localizedDescription)")
+                }
+                continue
+            }
+        }
+        if let mismatch {
+            let actual = restoreFailures.isEmpty ? mismatch.actual : "\(mismatch.actual); restore failed: \(restoreFailures.joined(separator: "; "))"
+            throw NexusDroidError.baselineHashMismatch(path: mismatch.path, expected: mismatch.expected, actual: actual)
         }
     }
 }
@@ -930,6 +985,7 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
     public var clipboardSyncEnabled: Bool
     public var networkProfile: NetworkThrottleProfile
     public var rootEnabled: Bool
+    public var managedByNexusDroid: Bool
     public var notes: String
     public var createdAt: Date
     public var updatedAt: Date
@@ -945,6 +1001,7 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
         clipboardSyncEnabled: Bool = true,
         networkProfile: NetworkThrottleProfile = .full,
         rootEnabled: Bool = false,
+        managedByNexusDroid: Bool = false,
         notes: String = "",
         createdAt: Date = Date(),
         updatedAt: Date = Date()
@@ -959,6 +1016,7 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
         self.clipboardSyncEnabled = clipboardSyncEnabled
         self.networkProfile = networkProfile
         self.rootEnabled = rootEnabled
+        self.managedByNexusDroid = managedByNexusDroid
         self.notes = notes
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -966,7 +1024,7 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case avdName, scenario, deviceIdentity, boundProxyNode, fallbackProxyNode, boundCityPreset
-        case packetCapture, clipboardSyncEnabled, networkProfile, rootEnabled, notes, createdAt, updatedAt
+        case packetCapture, clipboardSyncEnabled, networkProfile, rootEnabled, managedByNexusDroid, notes, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -981,6 +1039,7 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
         self.clipboardSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .clipboardSyncEnabled) ?? true
         self.networkProfile = try c.decodeIfPresent(NetworkThrottleProfile.self, forKey: .networkProfile) ?? .full
         self.rootEnabled = try c.decodeIfPresent(Bool.self, forKey: .rootEnabled) ?? false
+        self.managedByNexusDroid = try c.decodeIfPresent(Bool.self, forKey: .managedByNexusDroid) ?? true
         self.notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
@@ -1158,5 +1217,9 @@ public enum NexusDroidError: LocalizedError, Sendable {
         case .proxyNodeNotFound(let name):
             return "Clash proxy node '\(name)' was not found in host or staged config."
         }
+    }
+
+    public static func commandFailed(command: String, exitCode: Int32, stderr: String) -> NexusDroidError {
+        .processFailed(command: command, exitCode: exitCode, stderr: stderr)
     }
 }

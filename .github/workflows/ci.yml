@@ -15,7 +15,7 @@ jobs:
   package:
     name: "Fresh-clone build, test & packaging dry-run"
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
 
     env:
       FRESH_CLONE_DIR: /tmp/nexus-droid-fresh-clone
@@ -38,6 +38,10 @@ jobs:
         run: |
           set -euo pipefail
 
+          # R6-P1-10: the exported tree below has no .git. The revision must be
+          # injected from CI so PROVENANCE.json never records "uncommitted".
+          EXPECTED_COMMIT="${GITHUB_SHA:-$(git rev-parse --verify HEAD)}"
+
           rm -rf "${FRESH_CLONE_DIR}"
           mkdir -p "${FRESH_CLONE_DIR}"
 
@@ -52,6 +56,26 @@ jobs:
           test -f Package.swift
           swift build
           swift test --enable-code-coverage
+
+          # Packaging dry-run against the exported (no .git) tree: exercises the
+          # NEXUS_GIT_COMMIT provenance fallback end to end.
+          NEXUS_GIT_COMMIT="${GITHUB_SHA:-${EXPECTED_COMMIT}}" \
+            ./scripts/build-and-install.sh --no-install
+          python3 - "${EXPECTED_COMMIT}" <<'PY'
+          import json
+          import re
+          import sys
+
+          expected = sys.argv[1]
+          assert re.fullmatch(r"[0-9A-Fa-f]{7,40}", expected), expected
+          with open("dist/PROVENANCE.json", encoding="utf-8") as handle:
+              payload = json.load(handle)
+          assert payload["git_commit"] == expected, (payload["git_commit"], expected)
+          assert payload["git_commit"] != "uncommitted"
+          assert payload["git_dirty"] is False, payload["git_dirty"]
+          assert payload["git_commit_source"] == "environment", payload["git_commit_source"]
+          print("fresh-export provenance:", json.dumps(payload, indent=2, sort_keys=True))
+          PY
 
       - name: Secret & binary hygiene scan
         shell: bash
@@ -107,7 +131,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          ./scripts/build-and-install.sh --no-install
+          EXPECTED_COMMIT="$(git rev-parse --verify HEAD)"
+          NEXUS_GIT_COMMIT="${GITHUB_SHA:-${EXPECTED_COMMIT}}" \
+            ./scripts/build-and-install.sh --no-install
 
           test -f dist/SHA256SUMS.txt
           test -f dist/PROVENANCE.json
@@ -118,4 +144,92 @@ jobs:
           codesign --verify --strict --verbose=2 "dist/Nexus Droid.app/Contents/Resources/bin/nexus-droid"
           codesign --verify --strict --verbose=2 "dist/Nexus Droid.app"
 
-          python3 -c 'import hashlib,json; p=json.load(open("dist/PROVENANCE.json", encoding="utf-8")); required={"version","build","git_commit","git_dirty","built_at_utc","arch","signing_identity","hardened_runtime","sha256"}; missing=required-set(p); assert not missing, "missing keys: %s" % sorted(missing); assert p["arch"]=="arm64", p["arch"]; assert len(p["sha256"])==2, p["sha256"]; root="dist/Nexus Droid.app/"; bad=[k for k,v in p["sha256"].items() if hashlib.sha256(open(root+k,"rb").read()).hexdigest()!=v]; assert not bad, "stale provenance hashes: %s" % bad; embedded=json.load(open(root+"Contents/Resources/PROVENANCE.json", encoding="utf-8")); assert all(embedded[k]==p[k] for k in required-{"sha256"}), "embedded metadata differs"; assert embedded["sha256"]["Contents/Resources/bin/nexus-droid"]==p["sha256"]["Contents/Resources/bin/nexus-droid"]; assert "Contents/MacOS/NexusDroid" in embedded["sha256_excluded"]; print(json.dumps(p, indent=2, sort_keys=True))'
+          # R6-P1-10: a real git checkout records HEAD, never "uncommitted", and
+          # is flagged dirty only from actual working-tree changes.
+          EXPECTED_COMMIT="${EXPECTED_COMMIT}" python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+
+          expected = os.environ["EXPECTED_COMMIT"]
+          with open("dist/PROVENANCE.json", encoding="utf-8") as handle:
+              payload = json.load(handle)
+          required = {
+              "version", "build", "git_commit", "git_dirty", "git_commit_source",
+              "built_at_utc", "arch", "signing_identity", "hardened_runtime", "sha256",
+          }
+          missing = required - set(payload)
+          assert not missing, "missing keys: %s" % sorted(missing)
+          assert payload["arch"] == "arm64", payload["arch"]
+          assert payload["git_commit"] == expected, (payload["git_commit"], expected)
+          assert payload["git_commit"] != "uncommitted"
+          assert payload["git_commit_source"] == "git-worktree", payload["git_commit_source"]
+          assert len(payload["sha256"]) == 2, payload["sha256"]
+          root = "dist/Nexus Droid.app/"
+          bad = [
+              key for key, digest in payload["sha256"].items()
+              if hashlib.sha256(open(root + key, "rb").read()).hexdigest() != digest
+          ]
+          assert not bad, "stale provenance hashes: %s" % bad
+          with open(root + "Contents/Resources/PROVENANCE.json", encoding="utf-8") as handle:
+              embedded = json.load(handle)
+          assert all(embedded[key] == payload[key] for key in required - {"sha256"}), \
+              "embedded metadata differs"
+          assert embedded["sha256"]["Contents/Resources/bin/nexus-droid"] == \
+              payload["sha256"]["Contents/Resources/bin/nexus-droid"]
+          assert "Contents/MacOS/NexusDroid" in embedded["sha256_excluded"]
+          print(json.dumps(payload, indent=2, sort_keys=True))
+          PY
+
+      - name: "Hardened Runtime release-sign gate (R6-P1-10 / RELEASE-P2-01)"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+          has_signing_identity=0
+          if [[ -n "${NEXUS_SIGNING_IDENTITY:-}" && "${NEXUS_SIGNING_IDENTITY}" != "-" ]]; then
+            has_signing_identity=1
+          fi
+          if printf '%s\n' "${identities}" \
+            | grep -Eq '"(Developer ID Application:|Apple Development:)|Local Development"'; then
+            has_signing_identity=1
+          fi
+
+          assert_hardened_runtime() {
+            local bundle="$1"
+            codesign -dvv "${bundle}" 2>&1 | tee /tmp/nexus-codesign-dvv.txt
+            grep -q 'flags=0x10000(runtime)' /tmp/nexus-codesign-dvv.txt
+          }
+
+          if [[ "${has_signing_identity}" -eq 1 ]]; then
+            echo "Non-ad-hoc signing identity detected; verifying the --release-sign gate."
+            ./scripts/build-and-install.sh --no-install --release-sign
+
+            python3 - <<'PY'
+          import json
+
+          with open("dist/PROVENANCE.json", encoding="utf-8") as handle:
+              payload = json.load(handle)
+          assert payload["hardened_runtime"] is True, payload["hardened_runtime"]
+          assert payload["signing_identity"] != "-", payload["signing_identity"]
+          print("release-sign provenance:", json.dumps(payload, indent=2, sort_keys=True))
+          PY
+
+            assert_hardened_runtime "dist/Nexus Droid.app/Contents/Resources/bin/nexus-droid"
+            assert_hardened_runtime "dist/Nexus Droid.app"
+          else
+            echo "No developer certificate on this ephemeral runner; verifying fail-closed refusal."
+            set +e
+            NEXUS_SIGNING_IDENTITY="-" ./scripts/build-and-install.sh --no-install --release-sign \
+              > /tmp/nexus-release-sign-refusal.log 2>&1
+            refusal_status=$?
+            set -e
+            cat /tmp/nexus-release-sign-refusal.log
+            if [[ "${refusal_status}" -eq 0 ]]; then
+              echo "::error::--release-sign accepted ad-hoc signing '-'; it must fail closed."
+              exit 1
+            fi
+            grep -q 'requires a non-adhoc signing certificate' /tmp/nexus-release-sign-refusal.log
+            echo "Observed fail-closed --release-sign refusal (exit ${refusal_status})."
+          fi

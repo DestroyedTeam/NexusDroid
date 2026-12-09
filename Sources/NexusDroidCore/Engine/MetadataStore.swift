@@ -3,10 +3,21 @@ import Foundation
 public struct ProtectionPolicyStore: Codable, Equatable, Sendable {
     public var customProtected: [String]
     public var unlockedDefaults: [String]
+    public var explicitlyUnlocked: [String]
 
-    public init(customProtected: [String] = [], unlockedDefaults: [String] = []) {
+    public init(customProtected: [String] = [], unlockedDefaults: [String] = [], explicitlyUnlocked: [String] = []) {
         self.customProtected = customProtected
         self.unlockedDefaults = unlockedDefaults
+        self.explicitlyUnlocked = explicitlyUnlocked
+    }
+
+    private enum CodingKeys: String, CodingKey { case customProtected, unlockedDefaults, explicitlyUnlocked }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        customProtected = try c.decodeIfPresent([String].self, forKey: .customProtected) ?? []
+        unlockedDefaults = try c.decodeIfPresent([String].self, forKey: .unlockedDefaults) ?? []
+        explicitlyUnlocked = try c.decodeIfPresent([String].self, forKey: .explicitlyUnlocked) ?? []
     }
 }
 
@@ -16,16 +27,20 @@ public final class MetadataStore: @unchecked Sendable {
     private let runtimeDir: URL
     private let logsDir: URL
     private let protectionPolicyURL: URL
+    private let protectionOverridesURL: URL
+    private let avdHome: URL
     private let lock = NSLock()
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
-    public init(baseDirectory: URL = SDKLocator.detect().appSupportDir) {
+    public init(baseDirectory: URL = SDKLocator.detect().appSupportDir, avdHome: URL = SDKLocator.detect().avdHome) {
         self.baseDirectory = baseDirectory
+        self.avdHome = avdHome
         self.instancesDir = baseDirectory.appendingPathComponent("instances", isDirectory: true)
         self.runtimeDir = baseDirectory.appendingPathComponent("runtime", isDirectory: true)
         self.logsDir = baseDirectory.appendingPathComponent("logs", isDirectory: true)
         self.protectionPolicyURL = baseDirectory.appendingPathComponent("protection-policy.json")
+        self.protectionOverridesURL = baseDirectory.appendingPathComponent("protection-overrides.json")
 
         self.encoder = JSONEncoder()
         self.encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -41,6 +56,7 @@ public final class MetadataStore: @unchecked Sendable {
             if !fm.fileExists(atPath: dir.path) {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             }
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         }
     }
 
@@ -97,6 +113,7 @@ public final class MetadataStore: @unchecked Sendable {
         copy.updatedAt = Date()
         let data = try encoder.encode(copy)
         try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     public func delete(avdName: String) {
@@ -118,11 +135,13 @@ public final class MetadataStore: @unchecked Sendable {
     public func loadProtectionPolicy() -> ProtectionPolicyStore {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: protectionPolicyURL),
-              let decoded = try? decoder.decode(ProtectionPolicyStore.self, from: data) else {
-            return ProtectionPolicyStore()
+        for url in [protectionPolicyURL, protectionOverridesURL] {
+            if let data = try? Data(contentsOf: url),
+               let decoded = try? decoder.decode(ProtectionPolicyStore.self, from: data) {
+                return decoded
+            }
         }
-        return decoded
+        return ProtectionPolicyStore()
     }
 
     public func saveProtectionPolicy(_ policy: ProtectionPolicyStore) throws {
@@ -131,15 +150,47 @@ public final class MetadataStore: @unchecked Sendable {
         try ensureDirectories()
         let data = try encoder.encode(policy)
         try data.write(to: protectionPolicyURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: protectionPolicyURL.path)
+        try data.write(to: protectionOverridesURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: protectionOverridesURL.path)
     }
 
-    public func isProtected(_ avdName: String) -> Bool {
+    public func hasSidecarMetadata(for avdName: String) -> Bool {
+        guard let url = try? safeMetadataURL(for: avdName) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    public func isExplicitlyUnlocked(_ avdName: String) -> Bool {
         let policy = loadProtectionPolicy()
-        return ProtectedAVDGuard.isProtected(
-            avdName,
-            customProtected: Set(policy.customProtected),
-            unlockedNames: Set(policy.unlockedDefaults)
-        )
+        return policy.unlockedDefaults.contains(avdName) || policy.explicitlyUnlocked.contains(avdName)
+    }
+
+    public func isProtected(_ avdName: String, avdHome: URL? = nil) -> Bool {
+        let policy = loadProtectionPolicy()
+        if policy.explicitlyUnlocked.contains(avdName) || policy.unlockedDefaults.contains(avdName) { return false }
+        if policy.customProtected.contains(avdName) || ProtectedAVDGuard.defaultProtectedNames.contains(avdName) { return true }
+        if hasSidecarMetadata(for: avdName) {
+            return !load(avdName: avdName).managedByNexusDroid
+        }
+        let home = avdHome ?? self.avdHome
+        let fm = FileManager.default
+        return fm.fileExists(atPath: home.appendingPathComponent("\(avdName).ini").path)
+            || fm.fileExists(atPath: home.appendingPathComponent("\(avdName).avd").path)
+    }
+
+    public func allProtectedAVDNames(in avdHome: URL? = nil) -> Set<String> {
+        let home = avdHome ?? self.avdHome
+        var names = ProtectedAVDGuard.defaultProtectedNames
+        if let files = try? FileManager.default.contentsOfDirectory(at: home, includingPropertiesForKeys: nil) {
+            let discovered = files.compactMap { url -> String? in
+                guard url.pathExtension == "ini" || url.pathExtension == "avd" else { return nil }
+                return url.deletingPathExtension().lastPathComponent
+            }
+            names.formUnion(discovered.filter { isProtected($0, avdHome: home) })
+        }
+        let policy = loadProtectionPolicy()
+        names.formUnion(policy.customProtected)
+        return names.subtracting(policy.explicitlyUnlocked).subtracting(policy.unlockedDefaults)
     }
 
     public func setProtection(avdName: String, protected isProtected: Bool) throws {
@@ -147,13 +198,27 @@ public final class MetadataStore: @unchecked Sendable {
         var policy = loadProtectionPolicy()
         var custom = Set(policy.customProtected)
         var unlocked = Set(policy.unlockedDefaults)
+        var explicitlyUnlocked = Set(policy.explicitlyUnlocked)
         if ProtectedAVDGuard.defaultProtectedNames.contains(avdName) {
-            if isProtected { unlocked.remove(avdName) } else { unlocked.insert(avdName) }
+            if isProtected {
+                unlocked.remove(avdName)
+                explicitlyUnlocked.remove(avdName)
+            } else {
+                unlocked.insert(avdName)
+                explicitlyUnlocked.insert(avdName)
+            }
         } else {
-            if isProtected { custom.insert(avdName) } else { custom.remove(avdName) }
+            if isProtected {
+                custom.insert(avdName)
+                explicitlyUnlocked.remove(avdName)
+            } else {
+                custom.remove(avdName)
+                explicitlyUnlocked.insert(avdName)
+            }
         }
         policy.customProtected = custom.sorted()
         policy.unlockedDefaults = unlocked.sorted()
+        policy.explicitlyUnlocked = explicitlyUnlocked.sorted()
         try saveProtectionPolicy(policy)
     }
 }

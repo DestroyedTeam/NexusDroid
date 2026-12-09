@@ -40,8 +40,8 @@ public final class MCPServerHandler: @unchecked Sendable {
             let tools: [[String: Any]] = [
                 toolDef("doctor", "Inspect Android SDK, JBR, installed images, and protected AVD baselines", [:]),
                 toolDef("list_instances", "List all local AVDs with running state, specs, and protection status", [:]),
-                toolDef("start_instance", "Start an AVD instance", ["avdName": ["type": "string"], "coldBoot": ["type": "boolean"]]),
-                toolDef("stop_instance", "Stop a running AVD instance", ["avdName": ["type": "string"]]),
+                toolDef("start_instance", "Start a non-protected AVD instance (protected AVDs are rejected)", ["avdName": ["type": "string"], "coldBoot": ["type": "boolean"]]),
+                toolDef("stop_instance", "Stop a running non-protected AVD instance (protected AVDs are rejected)", ["avdName": ["type": "string"]]),
                 toolDef("verify_egress", "Verify live egress IP, country, city, and ASN for a running AVD", ["avdName": ["type": "string"]]),
                 toolDef("set_gps", "Set virtual GPS coordinates by city preset", ["avdName": ["type": "string"], "city": ["type": "string"]]),
                 toolDef("clipboard_push", "Push UTF-8 text to a single non-protected AVD clipboard", ["avdName": ["type": "string"], "text": ["type": "string"]]),

@@ -52,6 +52,10 @@ public final class SystemProcessRunner: ProcessRunning, @unchecked Sendable {
 
     public init() {}
 
+    private static func safeCommand(_ executable: String, _ arguments: [String]) -> String {
+        SecretRedactor.redact(([executable] + arguments).joined(separator: " "))
+    }
+
     public func run(
         executable: String,
         arguments: [String] = [],
@@ -111,15 +115,19 @@ public final class SystemProcessRunner: ProcessRunning, @unchecked Sendable {
                 do {
                     try process.run()
                 } catch {
-                    try? stdinPipe.fileHandleForWriting.close()
-                    continuation.resume(throwing: error)
+                    do { try stdinPipe.fileHandleForWriting.close() } catch {}
+                    continuation.resume(throwing: NexusDroidError.commandFailed(
+                        command: Self.safeCommand(executable, arguments),
+                        exitCode: -1,
+                        stderr: SecretRedactor.redact(error.localizedDescription)
+                    ))
                     return
                 }
 
                 if let stdinData, !stdinData.isEmpty {
                     stdinPipe.fileHandleForWriting.write(stdinData)
                 }
-                try? stdinPipe.fileHandleForWriting.close()
+                do { try stdinPipe.fileHandleForWriting.close() } catch {}
 
                 let sem = DispatchSemaphore(value: 0)
                 process.terminationHandler = { _ in
@@ -133,7 +141,7 @@ public final class SystemProcessRunner: ProcessRunning, @unchecked Sendable {
                     if process.isRunning {
                         kill(process.processIdentifier, SIGKILL)
                     }
-                    let cmdDesc = ([executable] + arguments).joined(separator: " ")
+                    let cmdDesc = Self.safeCommand(executable, arguments)
                     continuation.resume(throwing: NexusDroidError.processTimedOut(command: cmdDesc, seconds: timeout))
                     return
                 }
@@ -177,19 +185,30 @@ public final class SystemProcessRunner: ProcessRunning, @unchecked Sendable {
         }
 
         if let logFileURL {
-            FileManager.default.createFile(atPath: logFileURL.path, contents: nil)
-            if let handle = FileHandle(forWritingAtPath: logFileURL.path) {
-                _ = try? handle.seekToEnd()
-                process.standardOutput = handle
-                process.standardError = handle
+            let fm = FileManager.default
+            guard fm.createFile(atPath: logFileURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                throw NexusDroidError.commandFailed(command: Self.safeCommand(executable, arguments), exitCode: -1, stderr: "Unable to create process log")
             }
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFileURL.path)
+            let handle = try FileHandle(forWritingTo: logFileURL)
+            try handle.seekToEnd()
+            process.standardOutput = handle
+            process.standardError = handle
         } else {
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
         }
         process.standardInput = FileHandle.nullDevice
 
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            throw NexusDroidError.commandFailed(
+                command: Self.safeCommand(executable, arguments),
+                exitCode: -1,
+                stderr: SecretRedactor.redact(error.localizedDescription)
+            )
+        }
         return process.processIdentifier
     }
 }

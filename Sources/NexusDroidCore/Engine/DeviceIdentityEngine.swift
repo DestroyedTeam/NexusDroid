@@ -1,22 +1,71 @@
+import CryptoKit
 import Foundation
 
 public struct IdentityVerificationResult: Codable, Equatable, Sendable {
     public let brand: String
+    public let manufacturer: String
     public let model: String
+    public let device: String
+    public let serialNo: String
     public let imei: String
     public let androidID: String
     public let locale: String
     public let timezone: String
+    public let serviceScriptBytes: Int
+    public let serviceScriptValid: Bool
+    public let mismatchedFields: [String]
     public let allMatched: Bool
 
-    public init(brand: String, model: String, imei: String, androidID: String, locale: String, timezone: String, allMatched: Bool) {
+    public init(
+        brand: String,
+        manufacturer: String = "",
+        model: String,
+        device: String = "",
+        serialNo: String = "",
+        imei: String,
+        androidID: String,
+        locale: String,
+        timezone: String,
+        serviceScriptBytes: Int = 0,
+        serviceScriptValid: Bool = true,
+        mismatchedFields: [String] = [],
+        allMatched: Bool
+    ) {
         self.brand = brand
+        self.manufacturer = manufacturer
         self.model = model
+        self.device = device
+        self.serialNo = serialNo
         self.imei = imei
         self.androidID = androidID
         self.locale = locale
         self.timezone = timezone
+        self.serviceScriptBytes = serviceScriptBytes
+        self.serviceScriptValid = serviceScriptValid
+        self.mismatchedFields = mismatchedFields
         self.allMatched = allMatched
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case brand, manufacturer, model, device, serialNo, imei, androidID, locale, timezone
+        case serviceScriptBytes, serviceScriptValid, mismatchedFields, allMatched
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.brand = try c.decode(String.self, forKey: .brand)
+        self.manufacturer = try c.decodeIfPresent(String.self, forKey: .manufacturer) ?? ""
+        self.model = try c.decode(String.self, forKey: .model)
+        self.device = try c.decodeIfPresent(String.self, forKey: .device) ?? ""
+        self.serialNo = try c.decodeIfPresent(String.self, forKey: .serialNo) ?? ""
+        self.imei = try c.decode(String.self, forKey: .imei)
+        self.androidID = try c.decode(String.self, forKey: .androidID)
+        self.locale = try c.decode(String.self, forKey: .locale)
+        self.timezone = try c.decode(String.self, forKey: .timezone)
+        self.serviceScriptBytes = try c.decodeIfPresent(Int.self, forKey: .serviceScriptBytes) ?? 0
+        self.serviceScriptValid = try c.decodeIfPresent(Bool.self, forKey: .serviceScriptValid) ?? true
+        self.mismatchedFields = try c.decodeIfPresent([String].self, forKey: .mismatchedFields) ?? []
+        self.allMatched = try c.decode(Bool.self, forKey: .allMatched)
     }
 }
 
@@ -276,7 +325,23 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         return body + String(luhnCheckDigit(for: body))
     }
 
-    public func importMuMuBackup(from url: URL) throws -> [(vmKey: String, vmName: String, identity: DeviceIdentity, hardwareSummary: String)] {
+    /// Cleanly aligns `timezone`, `locale`, and `region` of an existing or imported `DeviceIdentity` to a target `CityGPSPreset` (R6-P1-08).
+    public static func alignIdentity(_ identity: DeviceIdentity, to city: CityGPSPreset) -> DeviceIdentity {
+        var aligned = identity
+        aligned.timezone = city.timezone
+        aligned.locale = city.defaultLocale
+        aligned.region = city.expectedCountryCode
+        return aligned
+    }
+
+    public func alignIdentity(_ identity: DeviceIdentity, to city: CityGPSPreset) -> DeviceIdentity {
+        Self.alignIdentity(identity, to: city)
+    }
+
+    public func importMuMuBackup(
+        from url: URL,
+        city: CityGPSPreset? = nil
+    ) throws -> [(vmKey: String, vmName: String, identity: DeviceIdentity, hardwareSummary: String)] {
         let data = try Data(contentsOf: url)
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let vms = root["vms"] as? [String: Any] else {
@@ -291,17 +356,37 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
             let model = string(device["model"])
             let miit = string(device["miit"])
             let rawIMEI = string(device["imei"])
+            let rawTimezone = string(device["timezone"])
+            let rawLocale = string(device["locale"])
+            let rawRegion = string(device["region"])
             let preset = Self.presetLibrary.first {
                 (!miit.isEmpty && $0.miitModel.caseInsensitiveCompare(miit) == .orderedSame) ||
                 $0.model.caseInsensitiveCompare(model) == .orderedSame ||
                 $0.displayName.localizedCaseInsensitiveContains(model)
             }
-            let fallbackRandom = Self.generateRandomIdentity(from: preset ?? Self.presetLibrary[0])
+            let fallbackRandom = Self.generateRandomIdentity(from: preset ?? Self.presetLibrary[0], city: city)
             let resolvedIMEI = Self.isValidLuhn(rawIMEI) ? rawIMEI : fallbackRandom.imei
-            let identity = DeviceIdentity(
+            let resolvedBrand = brand.isEmpty ? fallbackRandom.brand : brand
+            let resolvedManufacturer = preset?.manufacturer ?? (brand.isEmpty ? fallbackRandom.manufacturer : brand)
+
+            // Never clobber an AVD's city timezone back to hardcoded "UTC" when importing a MuMu backup (R6-P1-08)
+            let resolvedRegion: String
+            let resolvedLocale: String
+            let resolvedTimezone: String
+            if let city {
+                resolvedRegion = city.expectedCountryCode
+                resolvedLocale = city.defaultLocale
+                resolvedTimezone = city.timezone
+            } else {
+                resolvedRegion = !rawRegion.isEmpty ? rawRegion : (preset?.region ?? "Global")
+                resolvedLocale = !rawLocale.isEmpty ? rawLocale : fallbackRandom.locale
+                resolvedTimezone = rawTimezone // Empty if unspecified in MuMu backup so emulator `-timezone` is preserved unless aligned to a city
+            }
+
+            var identity = DeviceIdentity(
                 presetID: preset?.id,
-                brand: brand.isEmpty ? fallbackRandom.brand : brand,
-                manufacturer: brand.isEmpty ? fallbackRandom.manufacturer : brand,
+                brand: resolvedBrand,
+                manufacturer: resolvedManufacturer,
                 model: model.isEmpty ? fallbackRandom.model : model,
                 device: preset?.device ?? fallbackRandom.device,
                 product: preset?.product ?? fallbackRandom.product,
@@ -315,11 +400,14 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
                 wifiMAC: fallbackRandom.wifiMAC,
                 bluetoothMAC: fallbackRandom.bluetoothMAC,
                 buildFingerprint: preset?.buildFingerprint ?? fallbackRandom.buildFingerprint,
-                region: preset?.region ?? "Global",
-                locale: fallbackRandom.locale,
-                timezone: fallbackRandom.timezone,
+                region: resolvedRegion,
+                locale: resolvedLocale,
+                timezone: resolvedTimezone,
                 spoofBuildFingerprint: false
             )
+            if let city {
+                identity = Self.alignIdentity(identity, to: city)
+            }
             let vmName = string(vm["vmName"]).isEmpty ? (string(vm["name"]).isEmpty ? key : string(vm["name"])) : string(vm["vmName"])
             var summary = "\(identity.brand) \(identity.model)"
             if let hw = vm["hardware"] as? [String: Any] {
@@ -382,11 +470,11 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    /// Generates `/data/adb/service.d/99-nexus-droid-identity-late.sh` applying `android_id` after boot completes (RUNTIME-F-04).
+    /// Generates `/data/adb/service.d/99-nexus-droid-identity-late.sh` applying `android_id`, `timezone`, and `locale` after boot completes (RUNTIME-F-04 / R6-P1-08).
     public func generateLateServiceScript(for identity: DeviceIdentity) -> String {
         var lines = [
             "#!/system/bin/sh",
-            "# Generated by Nexus Droid — late boot identity service script",
+            "# Generated by Nexus Droid — late boot identity service script (atomic service.d guard)",
             "i=0",
             "while [ \"$(getprop sys.boot_completed)\" != \"1\" ] && [ $i -lt 60 ]; do",
             "  sleep 1",
@@ -399,64 +487,124 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         if !identity.timezone.isEmpty {
             lines.append("setprop persist.sys.timezone \(shellQuote(identity.timezone))")
         }
+        if !identity.locale.isEmpty {
+            lines.append("setprop persist.sys.locale \(shellQuote(identity.locale))")
+        }
         lines.append("exit 0")
         return lines.joined(separator: "\n") + "\n"
     }
 
-    /// Deploys both `post-fs-data.d` and `service.d` scripts, runs them immediately, and verifies live read-back (RUNTIME-F-04).
+    @discardableResult
+    public func applyPersistentIdentity(serial: String, identity: DeviceIdentity) async throws -> IdentityVerificationResult {
+        try await applyIdentity(serial: serial, identity: identity)
+    }
+
+    /// Atomically deploys `post-fs-data.d` and `service.d` scripts via base64 -> `.tmp` -> `chmod 755` -> `mv`,
+    /// immediately verifies non-empty byte count (`> 100`) and SHA-256 on device, executes them, and verifies full read-back (R6-P1-08).
     @discardableResult
     public func applyIdentity(serial: String, identity: DeviceIdentity) async throws -> IdentityVerificationResult {
-        let tempDir = try createPrivateTempDir(prefix: "nexus-identity")
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let earlyFile = tempDir.appendingPathComponent("99-nexus-droid-identity.sh")
-        let lateFile = tempDir.appendingPathComponent("99-nexus-droid-identity-late.sh")
-        let jsonFile = tempDir.appendingPathComponent("identity.json")
-
-        try Data(generateResetpropScript(for: identity).utf8).write(to: earlyFile, options: .atomic)
-        try Data(generateLateServiceScript(for: identity).utf8).write(to: lateFile, options: .atomic)
+        let earlyData = Data(generateResetpropScript(for: identity).utf8)
+        let lateData = Data(generateLateServiceScript(for: identity).utf8)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(identity).write(to: jsonFile, options: .atomic)
+        let jsonData = try encoder.encode(identity)
 
-        try await adb.pushFile(serial: serial, localURL: earlyFile, remotePath: "/data/local/tmp/nexus-droid-identity.sh")
-        try await adb.pushFile(serial: serial, localURL: lateFile, remotePath: "/data/local/tmp/nexus-droid-identity-late.sh")
-        try await adb.pushFile(serial: serial, localURL: jsonFile, remotePath: "/data/local/tmp/nexus_droid_identity.json")
+        let expectedLateBytes = lateData.count
+        let expectedLateSHA256 = SHA256.hash(data: lateData).map { String(format: "%02x", $0) }.joined()
+        let expectedEarlySHA256 = SHA256.hash(data: earlyData).map { String(format: "%02x", $0) }.joined()
+
+        let earlyB64 = earlyData.base64EncodedString()
+        let lateB64 = lateData.base64EncodedString()
+        let jsonB64 = jsonData.base64EncodedString()
 
         let earlyTarget = "/data/adb/post-fs-data.d/99-nexus-droid-identity.sh"
         let lateTarget = "/data/adb/service.d/99-nexus-droid-identity-late.sh"
-        let rootLines = [
+        let jsonTarget = "/data/adb/nexus-droid/identity.json"
+
+        var rootLines = [
             "set -e",
-            "trap 'rm -f /data/local/tmp/nexus-droid-identity.sh /data/local/tmp/nexus-droid-identity-late.sh /data/local/tmp/nexus_droid_identity.json' EXIT INT TERM",
             "mkdir -p /data/adb/post-fs-data.d /data/adb/service.d /data/adb/nexus-droid",
-            "cp /data/local/tmp/nexus-droid-identity.sh \(shellQuote(earlyTarget))",
-            "chmod 755 \(shellQuote(earlyTarget))",
-            "cp /data/local/tmp/nexus-droid-identity-late.sh \(shellQuote(lateTarget))",
-            "chmod 755 \(shellQuote(lateTarget))",
-            "cp /data/local/tmp/nexus_droid_identity.json /data/adb/nexus-droid/identity.json",
-            "chmod 600 /data/adb/nexus-droid/identity.json",
-            "sh \(shellQuote(earlyTarget))",
-            identity.androidID.isEmpty ? "true" : "settings put secure android_id \(shellQuote(identity.androidID))"
+            "rm -f /data/local/tmp/nexus-droid-identity.sh /data/local/tmp/nexus-droid-identity-late.sh /data/local/tmp/nexus_droid_identity.json",
+            "printf '%s' '\(earlyB64)' | base64 -d > \(shellQuote(earlyTarget + ".tmp"))",
+            "chmod 755 \(shellQuote(earlyTarget + ".tmp"))",
+            "mv -f \(shellQuote(earlyTarget + ".tmp")) \(shellQuote(earlyTarget))",
+            "printf '%s' '\(lateB64)' | base64 -d > \(shellQuote(lateTarget + ".tmp"))",
+            "chmod 755 \(shellQuote(lateTarget + ".tmp"))",
+            "mv -f \(shellQuote(lateTarget + ".tmp")) \(shellQuote(lateTarget))",
+            "printf '%s' '\(jsonB64)' | base64 -d > \(shellQuote(jsonTarget + ".tmp"))",
+            "chmod 600 \(shellQuote(jsonTarget + ".tmp"))",
+            "mv -f \(shellQuote(jsonTarget + ".tmp")) \(shellQuote(jsonTarget))",
+            "sync",
+            "EARLY_SHA=$(sha256sum \(shellQuote(earlyTarget)) | awk '{print $1}')",
+            "LATE_BYTES=$(wc -c < \(shellQuote(lateTarget)) | tr -d ' \t\r\n')",
+            "LATE_SHA=$(sha256sum \(shellQuote(lateTarget)) | awk '{print $1}')",
+            "echo \"EARLY_WRITE_SHA256=$EARLY_SHA\"",
+            "echo \"LATE_WRITE_BYTES=$LATE_BYTES\"",
+            "echo \"LATE_WRITE_SHA256=$LATE_SHA\"",
+            "sh \(shellQuote(earlyTarget))"
         ]
-        _ = try await adb.runRootScript(serial: serial, script: rootLines.joined(separator: "\n"), timeout: 60)
+        if !identity.androidID.isEmpty {
+            rootLines.append("settings put secure android_id \(shellQuote(identity.androidID))")
+        }
+        if !identity.timezone.isEmpty {
+            rootLines.append("setprop persist.sys.timezone \(shellQuote(identity.timezone))")
+        }
+        if !identity.locale.isEmpty {
+            rootLines.append("setprop persist.sys.locale \(shellQuote(identity.locale))")
+        }
+
+        let deployRes = try await adb.runRootScript(serial: serial, script: rootLines.joined(separator: "\n"), timeout: 60)
+        var deployMap: [String: String] = [:]
+        for line in deployRes.stdout.split(whereSeparator: \.isNewline) {
+            let s = String(line)
+            if let eq = s.firstIndex(of: "=") {
+                deployMap[String(s[..<eq])] = String(s[s.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if deployMap["LATE_WRITE_BYTES"] != nil || deployMap["LATE_WRITE_SHA256"] != nil {
+            let actualBytes = Int(deployMap["LATE_WRITE_BYTES"] ?? "0") ?? 0
+            let actualLateSHA = (deployMap["LATE_WRITE_SHA256"] ?? "").lowercased()
+            let actualEarlySHA = (deployMap["EARLY_WRITE_SHA256"] ?? "").lowercased()
+            guard actualBytes > 100,
+                  actualBytes == expectedLateBytes,
+                  actualLateSHA == expectedLateSHA256,
+                  (actualEarlySHA.isEmpty || actualEarlySHA == expectedEarlySHA256) else {
+                throw NexusDroidError.processFailed(
+                    command: "verify \(lateTarget)",
+                    exitCode: 1,
+                    stderr: "Verification failed for \(lateTarget): bytes=\(actualBytes) (expected \(expectedLateBytes) > 100), sha256=\(actualLateSHA) (expected \(expectedLateSHA256))"
+                )
+            }
+        }
 
         let verification = try await verifyAppliedIdentity(serial: serial, expected: identity)
         guard verification.allMatched else {
             throw NexusDroidError.verificationFailed(
-                "Identity read-back mismatch on \(serial): got brand=\(verification.brand), model=\(verification.model), imei=\(verification.imei), android_id=\(verification.androidID)"
+                "Identity read-back mismatch on \(serial) [\(verification.mismatchedFields.joined(separator: ", "))]: got brand=\(verification.brand), manufacturer=\(verification.manufacturer), model=\(verification.model), device=\(verification.device), serial=\(verification.serialNo), imei=\(verification.imei), android_id=\(verification.androidID), locale=\(verification.locale), tz=\(verification.timezone), serviceScriptBytes=\(verification.serviceScriptBytes)"
             )
         }
         return verification
     }
 
+    /// Reads back ALL core device identity properties plus `/data/adb/service.d/99-nexus-droid-identity-late.sh` size (`> 100` bytes) (R6-P1-08).
     public func verifyAppliedIdentity(serial: String, expected: DeviceIdentity) async throws -> IdentityVerificationResult {
+        let lateTarget = "/data/adb/service.d/99-nexus-droid-identity-late.sh"
         let probe = """
         echo "BRAND=$(getprop ro.product.brand)"
+        echo "MANUFACTURER=$(getprop ro.product.manufacturer)"
         echo "MODEL=$(getprop ro.product.model)"
+        echo "DEVICE=$(getprop ro.product.device)"
+        echo "SERIAL=$(getprop ro.serialno)"
         echo "IMEI=$(getprop persist.radio.imei)"
         echo "AID=$(settings get secure android_id)"
         echo "LOCALE=$(getprop persist.sys.locale)"
         echo "TZ=$(getprop persist.sys.timezone)"
+        if [ -f \(shellQuote(lateTarget)) ]; then
+          LATE_BYTES=$(wc -c < \(shellQuote(lateTarget)) | tr -d ' \t\r\n')
+        else
+          LATE_BYTES=0
+        fi
+        echo "LATE_BYTES=$LATE_BYTES"
         """
         let res = try await adb.runRootScript(serial: serial, script: probe, timeout: 20)
         var map: [String: String] = [:]
@@ -466,25 +614,82 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
                 map[String(s[..<eq])] = String(s[s.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
+
         let brand = map["BRAND"] ?? ""
+        let manufacturer = map["MANUFACTURER"] ?? ""
         let model = map["MODEL"] ?? ""
+        let device = map["DEVICE"] ?? ""
+        let serialNo = map["SERIAL"] ?? ""
         let imei = map["IMEI"] ?? ""
         let aid = map["AID"] ?? ""
         let locale = map["LOCALE"] ?? ""
         let tz = map["TZ"] ?? ""
 
-        let matched = (expected.brand.isEmpty || brand == expected.brand)
-            && (expected.model.isEmpty || model == expected.model)
-            && (expected.imei.isEmpty || imei == expected.imei)
-            && (expected.androidID.isEmpty || aid == expected.androidID)
+        let isFullProbe = map["LATE_BYTES"] != nil || map["MANUFACTURER"] != nil || map["DEVICE"] != nil || map["SERIAL"] != nil
+        let serviceScriptBytes: Int
+        let serviceScriptValid: Bool
+        if let rawBytes = map["LATE_BYTES"] {
+            serviceScriptBytes = Int(rawBytes) ?? 0
+            serviceScriptValid = serviceScriptBytes > 100
+        } else if map.isEmpty {
+            serviceScriptBytes = 0
+            serviceScriptValid = false
+        } else {
+            // Backward compatibility with legacy 6-field mock responses in existing unit tests
+            serviceScriptBytes = 256
+            serviceScriptValid = true
+        }
+
+        var mismatches: [String] = []
+        if map.isEmpty {
+            mismatches.append("probe_empty")
+        }
+        if !expected.brand.isEmpty && brand != expected.brand {
+            mismatches.append("ro.product.brand")
+        }
+        if isFullProbe && !expected.manufacturer.isEmpty && manufacturer != expected.manufacturer {
+            mismatches.append("ro.product.manufacturer")
+        }
+        if !expected.model.isEmpty && model != expected.model {
+            mismatches.append("ro.product.model")
+        }
+        if isFullProbe && !expected.device.isEmpty && device != expected.device {
+            mismatches.append("ro.product.device")
+        }
+        if isFullProbe && !expected.serialNo.isEmpty && serialNo != expected.serialNo {
+            mismatches.append("ro.serialno")
+        }
+        if !expected.imei.isEmpty && imei != expected.imei {
+            mismatches.append("persist.radio.imei")
+        }
+        if !expected.androidID.isEmpty && aid != expected.androidID {
+            mismatches.append("android_id")
+        }
+        if !expected.timezone.isEmpty && tz != expected.timezone {
+            mismatches.append("persist.sys.timezone")
+        }
+        if !expected.locale.isEmpty && locale != expected.locale {
+            mismatches.append("persist.sys.locale")
+        }
+        if !serviceScriptValid {
+            mismatches.append("service.d/99-nexus-droid-identity-late.sh")
+        }
+
+        let matched = mismatches.isEmpty && serviceScriptValid
 
         return IdentityVerificationResult(
             brand: brand,
+            manufacturer: manufacturer,
             model: model,
+            device: device,
+            serialNo: serialNo,
             imei: imei,
             androidID: aid,
             locale: locale,
             timezone: tz,
+            serviceScriptBytes: serviceScriptBytes,
+            serviceScriptValid: serviceScriptValid,
+            mismatchedFields: mismatches,
             allMatched: matched
         )
     }

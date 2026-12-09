@@ -58,6 +58,8 @@ Environment:
   NEXUS_VERSION, NEXUS_BUILD    Version / build defaults.
   NEXUS_SIGNING_IDENTITY        Preferred codesigning identity (name or SHA-1).
   CODESIGN_IDENTITY             Fallback codesigning identity.
+  NEXUS_GIT_COMMIT, GITHUB_SHA  Exact build revision for exported trees without
+                                .git (CI fresh copies); recorded in PROVENANCE.json.
 EOF
 }
 
@@ -198,11 +200,60 @@ fi
 # Build provenance
 # ---------------------------------------------------------------------------
 
-GIT_COMMIT="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo uncommitted)"
-if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain 2>/dev/null || true)" ]]; then
-    GIT_DIRTY="true"
+# A real git worktree always wins: HEAD is the authoritative build revision and
+# dirtiness comes from `git status --porcelain`. Exported source trees (CI
+# `git archive` / tarball / fresh-copy builds) have no `.git`, so the caller
+# supplies the exact revision through NEXUS_GIT_COMMIT or GITHUB_SHA instead of
+# silently recording "uncommitted". Environment-supplied revisions are clean by
+# contract. "uncommitted" is only used when neither source exists.
+
+normalize_commit_revision() {
+    local raw="${1//[[:space:]]/}"
+    if [[ "${raw}" =~ ^[0-9A-Fa-f]{7,40}$ ]]; then
+        printf '%s' "${raw}"
+        return 0
+    fi
+    # Also accept an explicit ref/tag name so exported builds can record one.
+    if [[ "${raw}" =~ ^[A-Za-z0-9][A-Za-z0-9._/+:@-]*$ ]]; then
+        printf '%s' "${raw}"
+        return 0
+    fi
+    return 1
+}
+
+GIT_COMMIT=""
+GIT_DIRTY="false"
+PROVENANCE_COMMIT_SOURCE=""
+
+if [[ -e "${REPO_ROOT}/.git" ]] \
+    && REPO_HEAD="$(git -C "${REPO_ROOT}" rev-parse --verify HEAD 2>/dev/null)" \
+    && [[ "${REPO_HEAD}" =~ ^[0-9A-Fa-f]{7,40}$ ]]; then
+    GIT_COMMIT="${REPO_HEAD}"
+    PROVENANCE_COMMIT_SOURCE="git-worktree"
+    if [[ -n "$(git -C "${REPO_ROOT}" status --porcelain 2>/dev/null || true)" ]]; then
+        GIT_DIRTY="true"
+    else
+        GIT_DIRTY="false"
+    fi
 else
-    GIT_DIRTY="false"
+    ENV_COMMIT="${NEXUS_GIT_COMMIT:-${GITHUB_SHA:-}}"
+    if [[ -n "${ENV_COMMIT}" ]]; then
+        if ! GIT_COMMIT="$(normalize_commit_revision "${ENV_COMMIT}")"; then
+            echo "Error: NEXUS_GIT_COMMIT/GITHUB_SHA '${ENV_COMMIT}' is neither a 7-40 hex commit SHA nor a valid ref name." >&2
+            exit 2
+        fi
+        if [[ "${GIT_COMMIT}" == "uncommitted" ]]; then
+            echo "Error: NEXUS_GIT_COMMIT/GITHUB_SHA must identify a concrete revision, not 'uncommitted'." >&2
+            exit 2
+        fi
+        GIT_DIRTY="false"
+        PROVENANCE_COMMIT_SOURCE="environment"
+    else
+        GIT_COMMIT="uncommitted"
+        GIT_DIRTY="false"
+        PROVENANCE_COMMIT_SOURCE="none"
+        echo "Warning: ${REPO_ROOT} is not a git worktree and NEXUS_GIT_COMMIT/GITHUB_SHA is unset; PROVENANCE.json will record git_commit=\"uncommitted\"." >&2
+    fi
 fi
 BUILT_AT_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
@@ -227,6 +278,7 @@ render_provenance_json() {
     ND_ARCH="${ARCH}" \
     ND_SIGNING_IDENTITY="${SIGNING_IDENTITY}" \
     ND_HARDENED_RUNTIME="${HARDENED_RUNTIME}" \
+    ND_COMMIT_SOURCE="${PROVENANCE_COMMIT_SOURCE}" \
     ND_MAIN_REL="Contents/MacOS/${EXECUTABLE_NAME}" \
     ND_CLI_REL="Contents/Resources/bin/${CLI_EXECUTABLE_NAME}" \
     python3 - "${DIST_APP}" <<'PY'
@@ -256,6 +308,7 @@ document = {
     "build": os.environ["ND_BUILD"],
     "git_commit": os.environ["ND_GIT_COMMIT"],
     "git_dirty": os.environ["ND_GIT_DIRTY"] == "true",
+    "git_commit_source": os.environ["ND_COMMIT_SOURCE"],
     "built_at_utc": os.environ["ND_BUILT_AT"],
     "arch": os.environ["ND_ARCH"],
     "signing_identity": os.environ["ND_SIGNING_IDENTITY"],
@@ -357,6 +410,7 @@ cat > "${DIST_APP}/Contents/Info.plist" <<EOF
 EOF
 
 echo "    Signing identity: ${SIGNING_IDENTITY} (hardened runtime: ${HARDENED_RUNTIME})"
+echo "    Provenance commit: ${GIT_COMMIT} (source: ${PROVENANCE_COMMIT_SOURCE}, dirty: ${GIT_DIRTY})"
 
 echo "==> [4/8] Signing embedded CLI (identifier ${CLI_BUNDLE_ID})..."
 # shellcheck disable=SC2086  # RUNTIME_FLAGS intentionally word-splits.

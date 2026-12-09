@@ -438,7 +438,7 @@ final class DroidViewModel {
     }
 
     func batchStopAll() async {
-        let targets = runningInstances
+        let targets = runningInstances.filter { !$0.isProtected }
         guard !targets.isEmpty else {
             showToast(L10n.tr("当前没有运行中的实例", "No running instances to stop"), kind: .info)
             return
@@ -999,9 +999,8 @@ final class DroidViewModel {
     }
 
     func launchApp(for instance: AVDInstance, packageName: String) async {
-        guard let serial = instance.adbSerial else { return }
         let ok = await withBusy(avdName: instance.name, message: L10n.tr("正在启动 \(packageName)…", "Launching \(packageName)…")) {
-            try await service.adb.launchApp(serial: serial, package: packageName)
+            try await service.launchApp(avdName: instance.name, packageName: packageName)
             return true
         }
         if ok == true {
@@ -1010,9 +1009,8 @@ final class DroidViewModel {
     }
 
     func forceStopApp(for instance: AVDInstance, packageName: String) async {
-        guard let serial = instance.adbSerial else { return }
         let ok = await withBusy(avdName: instance.name, message: L10n.tr("正在强停 \(packageName)…", "Force stopping \(packageName)…")) {
-            try await service.adb.forceStopApp(serial: serial, package: packageName)
+            try await service.forceStopApp(avdName: instance.name, packageName: packageName)
             return true
         }
         if ok == true {
@@ -1021,9 +1019,8 @@ final class DroidViewModel {
     }
 
     func uninstallApp(for instance: AVDInstance, packageName: String) async {
-        guard let serial = instance.adbSerial else { return }
         let ok = await withBusy(avdName: instance.name, message: L10n.tr("正在卸载 \(packageName)…", "Uninstalling \(packageName)…")) {
-            try await service.adb.uninstallApp(serial: serial, package: packageName)
+            try await service.uninstallApp(avdName: instance.name, packageName: packageName)
             return true
         }
         if ok == true {

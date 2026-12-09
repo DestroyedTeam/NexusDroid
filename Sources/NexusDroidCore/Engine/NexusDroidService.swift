@@ -22,18 +22,30 @@ public struct EndToEndVerificationReport: Codable, Equatable, Sendable {
     public let clipboardPrivacyBlockedOK: Bool
     public let googleChecks: [GoogleAppCheckResult]
     public let hostTelemetry: HostProcessTelemetry?
+    public let grpcUptimeBeforeMs: Int64?
+    public let grpcUptimeAfterMs: Int64?
+    public let clipboardLongTextOK: Bool
+    public let clipboardReverseMacOK: Bool
+    public let vpnReconnectOK: Bool?
+    public let googleBlackBoxIncluded: Bool
 
     public var allPassed: Bool {
-        protectedBaselineOK
+        let googleOK = !googleBlackBoxIncluded || (!googleChecks.isEmpty && googleChecks.allSatisfy(\.uiVerified))
+        let reconnectOK = vpnReconnectOK ?? true
+        return protectedBaselineOK
             && ramCheckOK
+            && heartbeatOK
             && rootStatus.isRooted
-            && (identityVerification?.allMatched ?? true)
-            && (vpnLeakCheck?.tun0Up ?? false)
-            && (vpnLeakCheck?.ipv6Blocked ?? false)
+            && (identityVerification?.allMatched ?? false)
+            && (vpnLeakCheck?.allPassed ?? false)
             && countryMatchOK
             && clipboardChineseOK
             && clipboardEmptyOK
+            && clipboardLongTextOK
+            && clipboardReverseMacOK
             && clipboardPrivacyBlockedOK
+            && reconnectOK
+            && googleOK
     }
 }
 
@@ -51,6 +63,8 @@ public final class NexusDroidService: @unchecked Sendable {
     public let clash: ClashNetworkEngine
     public let clipboard: ClipboardSyncEngine
     public let windowTiler: WindowTiler
+    public private(set) var startupRecoveryReport: RollbackRecoveryReport?
+    public private(set) var startupRecoveryError: String?
 
     public init(
         paths: SDKPaths = SDKLocator.detect(),
@@ -67,18 +81,31 @@ public final class NexusDroidService: @unchecked Sendable {
         self.clash = ClashNetworkEngine(paths: paths, adb: self.adb, runner: runner)
         self.clipboard = ClipboardSyncEngine(adb: self.adb, runner: runner)
         self.windowTiler = WindowTiler()
+        self.startupRecoveryReport = nil
+        self.startupRecoveryError = nil
 
         // Automatic startup crash recovery for any open ramdisk patch journals (RELEASE-P1-02)
-        _ = try? self.rollbackJournal.recoverPendingJournals()
+        do {
+            self.startupRecoveryReport = try self.rollbackJournal.recoverPendingJournals()
+        } catch {
+            self.startupRecoveryError = SecretRedactor.redact(error.localizedDescription)
+        }
     }
 
     // MARK: - Unified Protection & Integrity Gates (F-P0-001 / RUNTIME-F-03)
 
     public func assertMutable(_ avdName: String) throws {
         try ProtectedAVDGuard.validateAVDName(avdName)
-        guard !metadataStore.isProtected(avdName) else {
+        guard !metadataStore.isProtected(avdName, avdHome: paths.avdHome) else {
             throw NexusDroidError.protectedAVD(avdName)
         }
+    }
+
+    public func assertJournalHealthy() throws {
+        if let startupRecoveryError {
+            throw NexusDroidError.commandFailed(command: "rollback recovery", exitCode: 1, stderr: startupRecoveryError)
+        }
+        try rollbackJournal.assertNoUnresolvedFailures()
     }
 
     public func setProtection(avdName: String, protected isProtected: Bool) throws {
@@ -86,10 +113,45 @@ public final class NexusDroidService: @unchecked Sendable {
     }
 
     private func withProtectedBaselineGate<T>(_ body: () async throws -> T) async throws -> T {
-        let baseline = ProtectedAVDGuard.captureProtectedBaseline(paths: paths)
-        let result = try await body()
-        try ProtectedAVDGuard.verifyProtectedBaseline(baseline)
-        return result
+        let baseline = ProtectedAVDGuard.captureProtectedBaseline(
+            paths: paths,
+            protectedNames: metadataStore.allProtectedAVDNames(in: paths.avdHome)
+        )
+        do {
+            let result = try await body()
+            try ProtectedAVDGuard.verifyProtectedBaseline(baseline)
+            return result
+        } catch let operationError {
+            do {
+                try ProtectedAVDGuard.verifyProtectedBaseline(baseline)
+            } catch let baselineError {
+                throw NexusDroidError.verificationFailed(
+                    "Protected baseline verification failed after operation error: \(baselineError.localizedDescription); original error: \(operationError.localizedDescription)"
+                )
+            }
+            throw operationError
+        }
+    }
+
+    private func withProtectedBaselineGateSync<T>(_ body: () throws -> T) throws -> T {
+        let baseline = ProtectedAVDGuard.captureProtectedBaseline(
+            paths: paths,
+            protectedNames: metadataStore.allProtectedAVDNames(in: paths.avdHome)
+        )
+        do {
+            let result = try body()
+            try ProtectedAVDGuard.verifyProtectedBaseline(baseline)
+            return result
+        } catch let operationError {
+            do {
+                try ProtectedAVDGuard.verifyProtectedBaseline(baseline)
+            } catch let baselineError {
+                throw NexusDroidError.verificationFailed(
+                    "Protected baseline verification failed after operation error: \(baselineError.localizedDescription); original error: \(operationError.localizedDescription)"
+                )
+            }
+            throw operationError
+        }
     }
 
     // MARK: - Doctor, Recovery & Discovery
@@ -107,7 +169,11 @@ public final class NexusDroidService: @unchecked Sendable {
     }
 
     public func installSystemImage(packageID: String) async throws {
-        try await avdManager.installSystemImage(packageID: packageID)
+        try assertJournalHealthy()
+        try await withProtectedBaselineGate {
+            try await avdManager.installSystemImage(packageID: packageID)
+            try self.rollbackJournal.assertNoUnresolvedFailures()
+        }
     }
 
     // MARK: - AVD Lifecycle & Pipeline
@@ -117,6 +183,7 @@ public final class NexusDroidService: @unchecked Sendable {
     }
 
     public func createInstance(_ request: AVDCreationRequest) async throws -> AVDInstance {
+        try assertJournalHealthy()
         try assertMutable(request.name)
         return try await withProtectedBaselineGate {
             try await avdManager.createInstance(request: request)
@@ -134,10 +201,11 @@ public final class NexusDroidService: @unchecked Sendable {
     }
 
     public func updateHardware(avdName: String, hardware: HardwareSpec) throws {
+        try assertJournalHealthy()
         try assertMutable(avdName)
-        let baseline = ProtectedAVDGuard.captureProtectedBaseline(paths: paths)
-        try avdManager.updateHardware(avdName: avdName, hardware: hardware)
-        try ProtectedAVDGuard.verifyProtectedBaseline(baseline)
+        try withProtectedBaselineGateSync {
+            try avdManager.updateHardware(avdName: avdName, hardware: hardware)
+        }
     }
 
     public func saveMetadata(_ metadata: InstanceMetadata) throws {
@@ -153,22 +221,30 @@ public final class NexusDroidService: @unchecked Sendable {
         waitForBoot: Bool = true,
         useIsolatedRamdisk: Bool = true
     ) async throws -> AVDInstance {
-        try ProtectedAVDGuard.validateAVDName(avdName)
-        return try await avdManager.startInstance(
-            avdName: avdName,
-            coldBoot: coldBoot,
-            headless: headless,
-            httpProxy: httpProxy,
-            waitForBoot: waitForBoot,
-            useIsolatedRamdisk: useIsolatedRamdisk
-        )
+        try assertJournalHealthy()
+        try assertMutable(avdName)
+        return try await withProtectedBaselineGate {
+            try await avdManager.startInstance(
+                avdName: avdName,
+                coldBoot: coldBoot,
+                headless: headless,
+                httpProxy: httpProxy,
+                waitForBoot: waitForBoot,
+                useIsolatedRamdisk: useIsolatedRamdisk
+            )
+        }
     }
 
     public func stopInstance(avdName: String) async throws {
-        try await avdManager.stopInstance(avdName: avdName)
+        try assertJournalHealthy()
+        try assertMutable(avdName)
+        try await withProtectedBaselineGate {
+            try await avdManager.stopInstance(avdName: avdName)
+        }
     }
 
     public func deleteInstance(avdName: String) async throws {
+        try assertJournalHealthy()
         try assertMutable(avdName)
         try await withProtectedBaselineGate {
             try await avdManager.deleteInstance(avdName: avdName)
@@ -176,7 +252,8 @@ public final class NexusDroidService: @unchecked Sendable {
     }
 
     public func cloneInstance(sourceName: String, newName: String) async throws -> AVDInstance {
-        try ProtectedAVDGuard.validateAVDName(sourceName)
+        try assertJournalHealthy()
+        try assertMutable(sourceName)
         try assertMutable(newName)
         return try await withProtectedBaselineGate {
             try await avdManager.cloneInstance(sourceName: sourceName, newName: newName)
@@ -260,6 +337,7 @@ public final class NexusDroidService: @unchecked Sendable {
 
     @discardableResult
     public func rootInstance(avdName: String, serial: String? = nil, hardware: HardwareSpec) async throws -> URL {
+        try assertJournalHealthy()
         try assertMutable(avdName)
         let verified = try await verifiedSerial(for: avdName, expectedSerial: serial)
         return try await withProtectedBaselineGate {
@@ -381,6 +459,38 @@ public final class NexusDroidService: @unchecked Sendable {
         try await adb.setGPS(serial: serial, latitude: latitude, longitude: longitude, altitude: altitude)
     }
 
+    public func launchApp(avdName: String, packageName: String) async throws {
+        try assertMutable(avdName)
+        let serial = try await runningSerial(for: avdName)
+        try await withProtectedBaselineGate {
+            try await adb.launchApp(serial: serial, package: packageName)
+        }
+    }
+
+    public func forceStopApp(avdName: String, packageName: String) async throws {
+        try assertMutable(avdName)
+        let serial = try await runningSerial(for: avdName)
+        try await withProtectedBaselineGate {
+            try await adb.forceStopApp(serial: serial, package: packageName)
+        }
+    }
+
+    public func uninstallApp(avdName: String, packageName: String) async throws {
+        try assertMutable(avdName)
+        let serial = try await runningSerial(for: avdName)
+        try await withProtectedBaselineGate {
+            try await adb.uninstallApp(serial: serial, package: packageName)
+        }
+    }
+
+    public func testVPNReconnect(avdName: String) async throws -> Bool {
+        try assertMutable(avdName)
+        let serial = try await runningSerial(for: avdName)
+        return try await withProtectedBaselineGate {
+            try await clash.testVPNReconnect(serial: serial)
+        }
+    }
+
     public func setNetworkProfile(avdName: String, profile: NetworkThrottleProfile) async throws {
         try assertMutable(avdName)
         let serial = try await runningSerial(for: avdName)
@@ -439,10 +549,14 @@ public final class NexusDroidService: @unchecked Sendable {
         expectedCountry: String? = nil,
         coldRebootFirst: Bool = false,
         includeGoogleBlackBox: Bool = true,
-        screenshotDir: URL? = nil
+        screenshotDir: URL? = nil,
+        testReconnect: Bool = false
     ) async throws -> EndToEndVerificationReport {
         try assertMutable(avdName)
-        let baseline = ProtectedAVDGuard.captureProtectedBaseline(paths: paths)
+        let baseline = ProtectedAVDGuard.captureProtectedBaseline(
+            paths: paths,
+            protectedNames: metadataStore.allProtectedAVDNames(in: paths.avdHome)
+        )
 
         if coldRebootFirst {
             try? await stopInstance(avdName: avdName)
@@ -461,12 +575,27 @@ public final class NexusDroidService: @unchecked Sendable {
         let ramOK = (guestMem ?? 0) >= Int(Double(inst.hardware.ramMB) * 0.85)
 
         // 2. gRPC heartbeat monotonic check
-        let hbBefore = await avdManager.checkGRPCHeartbeat(serial: serial)?.heartbeat
-        try? await Task.sleep(for: .seconds(2))
-        let hbAfter = await avdManager.checkGRPCHeartbeat(serial: serial)?.heartbeat
+        let grpcBefore = await avdManager.checkGRPCHeartbeat(serial: serial)
+        var grpcAfter: EmulatorGRPCStatus?
+        for _ in 0..<8 {
+            try await Task.sleep(for: .seconds(1))
+            grpcAfter = await avdManager.checkGRPCHeartbeat(serial: serial)
+            if let before = grpcBefore, let after = grpcAfter,
+               before.heartbeat > 0, after.heartbeat > 0,
+               before.uptimeMs > 0, after.uptimeMs > 0,
+               after.heartbeat > before.heartbeat || after.uptimeMs > before.uptimeMs {
+                break
+            }
+        }
+        let hbBefore = grpcBefore?.heartbeat
+        let hbAfter = grpcAfter?.heartbeat
+        let uptimeBefore = grpcBefore?.uptimeMs
+        let uptimeAfter = grpcAfter?.uptimeMs
         let hbOK: Bool = {
-            if let a = hbBefore, let b = hbAfter { return b >= a && b > 0 }
-            return false
+            guard let before = grpcBefore, let after = grpcAfter,
+                  before.heartbeat > 0, after.heartbeat > 0,
+                  before.uptimeMs > 0, after.uptimeMs > 0 else { return false }
+            return after.heartbeat > before.heartbeat || after.uptimeMs > before.uptimeMs
         }()
 
         // 3. Root status
@@ -481,9 +610,18 @@ public final class NexusDroidService: @unchecked Sendable {
             resolvedIdentityVerify = try? await deviceIdentity.verifyAppliedIdentity(serial: serial, expected: expectedID)
         }
 
-        // 5. VPN leak guard & live egress IP/country/ASN
+        // 5. VPN leak guard & live egress IP/country/ASN (retry briefly after cold boot while residential relay handshakes)
         let leakCheck = try? await adb.verifyVPNLeakGuard(serial: serial)
-        let egress = try? await adb.checkEgressIP(serial: serial)
+        var egress: EgressStatus? = nil
+        for attempt in 0..<3 {
+            if let probed = try? await adb.checkEgressIP(serial: serial), !probed.ip.isEmpty {
+                egress = probed
+                break
+            }
+            if attempt < 2 {
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
         let targetCountry = expectedCountry?.uppercased() ?? inst.metadata.boundCityPreset?.expectedCountryCode
         let countryOK: Bool = {
             guard let egress else { return false }
@@ -491,20 +629,24 @@ public final class NexusDroidService: @unchecked Sendable {
             return egress.country.uppercased() == targetCountry
         }()
 
-        // 6. Bidirectional gRPC clipboard: Chinese UTF-8 + Empty string + Privacy filter check
-        let cnSample = "你好 Nexus Droid 验收测试 🇰🇷🇬🇧 — 123!"
-        try await pushClipboard(avdName: avdName, text: cnSample)
-        let pulledCN = try await pullClipboard(avdName: avdName)
-        let cnOK = (pulledCN == cnSample)
+        // 6. Bidirectional clipboard: Chinese UTF-8, empty, 64 KB, reverse NSPasteboard, and privacy filter.
+        let clipboardVerification = try await clipboard.verifyBidirectionalClipboard(serial: serial)
+        let cnOK = clipboardVerification.chineseUTF8OK
+        let emptyOK = clipboardVerification.emptyStringOK
+        let longTextOK = clipboardVerification.longText64KBOK
+        let reverseMacOK = clipboardVerification.androidToMacReverseOK
+        let privacyBlockedOK = clipboardVerification.privacyFilterOK
 
-        try await pushClipboard(avdName: avdName, text: "")
-        let pulledEmpty = try await pullClipboard(avdName: avdName)
-        let emptyOK = (pulledEmpty == "")
-
-        let privacyBlockedOK = !ClipboardPrivacyFilter.isAllowed(
-            types: ["org.nspasteboard.ConcealedType", "public.utf8-plain-text"],
-            text: "secret-otp"
-        ) && !ClipboardPrivacyFilter.isAndroidOriginTextAllowed("-----BEGIN PRIVATE KEY-----\nabc")
+        let vpnReconnectOK: Bool?
+        if testReconnect {
+            do {
+                vpnReconnectOK = try await clash.testVPNReconnect(serial: serial)
+            } catch {
+                vpnReconnectOK = false
+            }
+        } else {
+            vpnReconnectOK = nil
+        }
 
         // 7. Real Google Play / Gmail / YouTube / Google Sign-In black-box UI checks
         let googleChecks: [GoogleAppCheckResult]
@@ -543,7 +685,13 @@ public final class NexusDroidService: @unchecked Sendable {
             clipboardEmptyOK: emptyOK,
             clipboardPrivacyBlockedOK: privacyBlockedOK,
             googleChecks: googleChecks,
-            hostTelemetry: inst.telemetry
+            hostTelemetry: inst.telemetry,
+            grpcUptimeBeforeMs: uptimeBefore,
+            grpcUptimeAfterMs: uptimeAfter,
+            clipboardLongTextOK: longTextOK,
+            clipboardReverseMacOK: reverseMacOK,
+            vpnReconnectOK: vpnReconnectOK,
+            googleBlackBoxIncluded: includeGoogleBlackBox
         )
     }
 }

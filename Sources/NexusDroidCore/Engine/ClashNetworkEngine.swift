@@ -140,20 +140,142 @@ public final class ClashNetworkEngine: @unchecked Sendable {
         }
     }
 
-    /// Enforces mandatory Clash security & anti-leak invariants on BOTH generated and prebuilt configs (RUNTIME-F-10 / Red Line #4).
-    public static func validateFixedIPConfigYAML(_ yaml: String) throws {
-        let lower = yaml.lowercased()
-        guard lower.contains("ipv6: false") else {
+    /// Enforces mandatory Clash security & anti-leak invariants on BOTH generated and prebuilt configs (RUNTIME-F-10 / R6-P1-03 / Red Line #4).
+    /// Strips full-line and inline YAML comments outside quotes before inspecting top-level keys, `dns:`, `proxies:`, and `rules:`.
+    public static func validateFixedIPConfigYAML(_ yaml: String, expectedBoundNode: String? = nil) throws {
+        var topLevelScalars: [String: String] = [:]
+        var seenTopLevelKeys = Set<String>()
+        let uniqueGuardedTopKeys: Set<String> = ["mode", "allow-lan", "ipv6", "dns", "proxies", "rules"]
+
+        var currentSection: String?
+        var dnsSubKey: String?
+        var dnsSubKeyIndent = 0
+        var dnsEnableValue: String?
+        var dnsEnhancedMode: String?
+        var seenDNSEnhancedMode = false
+        var proxyServerNameservers: [String] = []
+        var activeRules: [String] = []
+
+        for rawLine in yaml.components(separatedBy: .newlines) {
+            let stripped = stripComment(rawLine)
+            let trimmed = stripped.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed == "---" || trimmed == "..." {
+                continue
+            }
+
+            let indent = stripped.prefix { $0 == " " || $0 == "\t" }.count
+            if indent == 0 && !trimmed.hasPrefix("-") {
+                guard let (key, rawVal) = splitYAMLKeyValue(trimmed) else { continue }
+                let normKey = key.lowercased()
+                if uniqueGuardedTopKeys.contains(normKey) {
+                    if seenTopLevelKeys.contains(normKey) {
+                        throw NexusDroidError.invalidConfig("Duplicate top-level key '\(normKey)' in Clash config")
+                    }
+                    seenTopLevelKeys.insert(normKey)
+                }
+                currentSection = normKey
+                dnsSubKey = nil
+                dnsSubKeyIndent = 0
+                if !rawVal.isEmpty {
+                    topLevelScalars[normKey] = unquote(rawVal)
+                    if normKey == "rules", rawVal.hasPrefix("[") {
+                        activeRules.append(contentsOf: parseInlineList(rawVal))
+                    }
+                }
+                continue
+            }
+
+            switch currentSection {
+            case "dns":
+                if trimmed.hasPrefix("-") {
+                    if dnsSubKey == "proxy-server-nameserver", indent > dnsSubKeyIndent {
+                        let item = unquote(trimmed.dropFirst().trimmingCharacters(in: .whitespaces))
+                        if !item.isEmpty { proxyServerNameservers.append(item) }
+                    }
+                } else if let (subKeyRaw, subValRaw) = splitYAMLKeyValue(trimmed) {
+                    let subKey = subKeyRaw.lowercased()
+                    if dnsSubKey != nil && indent <= dnsSubKeyIndent {
+                        dnsSubKey = nil
+                    }
+                    if subKey == "enable" {
+                        dnsEnableValue = unquote(subValRaw).lowercased()
+                    } else if subKey == "enhanced-mode" {
+                        if seenDNSEnhancedMode {
+                            throw NexusDroidError.invalidConfig("Duplicate dns.enhanced-mode key in Clash config")
+                        }
+                        seenDNSEnhancedMode = true
+                        dnsEnhancedMode = unquote(subValRaw).lowercased()
+                    } else if subKey == "proxy-server-nameserver" {
+                        dnsSubKey = "proxy-server-nameserver"
+                        dnsSubKeyIndent = indent
+                        if !subValRaw.isEmpty {
+                            if subValRaw.hasPrefix("[") {
+                                proxyServerNameservers.append(contentsOf: parseInlineList(subValRaw))
+                            } else {
+                                proxyServerNameservers.append(unquote(subValRaw))
+                            }
+                        }
+                    } else if dnsSubKey == nil || indent <= dnsSubKeyIndent {
+                        dnsSubKey = subKey
+                        dnsSubKeyIndent = indent
+                    }
+                }
+
+            case "rules":
+                if trimmed.hasPrefix("-") {
+                    let item = unquote(trimmed.dropFirst().trimmingCharacters(in: .whitespaces))
+                    if !item.isEmpty { activeRules.append(item) }
+                }
+
+            default:
+                break
+            }
+        }
+
+        guard topLevelScalars["ipv6"]?.lowercased() == "false" else {
             throw NexusDroidError.invalidConfig("Clash config must explicitly disable IPv6 (`ipv6: false`) to prevent IPv6 bypass leaks")
         }
-        guard lower.contains("allow-lan: false") else {
+        guard topLevelScalars["allow-lan"]?.lowercased() == "false" else {
             throw NexusDroidError.invalidConfig("Clash config must set `allow-lan: false` (SB-02)")
         }
-        guard yaml.contains("https://223.5.5.5/dns-query") || yaml.contains("https://1.12.12.12/dns-query") else {
+        guard topLevelScalars["mode"]?.lowercased() == "global" else {
+            throw NexusDroidError.invalidConfig("Clash fixed-IP config must set `mode: global`")
+        }
+        guard seenTopLevelKeys.contains("dns"), dnsEnableValue != "false" else {
+            throw NexusDroidError.invalidConfig("Clash config must define an active `dns:` section")
+        }
+        if dnsEnhancedMode == "fake-ip" {
+            throw NexusDroidError.invalidConfig("Clash config `dns.enhanced-mode` must NOT be `fake-ip`")
+        }
+        guard proxyServerNameservers.contains(where: {
+            $0 == "https://223.5.5.5/dns-query" || $0 == "https://1.12.12.12/dns-query"
+        }) else {
             throw NexusDroidError.invalidConfig("Clash config must use IP-based DoH in `proxy-server-nameserver` to bypass host Clash Party fake-IP DNS hijacking")
         }
-        guard lower.contains("mode: global") else {
-            throw NexusDroidError.invalidConfig("Clash fixed-IP config must set `mode: global`")
+
+        guard seenTopLevelKeys.contains("rules") else {
+            throw NexusDroidError.invalidConfig("Clash config must define a top-level `rules:` section with `MATCH,GLOBAL`")
+        }
+        let normalizedMatchTargets: [String] = activeRules.compactMap { rule in
+            let parts = rule.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count >= 2, parts[0].uppercased() == "MATCH" else { return nil }
+            return parts[1]
+        }
+        guard let firstMatchTarget = normalizedMatchTargets.first, firstMatchTarget == "GLOBAL" else {
+            throw NexusDroidError.invalidConfig("Clash config `rules:` must contain active non-comment `MATCH,GLOBAL` as its catch-all rule")
+        }
+
+        guard seenTopLevelKeys.contains("proxies") else {
+            throw NexusDroidError.invalidConfig("Clash config must define a top-level `proxies:` section")
+        }
+        let parsedProxies = try Self.parseHostClashProxies(text: yaml)
+        guard !parsedProxies.isEmpty else {
+            throw NexusDroidError.invalidConfig("Clash config `proxies:` section contains no valid non-comment proxy definitions")
+        }
+        if let expected = expectedBoundNode?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+            guard parsedProxies.contains(where: { $0.name == expected }) else {
+                throw NexusDroidError.proxyNodeNotFound(expected)
+            }
         }
     }
 
@@ -193,14 +315,7 @@ public final class ClashNetworkEngine: @unchecked Sendable {
             "dns:",
             "  enable: true",
             "  listen: 0.0.0.0:1053",
-            "  enhanced-mode: fake-ip",
-            "  fake-ip-range: 198.18.0.1/16",
-            "  fake-ip-filter:",
-            "    - '*.lan'",
-            "    - '*.local'",
-            "    - 'time.*.com'",
-            "    - 'ntp.*.com'",
-            "    - 'localhost.ptlogin2.qq.com'",
+            "  enhanced-mode: redir-host",
             "  default-nameserver:",
             "    - 223.5.5.5",
             "    - 119.29.29.29",
@@ -243,7 +358,7 @@ public final class ClashNetworkEngine: @unchecked Sendable {
         output.append("rules:")
         output.append("  - MATCH,GLOBAL")
         let yaml = output.joined(separator: "\n") + "\n"
-        try Self.validateFixedIPConfigYAML(yaml)
+        try Self.validateFixedIPConfigYAML(yaml, expectedBoundNode: boundNodeName)
         return yaml
     }
 
@@ -280,16 +395,21 @@ public final class ClashNetworkEngine: @unchecked Sendable {
             try await Task.sleep(for: .seconds(3))
         }
 
-        // 0700 private host temp dir + always-run device cleanup (F-P1-005 / SB-01)
+        // 0700 private host temp dir + fail-closed permission & cleanup handling (F-P1-005 / R6-P2-02)
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nexus-cmfa-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDir.path)
+        defer {
+            if FileManager.default.fileExists(atPath: tempDir.path) {
+                try? FileManager.default.removeItem(at: tempDir)
+            }
+        }
 
         let configURL = tempDir.appendingPathComponent("config.yaml")
         let yamlText: String
         if let prebuiltConfigURL {
             yamlText = String(decoding: try Data(contentsOf: prebuiltConfigURL), as: UTF8.self)
-            try Self.validateFixedIPConfigYAML(yamlText)
+            try Self.validateFixedIPConfigYAML(yamlText, expectedBoundNode: boundNodeName)
         } else {
             let discovered = try discoverAllClashProxies()
             yamlText = try generateFixedIPConfigYAML(
@@ -299,12 +419,12 @@ public final class ClashNetworkEngine: @unchecked Sendable {
             )
         }
         try Data(yamlText.utf8).write(to: configURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
 
         try await adb.forceStopApp(serial: serial, package: package)
 
         let remoteStageDir = "/data/local/tmp/nexus_cmfa_\(UUID().uuidString.prefix(8))"
-        // Ensure device staging directory is ALWAYS cleaned up even if an intermediate push/pull throws!
+        // Ensure device staging directory is ALWAYS cleaned up fail-closed even if an intermediate push/pull throws!
         do {
             let stageScript = """
             set -e
@@ -316,17 +436,27 @@ public final class ClashNetworkEngine: @unchecked Sendable {
                 cp "/data/data/\(package)/databases/$f" "\(remoteStageDir)/$f"
                 chown shell:shell "\(remoteStageDir)/$f"
                 chmod 600 "\(remoteStageDir)/$f"
+                echo "STAGED_FILE=$f"
               fi
             done
             """
-            _ = try await adb.runRootScript(serial: serial, script: stageScript, timeout: 30)
+            let stageRes = try await adb.runRootScript(serial: serial, script: stageScript, timeout: 30)
+            let stagedFiles = stageRes.stdout
+                .split(whereSeparator: \.isNewline)
+                .compactMap { line -> String? in
+                    let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard trimmed.hasPrefix("STAGED_FILE=") else { return nil }
+                    return String(trimmed.dropFirst("STAGED_FILE=".count))
+                }
 
-            for suffix in ["", "-wal", "-shm"] {
-                try? await adb.pullFile(
+            for stagedName in stagedFiles {
+                let localPulled = tempDir.appendingPathComponent(stagedName)
+                try await adb.pullFile(
                     serial: serial,
-                    remotePath: "\(remoteStageDir)/profiles\(suffix)",
-                    localURL: tempDir.appendingPathComponent("profiles\(suffix)")
+                    remotePath: "\(remoteStageDir)/\(stagedName)",
+                    localURL: localPulled
                 )
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: localPulled.path)
             }
 
             let dbURL = tempDir.appendingPathComponent("profiles")
@@ -376,9 +506,13 @@ public final class ClashNetworkEngine: @unchecked Sendable {
             settings put secure always_on_vpn_lockdown \(lockdownVal)
             """
             _ = try await adb.runRootScript(serial: serial, script: installScript, timeout: 60)
-        } catch {
-            _ = try? await adb.runRootScript(serial: serial, script: "rm -rf \(remoteStageDir)", timeout: 10)
-            throw error
+        } catch let primaryError {
+            do {
+                _ = try await adb.runRootScript(serial: serial, script: "rm -rf \(remoteStageDir)", timeout: 10)
+            } catch {
+                // Preserve primary provisioning failure while ensuring cleanup was attempted via root
+            }
+            throw primaryError
         }
 
         _ = try? await adb.runADB([
@@ -437,6 +571,15 @@ public final class ClashNetworkEngine: @unchecked Sendable {
         _ = try await adb.runADB(["-s", serial, "shell", "settings", "delete", "global", "http_proxy"])
     }
 
+    /// Toggles Clash Meta VPN on-device and verifies `tun0` UP + leak guard + live egress recovery within 25s (R6-P1-07).
+    public func testVPNReconnect(
+        serial: String,
+        clashPackage: String = "com.github.metacubex.clash.meta",
+        timeout: TimeInterval = 25
+    ) async throws -> Bool {
+        try await adb.testVPNReconnect(serial: serial, clashPackage: clashPackage, timeout: timeout)
+    }
+
     public func installSystemCACert(serial: String, certURL: URL, apiLevel: Int) async throws -> String {
         let certData = try Data(contentsOf: certURL)
         var pemData = certData
@@ -477,10 +620,16 @@ public final class ClashNetworkEngine: @unchecked Sendable {
 
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nexus-ca-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempDir.path)
+        defer {
+            if FileManager.default.fileExists(atPath: tempDir.path) {
+                try? FileManager.default.removeItem(at: tempDir)
+            }
+        }
 
         let certFile = tempDir.appendingPathComponent("\(hash).0")
         try pemData.write(to: certFile, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: certFile.path)
         try await adb.pushFile(serial: serial, localURL: certFile, remotePath: "/data/local/tmp/\(hash).0")
 
         var script = """
@@ -744,9 +893,19 @@ private func unquote<S: StringProtocol>(_ value: S) -> String {
 
 private func stripComment(_ line: String) -> String {
     var quote: Character?
+    var escaped = false
     for (index, char) in line.enumerated() {
+        if escaped {
+            escaped = false
+            continue
+        }
+        if char == "\\" && quote == "\"" {
+            escaped = true
+            continue
+        }
         if char == "\"" || char == "'" {
             if quote == nil { quote = char } else if quote == char { quote = nil }
+            continue
         }
         if char == "#" && quote == nil {
             let prefix = line.prefix(index)

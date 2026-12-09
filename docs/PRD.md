@@ -208,20 +208,27 @@
 
 ### FR-09：Companion CLI (`nexus-droid`) 与 MCP Server 严格对等 (`P0` 核心 CLI / `P1` 全命令 + MCP)
 - CLI 二进制内嵌于 `/Applications/Nexus Droid.app/Contents/Resources/bin/nexus-droid`，安装脚本自动原子化软链至 `~/.local/bin/nexus-droid`。
-- **统一子命令矩阵**（全部支持 `--json` 机器可读输出与规范退出码）：
+- **统一子命令矩阵**（全局 `--json` 机器可读输出与规范退出码；与 `Sources/NexusDroidCLI/main.swift` 的 `printHelp()` 逐项一致）：
   - `nexus-droid doctor`：SDK/JBR/HVF/镜像与存量保护状态自检
-  - `nexus-droid list` / `status <name>`：列出实例、运行态、端口、RSS、出口 IP 与保护状态
-  - `nexus-droid create <name> --preset <lightweight-google|capture|minimal|custom> [...]`
-  - `nexus-droid start <name> [--cold] [--headless] [--no-snapshot-save]` / `stop <name>` / `kill <name>`
-  - `nexus-droid root <name> [--magisk <apk>] [--enable-zygisk]`
-  - `nexus-droid spoof <name> [--template <id> | --from-mumu <json> --vm <key> | --random-imei]`
-  - `nexus-droid vpn bind <name> --node "<node-name>" [--clash-config <path>] [--lockdown] [--align-geo]` / `vpn verify <name>`
-  - `nexus-droid capture enable <name> --proxy 10.0.2.2:<port> [--cert <pem>]` / `capture disable <name>`
-  - `nexus-droid clipboard push <name> <text>` / `clipboard pull <name>` / `clipboard sync <name>`
-  - `nexus-droid gps set <name> --lat <lat> --lon <lon>` / `--city <seoul|bristol|austin>`
-  - `nexus-droid install <name> <apk|xapk>` / `exec <name> [--root] -- <cmd...>` / `screenshot <name> -o <png>`
-  - `nexus-droid snapshot <list|save|load|delete> <name> [snap]` / `tile [--layout side-by-side|grid]`
-  - `nexus-droid mcp`：标准 stdio JSON-RPC 2.0 MCP Server（协议版本 `2024-11-05`），暴露设备查询、启停、装包、截图、剪贴板、GPS、出口核验与受控命令执行工具，并通过 `DistributedNotificationCenter` 实时同步状态至正在运行的 GUI。
+  - `nexus-droid list`：列出 AVD 实例与运行态
+  - `nexus-droid create <name> [--preset lightweight-google|packet-capture|minimal-automation|custom] [--api <n>] [--cpu <n>] [--ram <MB>] [--width <px>] [--height <px>] [--dpi <n>] [--device-preset <id>] [--import-mumu <vmKey>] [--proxy-node <name>] [--city <name>] [--provision] [--prebuilt-clash <path>] [--no-root] [--rollback-on-failure]`
+  - `nexus-droid start <name> [--cold] [--headless] [--proxy <host:port>] [--no-wait] [--no-isolated-ramdisk]` / `stop <name>` / `stop-all`
+  - `nexus-droid clone <src> <dst>`
+  - `nexus-droid delete <name> --confirm-dangerous`（`--yes` 为别名；受保护 AVD 始终拒绝）
+  - `nexus-droid identity presets [--brand <brand>] [--region <region>] [--search <query>]` / `identity show <name>` / `identity generate-imei [--tac <prefix>]` / `identity import-mumu [--file <path>]` / `identity apply <name> [--preset <id>] [--import-mumu <vmKey>] [--imei <imei>]`
+  - `nexus-droid root <name> --confirm-dangerous [--grant-shell] [--zygisk <on|off>] [--install-module <zip>] [--install-frida <bin>]` / `root <name> --inspect`（只读检查无需确认）
+  - `nexus-droid proxy nodes [--residential-only]` / `proxy bind <name> --node <nodeName> [--fallback <nodeName>] [--prebuilt <yamlPath>] [--lockdown] [--align-gps]` / `proxy verify-egress <name>` / `proxy capture-on <name> [--host <ip>] [--port <n>]` / `proxy capture-off <name>` / `proxy install-ca <name> --cert <path> [--api <n>] --confirm-dangerous`
+  - `nexus-droid clipboard push <name> <text|->`（`-` 从 stdin 读取）/ `clipboard pull <name>`
+  - `nexus-droid gps set <name> (--city <seoul|bristol|austin|tokyo|singapore|london|newYork> | --lat <lat> --lon <lon>)`
+  - `nexus-droid network set <name> <full|lte|hsdpa|umts|edge|gprs>`
+  - `nexus-droid snapshot list <name>` / `snapshot save <name> <tag>` / `snapshot load <name> <tag>` / `snapshot delete <name> <tag>`
+  - `nexus-droid apk install <name> <path...>` / `apk list <name>`
+  - `nexus-droid screenshot <name> -o <out.png>`
+  - `nexus-droid logcat <name> [--lines <n>] [--filter <tag>]`
+  - `nexus-droid tile [--columns <n>]`
+  - `nexus-droid protect lock|unlock <name> [--confirm-dangerous]`（`unlock` 必须显式确认）
+  - `nexus-droid verify <name> [--expected-country KR|GB] [--cold-reboot] [--no-google] [--screenshots-dir <path>]`
+  - `nexus-droid mcp`：标准 stdio JSON-RPC 2.0 MCP Server（`protocolVersion: 2024-11-05`），暴露设备查询、启停、装包、截图、剪贴板、GPS、出口核验与受控命令执行工具，并通过 `DistributedNotificationCenter` 实时同步状态至正在运行的 GUI。
 
 ### FR-10：首个真实 Dogfooding 里程碑（M1 验收门禁）(`P0`)
 必须使用 **`Nexus Droid` 自身**（GUI + CLI 闭环，严禁手工绕过）在本机完成以下两台轻量 Android 13 家宽实例的端到端创建、装配与实机核验：
@@ -317,7 +324,7 @@ Nexus Droid 完整继承 [`nexus-menu-bar`](file:///Users/vincentadamnemessis/.t
 | **Phase 0：工程骨架与 SDK 基座** | 搭建 Swift 6 SPM 多模块骨架、SDK 发现与安全读写引擎 | `Package.swift`（`Core`/`SDK`/`Transport`/`Provisioning`/`Clipboard`/`App`/`CLI`）、`SDKLocator`、`ConfigINIParser`（强约束整数 `hw.ramSize`）、`PortAllocator`、外部 AVD 保护锁、`nexus-droid doctor`/`list`、基础单测与 `.gitignore` 密钥防线 | `swift build` / `swift test` 全绿；`doctor` 精准识别本机 SDK/JBR/镜像；验证 `Pixel_9_API_36_Daily` 锁定只读；静态扫描确认零硬编码凭据 |
 | **Phase 1：MVP 与首轮真实 Dogfooding** | 完成核心闭环并**用 Nexus Droid 亲手装配双开 Android 13 家宽机** | 场景化创建向导（轻量谷歌预设）、非污染 `-ramdisk` 隔离 `rootAVD` + 自动 Shell `su`、真实机型库 + Luhn IMEI + MuMu JSON 导入 + `resetprop` 改机、Clash Party 解析（含递归 `dialer-proxy`）+ 防 Fake-IP DoH 配置生成 + CMFA Room SQLite 事务注入 + Always-on VPN + 机内出口核验、gRPC UTF-8 双向剪贴板（含隐私过滤与焦点路由）、基础 SwiftUI 工作站（经 UIOS 设计对齐）+ `build-and-install.sh` 打包至 `/Applications/Nexus Droid.app` + `~/.local/bin/nexus-droid` | **实机 Dogfooding 全项通关**：`AVD_KR_Seoul`（韩国 SKB）与 `AVD_UK_Bristol`（英国 Three）双开稳定运行、`/proc/meminfo`≈3GB、Shell `su` 返回 `uid=0`、出口 IP 与国家核验通过且无 DNS/IPv6 泄露、双向中英文剪贴板通过、真实 Play Store/Gmail/YouTube 正常、**`Pixel_9_API_36_Daily` 与 `ramdisk.img.orig` 字节级无污染** |
 | **Phase 2：V1.0 完整开发者工作站** | 对齐并超越 MuMuPlayer Pro + Genymotion 日常核心体验 | 抓包/逆向预设与一键系统 CA 注入（Android 13 `/system` Magisk 模块 + 宿主代理自动发现 + `MITM CA ACTIVE` 常驻警示）、Zygisk & LSPosed (JingMatrix) / Shamiko / PIF / Frida 模块勾选管理器、中文直输兜底通道、多快照管理（含缩略图）、窗口自动平铺、APK/XAPK/Split-APK 拖拽安装、弱网/电量/传感器模拟、实时 Logcat 查看器与 App 管理器、`nexus-droid mcp` 全量上线、可选状态栏极速控台 | 全量单测 + 契约测试 + 实机 Proxyman/mitmproxy HTTPS 解密验收 + 快照保存/回滚验收 + CLI/GUI/MCP 状态一致性验收 + UIOS 多外观/双语截图审查通过 |
-| **Phase 3：Pro 专业进阶与开源发布** | 覆盖 Android 14–16 现代抓包与深度拟真，具备对外发布水准 | Android 14–16 APEX Conscrypt CA 注入（tmpfs + `nsenter` 命名空间传播）、LSPosed Java 层全栈设备指纹 Hook 模块、克隆并自动重塑全套身份、GPX 轨迹回放与摄像头媒体注入、卡片实时微型画面流预览、GitHub Actions CI/Release（`.zip`/`.dmg`/`SHA256SUMS.txt`）与自动更新 | Android 14/15/16 真机镜像 CA 抓包闭环验证 + 克隆实例零指纹冲突验证 + 打包签名 `codesign --verify --deep --strict` 全通过 + 终审官 `PASS` 签发 |
+| **Phase 3：Pro 专业进阶与开源发布** | 覆盖 Android 14–16 现代抓包与深度拟真，具备对外发布水准 | Android 14–16 APEX Conscrypt CA 注入（tmpfs + `nsenter` 命名空间传播）、LSPosed Java 层全栈设备指纹 Hook 模块、克隆并自动重塑全套身份、GPX 轨迹回放与摄像头媒体注入、卡片实时微型画面流预览、GitHub Actions CI/Release（`.zip`/`.dmg`/`SHA256SUMS.txt`）与自动更新 | Android 14/15/16 真机镜像 CA 抓包闭环验证 + 克隆实例零指纹冲突验证 + inside-out 逐层 `codesign --verify --strict --verbose=2` 全通过 + 终审官 `PASS` 签发 |
 
 ---
 

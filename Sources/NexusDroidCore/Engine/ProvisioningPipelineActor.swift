@@ -122,10 +122,22 @@ public actor ProvisioningPipelineActor {
             }
 
             // Stage 4: Persistent Resetprop Device Identity + Read-back Verification
-            if options.applyIdentity, let identity = createdInstance?.metadata.deviceIdentity ?? request.deviceIdentity {
+            if options.applyIdentity, let rawIdentity = createdInstance?.metadata.deviceIdentity ?? request.deviceIdentity {
                 let s4Start = Date()
                 onProgress?(.applyIdentity, "Applying persistent Magisk resetprop identity...")
-                let verify = try await service.applyIdentityAndVerify(avdName: request.name, identity: identity)
+                let effectiveIdentity: DeviceIdentity
+                if let city = request.boundCityPreset, (rawIdentity.timezone.isEmpty || rawIdentity.timezone == "UTC") {
+                    effectiveIdentity = DeviceIdentityEngine.alignIdentity(rawIdentity, to: city)
+                } else {
+                    effectiveIdentity = rawIdentity
+                }
+                let verify = try await service.applyIdentityAndVerify(avdName: request.name, identity: effectiveIdentity)
+                guard verify.allMatched else {
+                    let s4Fail = "Identity verification failed: mismatched \(verify.mismatchedFields.joined(separator: ", "))"
+                    results.append(ProvisioningStageResult(stage: .applyIdentity, succeeded: false, detail: s4Fail, durationSeconds: Date().timeIntervalSince(s4Start)))
+                    onProgress?(.applyIdentity, s4Fail)
+                    throw NexusDroidError.verificationFailed(s4Fail)
+                }
                 let s4Msg = "Verified \(verify.brand) \(verify.model) (IMEI \(verify.imei))"
                 results.append(ProvisioningStageResult(stage: .applyIdentity, succeeded: true, detail: s4Msg, durationSeconds: Date().timeIntervalSince(s4Start)))
                 onProgress?(.applyIdentity, s4Msg)
@@ -159,15 +171,26 @@ public actor ProvisioningPipelineActor {
                 onProgress?(.alignGPS, s6Msg)
             }
 
-            // Stage 7: UTF-8 Clipboard Smoke
+            // Stage 7: UTF-8 Clipboard Smoke (fail-closed on read-back mismatch — R6-P1-09)
             let s7Start = Date()
             onProgress?(.verifyClipboard, "Verifying bidirectional UTF-8 clipboard...")
             let probe = "NexusDroid-OK-中文"
             try await service.pushClipboard(avdName: request.name, text: probe)
             let pulled = try await service.pullClipboard(avdName: request.name)
-            let s7Msg = pulled == probe ? "gRPC UTF-8 clipboard round-trip verified" : "Clipboard push completed"
-            results.append(ProvisioningStageResult(stage: .verifyClipboard, succeeded: true, detail: s7Msg, durationSeconds: Date().timeIntervalSince(s7Start)))
+            let clipboardMatched = (pulled == probe)
+            let s7Msg = clipboardMatched
+                ? "gRPC UTF-8 clipboard round-trip verified"
+                : "Clipboard round-trip mismatch: expected '\(probe)', got '\(SecretRedactor.redact(pulled))'"
+            results.append(ProvisioningStageResult(
+                stage: .verifyClipboard,
+                succeeded: clipboardMatched,
+                detail: s7Msg,
+                durationSeconds: Date().timeIntervalSince(s7Start)
+            ))
             onProgress?(.verifyClipboard, s7Msg)
+            if !clipboardMatched && options.rollbackOnFailure {
+                throw NexusDroidError.verificationFailed(s7Msg)
+            }
         } catch {
             if options.rollbackOnFailure && createdAVD {
                 try? await service.deleteInstance(avdName: request.name)

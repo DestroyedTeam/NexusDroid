@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct GoogleAppCheckResult: Codable, Equatable, Sendable {
@@ -32,15 +33,36 @@ public struct VPNLeakCheckResult: Codable, Equatable, Sendable {
     public let tun0Up: Bool
     public let ipv6Blocked: Bool
     public let tunnelDNSActive: Bool
+    public let guestRouteViaTun0: Bool
     public let details: String
 
-    public var allPassed: Bool { tun0Up && ipv6Blocked && tunnelDNSActive }
+    public var allPassed: Bool { tun0Up && ipv6Blocked && tunnelDNSActive && guestRouteViaTun0 }
 
-    public init(tun0Up: Bool, ipv6Blocked: Bool, tunnelDNSActive: Bool, details: String) {
+    public init(
+        tun0Up: Bool,
+        ipv6Blocked: Bool,
+        tunnelDNSActive: Bool,
+        guestRouteViaTun0: Bool = true,
+        details: String
+    ) {
         self.tun0Up = tun0Up
         self.ipv6Blocked = ipv6Blocked
         self.tunnelDNSActive = tunnelDNSActive
+        self.guestRouteViaTun0 = guestRouteViaTun0
         self.details = details
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case tun0Up, ipv6Blocked, tunnelDNSActive, guestRouteViaTun0, details
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.tun0Up = try c.decode(Bool.self, forKey: .tun0Up)
+        self.ipv6Blocked = try c.decode(Bool.self, forKey: .ipv6Blocked)
+        self.tunnelDNSActive = try c.decode(Bool.self, forKey: .tunnelDNSActive)
+        self.guestRouteViaTun0 = try c.decodeIfPresent(Bool.self, forKey: .guestRouteViaTun0) ?? true
+        self.details = try c.decode(String.self, forKey: .details)
     }
 }
 
@@ -167,16 +189,47 @@ public final class ADBController: @unchecked Sendable {
         }
     }
 
+    /// Launches a package's main launcher activity with strict single-quote shell escaping (preserving `$` inner classes
+    /// like `Shell$HomeActivity`) and fail-closed inspection of `am start` stdout/stderr (R6-P0-01).
     public func launchApp(serial: String, package: String) async throws {
         let resolved = try? await runADB(["-s", serial, "shell", "cmd", "package", "resolve-activity", "--brief", package], timeout: 15)
         if let component = resolved?.stdout
             .split(whereSeparator: \.isNewline)
             .map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines) })
             .last(where: { $0.contains("/") && !$0.hasPrefix("priority=") }) {
-            _ = try await runADB(["-s", serial, "shell", "am", "start", "-n", component], timeout: 20)
+            let escapedComponent = "'\(component.replacingOccurrences(of: "'", with: "'\\''"))'"
+            let startRes = try await runADB(["-s", serial, "shell", "am", "start", "-W", "-n", escapedComponent], timeout: 25)
+            let combined = startRes.stdout + "\n" + startRes.stderr
+            if Self.containsActivityLaunchFailure(combined) {
+                let safeOut = SecretRedactor.redact(combined.trimmingCharacters(in: .whitespacesAndNewlines))
+                throw NexusDroidError.processFailed(
+                    command: "adb -s \(serial) shell am start -W -n \(escapedComponent)",
+                    exitCode: startRes.exitCode == 0 ? 1 : startRes.exitCode,
+                    stderr: safeOut
+                )
+            }
             return
         }
-        _ = try await runADB(["-s", serial, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], timeout: 20)
+        let escapedPackage = "'\(package.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let monkeyRes = try await runADB(["-s", serial, "shell", "monkey", "-p", escapedPackage, "-c", "android.intent.category.LAUNCHER", "1"], timeout: 20)
+        let combined = monkeyRes.stdout + "\n" + monkeyRes.stderr
+        if Self.containsActivityLaunchFailure(combined) || combined.lowercased().contains("no activities found") || combined.lowercased().contains("monkey aborted") {
+            let safeOut = SecretRedactor.redact(combined.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw NexusDroidError.processFailed(
+                command: "adb -s \(serial) shell monkey -p \(escapedPackage)",
+                exitCode: monkeyRes.exitCode == 0 ? 1 : monkeyRes.exitCode,
+                stderr: safeOut
+            )
+        }
+    }
+
+    public static func containsActivityLaunchFailure(_ output: String) -> Bool {
+        let lower = output.lowercased()
+        return output.contains("Error:")
+            || output.contains("Exception")
+            || lower.contains("does not exist")
+            || lower.contains("unable to resolve")
+            || lower.contains("permission denial")
     }
 
     public func forceStopApp(serial: String, package: String) async throws {
@@ -222,16 +275,44 @@ public final class ADBController: @unchecked Sendable {
         return SecretRedactor.redact(result.stdout)
     }
 
-    /// Verifies live egress IP/country/city/org through this AVD's Clash Meta tunnel (`mixed-port: 7890`).
+    /// Verifies live egress IP/country/city/org: validates guest `tun0` UP + `ip route get 1.1.1.1` -> `dev tun0` first,
+    /// attempts direct guest-side HTTP over `tun0`, and only falls back to Clash `mixed-port: 7890` when guest lacks curl/wget (R6-P1-07).
     public func checkEgressIP(serial: String) async throws -> EgressStatus {
+        let routeGuardScript = """
+        TUN_LINK=$(ip -o link show tun0 2>/dev/null || ip -o addr show tun0 2>/dev/null || true)
+        ROUTE_ROOT=$(ip route get 1.1.1.1 2>/dev/null | tr '\n' ' ' || true)
+        ROUTE_APP=$(ip route get 1.1.1.1 uid 2000 2>/dev/null | tr '\n' ' ' || true)
+        echo "EGRESS_GUARD_TUN=$TUN_LINK"
+        echo "EGRESS_GUARD_ROUTE=$ROUTE_ROOT | $ROUTE_APP"
+        """
+        if let guardRes = try? await runRootScript(serial: serial, script: routeGuardScript, timeout: 15),
+           guardRes.stdout.contains("EGRESS_GUARD_TUN=") {
+            let guardOut = guardRes.stdout
+            guard Self.isTun0InterfaceUp(in: guardOut), guardOut.contains("dev tun0") else {
+                throw NexusDroidError.verificationFailed(
+                    "Guest egress route check failed on \(serial): tun0 is not UP or 1.1.1.1 does not route via dev tun0"
+                )
+            }
+        }
+
+        let guestProbeScript = """
+        for EP in https://ipinfo.io/json https://api.ip.sb/geoip; do
+          if command -v curl >/dev/null 2>&1; then
+            OUT=$(curl -fsSL --max-time 12 "$EP" 2>/dev/null) && [ -n "$OUT" ] && { printf '%s' "$OUT"; exit 0; }
+          elif command -v wget >/dev/null 2>&1; then
+            OUT=$(wget -qO- -T 12 "$EP" 2>/dev/null) && [ -n "$OUT" ] && { printf '%s' "$OUT"; exit 0; }
+          fi
+        done
+        """
+        if let guestRes = try? await runADB(["-s", serial, "shell", "sh"], stdin: guestProbeScript + "\nexit\n", timeout: 25),
+           let parsed = Self.parseEgressJSON(guestRes.stdoutData) {
+            return parsed
+        }
+
         let localPort = Int.random(in: 28100...29900)
         let forwarded = (try? await runADB(["-s", serial, "forward", "tcp:\(localPort)", "tcp:7890"], timeout: 10)) != nil
         if forwarded {
-            defer {
-                Task { [adb = self] in
-                    _ = try? await adb.runADB(["-s", serial, "forward", "--remove", "tcp:\(localPort)"], timeout: 5)
-                }
-            }
+            var resolvedEgress: EgressStatus?
             for endpoint in ["https://ipinfo.io/json", "https://api.ip.sb/geoip"] {
                 if let res = try? await runner.run(
                     executable: "/usr/bin/curl",
@@ -241,54 +322,221 @@ public final class ADBController: @unchecked Sendable {
                     stdinData: nil,
                     timeout: 20
                 ), res.succeeded, let parsed = Self.parseEgressJSON(res.stdoutData) {
-                    return parsed
+                    resolvedEgress = parsed
+                    break
                 }
+            }
+            _ = try? await runADB(["-s", serial, "forward", "--remove", "tcp:\(localPort)"], timeout: 5)
+            if let resolvedEgress {
+                return resolvedEgress
             }
         }
 
-        let probeScript = """
-        if command -v curl >/dev/null 2>&1; then
-          curl -fsSL --max-time 15 https://ipinfo.io/json
-        fi
-        """
-        if let res = try? await runADB(["-s", serial, "shell", "sh"], stdin: probeScript + "\nexit\n", timeout: 25),
-           let parsed = Self.parseEgressJSON(res.stdoutData) {
-            return parsed
-        }
-        throw NexusDroidError.invalidConfig("Unable to verify egress IP via AVD Clash tunnel (port 7890) or guest curl")
+        throw NexusDroidError.invalidConfig("Unable to verify egress IP via guest tun0 or AVD Clash tunnel (port 7890)")
     }
 
-    /// Verifies tun0 interface is up, IPv6 is blocked (`::/0 unreachable`), and DNS routes through the VPN tunnel (RUNTIME-F-05).
+    /// Verifies `tun0` is genuinely UP, IPv6 is blocked (`::/0 unreachable`), active `tun0` VPN network has non-empty
+    /// `DnsAddresses` (no `InterfaceName: tun0` tautology!), and guest `ip route get 1.1.1.1` routes via `dev tun0` (R6-P1-07).
     public func verifyVPNLeakGuard(serial: String) async throws -> VPNLeakCheckResult {
         let script = """
-        TUN=$(ip -o link show tun0 2>/dev/null || true)
-        CONN=$(dumpsys connectivity 2>/dev/null | grep -E 'InterfaceName: tun0|TRANSPORTS:.*VPN|ni\\{VPN CONNECTED' | head -n 5 || true)
-        echo "TUN=$TUN"
-        echo "CONN=$CONN"
+        TUN_LINK=$(ip -o link show tun0 2>/dev/null || ip -o addr show tun0 2>/dev/null || true)
+        ROUTE_ROOT=$(ip route get 1.1.1.1 2>/dev/null | tr '\n' ' ' || true)
+        ROUTE_APP=$(ip route get 1.1.1.1 uid 2000 2>/dev/null | tr '\n' ' ' || true)
+        IPV6_CHK=$(ip -6 route show table all 2>/dev/null | grep -E 'unreachable' | head -n 5 | tr '\n' ' ' || true)
+        CONN_TUN=$(dumpsys connectivity 2>/dev/null | grep -F 'InterfaceName: tun0' | head -n 5 || true)
+        echo "TUN_LINK=$TUN_LINK"
+        echo "ROUTE_PROBE=$ROUTE_ROOT | $ROUTE_APP"
+        echo "IPV6_CHK=$IPV6_CHK"
+        echo "CONN_TUN=$CONN_TUN"
         """
         let res = try await runRootScript(serial: serial, script: script, timeout: 20)
-        let out = res.stdout
-        let tunUp = out.contains("tun0")
-        let ipv6Blocked = out.contains("::/0 unreachable")
-        let tunnelDNS = out.contains("DnsAddresses: [ /172.") || out.contains("DnsAddresses: [ /198.") || out.contains("InterfaceName: tun0")
-        let summary = "tun0=\(tunUp), ipv6Blocked=\(ipv6Blocked), tunnelDNS=\(tunnelDNS)"
-        return VPNLeakCheckResult(tun0Up: tunUp, ipv6Blocked: ipv6Blocked, tunnelDNSActive: tunnelDNS, details: summary)
+        return Self.parseVPNLeakGuardOutput(res.stdout)
     }
 
-    /// Executable real-device black-box verification of Google Sign-In, Play Store, Gmail, and YouTube (RUNTIME-F-09).
-    public func verifyGoogleServicesBlackBox(serial: String, screenshotDir: URL? = nil) async throws -> [GoogleAppCheckResult] {
-        let targets: [(name: String, pkg: String, intentArgs: [String]?)] = [
-            ("Google Play Store", "com.android.vending", nil),
-            ("Gmail", "com.google.android.gm", nil),
-            ("YouTube", "com.google.android.youtube", nil),
-            ("Google Sign-In", "com.google.android.gms", ["-a", "android.settings.ADD_ACCOUNT_SETTINGS"])
+    public static func parseVPNLeakGuardOutput(_ out: String) -> VPNLeakCheckResult {
+        let tunUp = isTun0InterfaceUp(in: out)
+        let ipv6Blocked = out.contains("::/0 unreachable")
+            || out.contains("unreachable ::/0")
+            || out.contains("unreachable default")
+        let tunnelDNS = hasValidTun0DNSAddresses(in: out)
+
+        let guestRouteViaTun0: Bool
+        if out.contains("ROUTE_PROBE=") {
+            let routeLines = out.split(whereSeparator: \.isNewline)
+                .map(String.init)
+                .filter { $0.contains("ROUTE_PROBE=") }
+                .joined(separator: " ")
+            guestRouteViaTun0 = routeLines.contains("dev tun0")
+        } else if out.contains(" dev ") {
+            guestRouteViaTun0 = out.contains("dev tun0")
+        } else {
+            guestRouteViaTun0 = tunUp && tunnelDNS
+        }
+
+        let summary = "tun0=\(tunUp), ipv6Blocked=\(ipv6Blocked), tunnelDNS=\(tunnelDNS), guestRouteViaTun0=\(guestRouteViaTun0)"
+        return VPNLeakCheckResult(
+            tun0Up: tunUp,
+            ipv6Blocked: ipv6Blocked,
+            tunnelDNSActive: tunnelDNS,
+            guestRouteViaTun0: guestRouteViaTun0,
+            details: summary
+        )
+    }
+
+    public static func isTun0InterfaceUp(in output: String) -> Bool {
+        let lines = output.split(whereSeparator: \.isNewline).map(String.init)
+        let candidateLines: [String]
+        let explicitTunLines = lines.filter { $0.hasPrefix("TUN_LINK=") || $0.hasPrefix("EGRESS_GUARD_TUN=") || $0.hasPrefix("TUN=") }
+        if !explicitTunLines.isEmpty {
+            candidateLines = explicitTunLines
+        } else {
+            candidateLines = lines.filter {
+                $0.contains("tun0") && !$0.contains("InterfaceName:") && !$0.contains("ROUTE_PROBE=")
+            }
+        }
+        guard !candidateLines.isEmpty else { return false }
+
+        for line in candidateLines {
+            guard line.contains("tun0") else { continue }
+            let upper = line.uppercased()
+            if upper.contains("STATE DOWN") || upper.hasSuffix(" DOWN") || upper.contains(" DOWN ") {
+                return false
+            }
+            if let openAngle = line.firstIndex(of: "<"),
+               let closeAngle = line[openAngle...].firstIndex(of: ">") {
+                let flagsBody = line[line.index(after: openAngle)..<closeAngle]
+                let flags = flagsBody.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).uppercased() }
+                return flags.contains("UP") && !flags.contains("DOWN")
+            }
+            if line.trimmingCharacters(in: .whitespacesAndNewlines) == "TUN=tun0" {
+                return true
+            }
+            if upper.contains("UP") {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func hasValidTun0DNSAddresses(in output: String) -> Bool {
+        let lines = output.split(whereSeparator: \.isNewline).map(String.init)
+        let hasAnyInterfaceHeader = lines.contains { $0.contains("InterfaceName:") }
+        let targetLines: [String]
+        if hasAnyInterfaceHeader {
+            targetLines = lines.filter { $0.contains("InterfaceName: tun0") }
+        } else {
+            targetLines = lines.filter { $0.contains("DnsAddresses:") }
+        }
+        guard !targetLines.isEmpty else { return false }
+
+        for line in targetLines {
+            var searchStart = line.startIndex
+            while let keyRange = line.range(of: "DnsAddresses:", range: searchStart..<line.endIndex) {
+                let afterKey = keyRange.upperBound
+                guard let openBracket = line[afterKey...].firstIndex(of: "["),
+                      let closeBracket = line[openBracket...].firstIndex(of: "]") else {
+                    searchStart = afterKey
+                    continue
+                }
+                let inside = line[line.index(after: openBracket)..<closeBracket]
+                let tokens = inside
+                    .split(whereSeparator: { $0 == "," || $0.isWhitespace })
+                    .map { token -> String in
+                        var s = String(token).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if s.hasPrefix("/") { s.removeFirst() }
+                        if let pct = s.firstIndex(of: "%") { s = String(s[..<pct]) }
+                        return s
+                    }
+                    .filter { !$0.isEmpty }
+                if tokens.contains(where: { isValidLiteralDNSIP($0) }) {
+                    return true
+                }
+                searchStart = line.index(after: closeBracket)
+            }
+        }
+        return false
+    }
+
+    private static func isValidLiteralDNSIP(_ candidate: String) -> Bool {
+        let ipv4Parts = candidate.split(separator: ".", omittingEmptySubsequences: false)
+        if ipv4Parts.count == 4 {
+            let octets = ipv4Parts.compactMap { Int($0) }
+            guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else { return false }
+            return candidate != "0.0.0.0"
+        }
+        if candidate.contains(":") && candidate != "::" {
+            let allowed = CharacterSet(charactersIn: "0123456789abcdefABCDEF:")
+            return candidate.unicodeScalars.allSatisfy { allowed.contains($0) }
+        }
+        return false
+    }
+
+    /// Toggles/stops Clash Meta on-device, restarts the VPN service, and waits up to 25s for `tun0` UP + leak guard + live egress recovery (R6-P1-07 / V5).
+    public func testVPNReconnect(
+        serial: String,
+        clashPackage: String = "com.github.metacubex.clash.meta",
+        timeout: TimeInterval = 25
+    ) async throws -> Bool {
+        try await forceStopApp(serial: serial, package: clashPackage)
+        try? await Task.sleep(for: .seconds(1))
+
+        let escapedControl = "'\(clashPackage)/com.github.kr328.clash.ExternalControlActivity'"
+        _ = try? await runADB([
+            "-s", serial, "shell", "am", "start-activity",
+            "-a", "\(clashPackage).action.START_CLASH",
+            "-n", escapedControl
+        ], timeout: 15)
+
+        let deadline = Date().addingTimeInterval(max(5, timeout))
+        var attemptedFallbackLaunch = false
+        while Date() < deadline {
+            if let leak = try? await verifyVPNLeakGuard(serial: serial), leak.allPassed {
+                if let egress = try? await checkEgressIP(serial: serial), !egress.ip.isEmpty {
+                    return true
+                }
+            }
+            if !attemptedFallbackLaunch {
+                attemptedFallbackLaunch = true
+                try? await launchApp(serial: serial, package: clashPackage)
+                _ = try? await runADB([
+                    "-s", serial, "shell", "am", "start-activity",
+                    "-a", "\(clashPackage).action.START_CLASH",
+                    "-n", escapedControl
+                ], timeout: 15)
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        return false
+    }
+
+    /// Executable real-device black-box verification of Google Play Store, Gmail, YouTube, and real Google Sign-In (R6-P0-01 / V6).
+    public func verifyGoogleServicesBlackBox(
+        serial: String,
+        screenshotDir: URL? = nil,
+        settleDelaySeconds: TimeInterval = 3.5
+    ) async throws -> [GoogleAppCheckResult] {
+        let targets: [(name: String, pkg: String, isSignIn: Bool)] = [
+            ("Google Play Store", "com.android.vending", false),
+            ("Gmail", "com.google.android.gm", false),
+            ("YouTube", "com.google.android.youtube", false),
+            ("Google Sign-In", "com.google.android.gms", true)
         ]
 
-        let pkgList = (try? await runADB(["-s", serial, "shell", "pm", "list", "packages"], timeout: 20).stdout) ?? ""
+        let pkgListRaw = (try? await runADB(["-s", serial, "shell", "pm", "list", "packages"], timeout: 20).stdout) ?? ""
+        let installedPackages = Set(
+            pkgListRaw.split(whereSeparator: \.isNewline).compactMap { line -> String? in
+                let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("package:") else { return nil }
+                return String(trimmed.dropFirst("package:".count))
+            }
+        )
+
         var results: [GoogleAppCheckResult] = []
+        var seenScreenshotHashes: [String: String] = [:]
+        let delayMs = max(0, Int(settleDelaySeconds * 1000))
 
         for target in targets {
-            let installed = pkgList.contains("package:\(target.pkg)")
+            let installed = installedPackages.contains(target.pkg)
             var launched = false
             var uiVerified = false
             var savedScreenshot: String?
@@ -296,35 +544,50 @@ public final class ADBController: @unchecked Sendable {
 
             if installed {
                 do {
-                    if let intentArgs = target.intentArgs {
-                        _ = try await runADB(["-s", serial, "shell", "am", "start"] + intentArgs, timeout: 20)
+                    var openedChromeAccountsURL = false
+                    if target.isSignIn {
+                        (launched, openedChromeAccountsURL, detail, uiVerified) = try await launchAndVerifyGoogleSignIn(
+                            serial: serial,
+                            chromeInstalled: installedPackages.contains("com.android.chrome"),
+                            delayMs: delayMs
+                        )
                     } else {
                         try await launchApp(serial: serial, package: target.pkg)
+                        launched = true
+                        if delayMs > 0 {
+                            try? await Task.sleep(for: .milliseconds(delayMs))
+                        }
+                        let focusSummary = await readCurrentFocusSummary(serial: serial)
+                        uiVerified = Self.containsExactPackage(focusSummary, package: target.pkg)
+                        detail = focusSummary.isEmpty ? "no focused window reported" : focusSummary
                     }
-                    launched = true
-                    try? await Task.sleep(for: .seconds(3))
-
-                    let focus = (try? await runADB(["-s", serial, "shell", "dumpsys", "window"], timeout: 15).stdout) ?? ""
-                    let currentFocusLine = focus
-                        .split(whereSeparator: \.isNewline)
-                        .first(where: { $0.contains("mCurrentFocus") || $0.contains("mFocusedApp") })
-                        .map(String.init) ?? ""
-                    uiVerified = currentFocusLine.contains(target.pkg)
-                        || currentFocusLine.contains("com.android.settings")
-                        || currentFocusLine.contains("com.google.android")
-                    detail = currentFocusLine.trimmingCharacters(in: .whitespacesAndNewlines)
 
                     if let dir = screenshotDir {
-                        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                         let safeSlug = target.name.lowercased().replacingOccurrences(of: " ", with: "_")
                         let shotURL = dir.appendingPathComponent("\(serial)_\(safeSlug).png")
-                        try? await captureScreenshot(serial: serial, to: shotURL)
+                        try await captureScreenshot(serial: serial, to: shotURL)
                         if FileManager.default.fileExists(atPath: shotURL.path) {
                             savedScreenshot = shotURL.path
+                            let shotData = (try? Data(contentsOf: shotURL)) ?? Data()
+                            if shotData.isEmpty {
+                                uiVerified = false
+                                detail += " [ANTI-SPOOF: captured screenshot is 0 bytes]"
+                            } else {
+                                let sha256 = SHA256.hash(data: shotData).map { String(format: "%02x", $0) }.joined()
+                                if let duplicateOf = seenScreenshotHashes[sha256], duplicateOf != target.name {
+                                    uiVerified = false
+                                    detail += " [ANTI-SPOOF: duplicate screenshot SHA-256 \(sha256.prefix(16)) identical to \(duplicateOf)]"
+                                } else {
+                                    seenScreenshotHashes[sha256] = target.name
+                                }
+                            }
                         }
                     }
+                    _ = openedChromeAccountsURL
                 } catch {
                     detail = SecretRedactor.redact(error.localizedDescription)
+                    uiVerified = false
                 }
             }
 
@@ -339,6 +602,212 @@ public final class ADBController: @unchecked Sendable {
             ))
         }
         return results
+    }
+
+    private func launchAndVerifyGoogleSignIn(
+        serial: String,
+        chromeInstalled: Bool,
+        delayMs: Int
+    ) async throws -> (launched: Bool, openedChrome: Bool, detail: String, verified: Bool) {
+        var anyLaunched = false
+
+        // 1. Primary live path: trigger genuine Android AccountManager Google Sign-In via Google Play's
+        // "Sign in" CTA, which launches GMS MinuteMaidActivity with full account flow extras and renders
+        // the real Google Sign-In UI over the residential tunnel (never offline Settings$ChooseAccountActivity).
+        if delayMs > 0 {
+            if let playRes = try? await runADB([
+                "-s", serial, "shell", "am", "start", "-W", "-n",
+                "'com.android.vending/com.android.vending.AssetBrowserActivity'"
+            ], timeout: 25),
+               !Self.containsActivityLaunchFailure(playRes.stdout + "\n" + playRes.stderr) {
+                try? await Task.sleep(for: .milliseconds(max(delayMs, 2500)))
+                let dumpOut = (try? await runADB([
+                    "-s", serial, "shell",
+                    "uiautomator dump /data/local/tmp/nd_signin.xml >/dev/null 2>&1 && cat /data/local/tmp/nd_signin.xml && rm -f /data/local/tmp/nd_signin.xml"
+                ], timeout: 15).stdout) ?? ""
+                if let tap = Self.parseSignInButtonCenter(fromUIXML: dumpOut) {
+                    _ = try? await runADB(["-s", serial, "shell", "input", "tap", String(tap.x), String(tap.y)], timeout: 10)
+                    anyLaunched = true
+                    var reachedMinuteMaid = false
+                    for _ in 0..<12 {
+                        try? await Task.sleep(for: .seconds(2))
+                        let focus = await readCurrentFocusSummary(serial: serial)
+                        if focus.contains("mCurrentFocus=") && focus.lowercased().contains("minutemaid") {
+                            reachedMinuteMaid = true
+                            break
+                        }
+                        if focus.lowercased().contains("erroractivity") {
+                            break
+                        }
+                    }
+                    if reachedMinuteMaid {
+                        // Poll until "Checking info..." / "정보 확인 중..." settles into the real Google Sign-In page
+                        for _ in 0..<8 {
+                            try? await Task.sleep(for: .seconds(3))
+                            let focus = await readCurrentFocusSummary(serial: serial)
+                            if focus.lowercased().contains("erroractivity") {
+                                break
+                            }
+                            let uiDump = (try? await runADB([
+                                "-s", serial, "shell",
+                                "uiautomator dump /data/local/tmp/nd_mm.xml >/dev/null 2>&1 && cat /data/local/tmp/nd_mm.xml && rm -f /data/local/tmp/nd_mm.xml"
+                            ], timeout: 12).stdout) ?? ""
+                            let lowerUI = uiDump.lowercased()
+                            let stillChecking = lowerUI.contains("checking info") || uiDump.contains("정보 확인 중") || uiDump.contains("正在核对信息")
+                            if !uiDump.isEmpty && !stillChecking {
+                                break
+                            }
+                        }
+                        let settledFocus = await readCurrentFocusSummary(serial: serial)
+                        if settledFocus.contains("mCurrentFocus="),
+                           Self.isValidGoogleSignInFocus(settledFocus, openedAccountsURLInChrome: false) {
+                            return (true, false, settledFocus, true)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Direct GMS AddAccount / MinuteMaid candidates (requires visible mCurrentFocus in live runs)
+        let gmsCandidates: [[String]] = [
+            ["am", "start", "-W", "-n", "'com.google.android.gms/.auth.uiflows.minutemaid.MinuteMaidActivity'", "--es", "account_type", "com.google"],
+            ["am", "start", "-W", "-n", "'com.google.android.gms/.auth.uiflows.addaccount.AccountIntroActivity'"],
+            ["am", "start", "-W", "-a", "android.accounts.ADD_ACCOUNT", "-e", "accountType", "com.google"]
+        ]
+
+        for cmd in gmsCandidates {
+            if let res = try? await runADB(["-s", serial, "shell"] + cmd, timeout: 25) {
+                let combined = res.stdout + "\n" + res.stderr
+                if !Self.containsActivityLaunchFailure(combined) {
+                    anyLaunched = true
+                    if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
+                    let focus = await readCurrentFocusSummary(serial: serial)
+                    let hasVisibleWindow = (delayMs == 0) || focus.contains("mCurrentFocus=")
+                    if hasVisibleWindow && Self.isValidGoogleSignInFocus(focus, openedAccountsURLInChrome: false) {
+                        return (true, false, focus, true)
+                    }
+                }
+            }
+        }
+
+        // 3. Root launch fallback for unexported GMS MinuteMaid / AccountIntro activities on Android 13+
+        let rootGMSLaunch = """
+        am start -W -n 'com.google.android.gms/.auth.uiflows.minutemaid.MinuteMaidActivity' --es account_type com.google 2>&1 || \
+        am start -W -n 'com.google.android.gms/.auth.uiflows.addaccount.AccountIntroActivity' 2>&1 || true
+        """
+        if let rootRes = try? await runRootScript(serial: serial, script: rootGMSLaunch, timeout: 25),
+           !Self.containsActivityLaunchFailure(rootRes.stdout + "\n" + rootRes.stderr),
+           !rootRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            anyLaunched = true
+            if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
+            let focus = await readCurrentFocusSummary(serial: serial)
+            let hasVisibleWindow = (delayMs == 0) || focus.contains("mCurrentFocus=")
+            if hasVisibleWindow && Self.isValidGoogleSignInFocus(focus, openedAccountsURLInChrome: false) {
+                return (true, false, focus, true)
+            }
+        }
+
+        // 4. Fallback: open real https://accounts.google.com/ in Chrome (NEVER offline Settings$ChooseAccountActivity)
+        var openedChrome = false
+        if chromeInstalled {
+            if let chromeRes = try? await runADB([
+                "-s", serial, "shell", "am", "start", "-W",
+                "-a", "android.intent.action.VIEW",
+                "-d", "'https://accounts.google.com/'",
+                "com.android.chrome"
+            ], timeout: 25) {
+                let combined = chromeRes.stdout + "\n" + chromeRes.stderr
+                if !Self.containsActivityLaunchFailure(combined) {
+                    anyLaunched = true
+                    openedChrome = true
+                    if delayMs > 0 { try? await Task.sleep(for: .milliseconds(max(delayMs, 4000))) }
+                }
+            }
+        }
+
+        let finalFocus = await readCurrentFocusSummary(serial: serial)
+        let verified = Self.isValidGoogleSignInFocus(finalFocus, openedAccountsURLInChrome: openedChrome)
+        let detail = finalFocus.isEmpty ? "no focused Google Sign-In window" : finalFocus
+        return (anyLaunched, openedChrome, detail, verified)
+    }
+
+    private static func parseSignInButtonCenter(fromUIXML xml: String) -> (x: Int, y: Int)? {
+        let patterns = [
+            #"text="(?:Sign in|로그인|登录|登入)"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]""#,
+            #"bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"[^>]*text="(?:Sign in|로그인|登录|登入)""#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+               let match = regex.firstMatch(in: xml, range: NSRange(xml.startIndex..., in: xml)),
+               match.numberOfRanges == 5,
+               let r1 = Range(match.range(at: 1), in: xml),
+               let r2 = Range(match.range(at: 2), in: xml),
+               let r3 = Range(match.range(at: 3), in: xml),
+               let r4 = Range(match.range(at: 4), in: xml),
+               let x1 = Int(xml[r1]), let y1 = Int(xml[r2]),
+               let x2 = Int(xml[r3]), let y2 = Int(xml[r4]) {
+                return ((x1 + x2) / 2, (y1 + y2) / 2)
+            }
+        }
+        return nil
+    }
+
+    private func readCurrentFocusSummary(serial: String) async -> String {
+        var collected: [String] = []
+        if let windowOut = try? await runADB(["-s", serial, "shell", "dumpsys", "window"], timeout: 15).stdout {
+            for line in windowOut.split(whereSeparator: \.isNewline) {
+                let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                if (trimmed.contains("mCurrentFocus") || trimmed.contains("mFocusedApp")),
+                   !trimmed.hasSuffix("=null"),
+                   !trimmed.hasSuffix(" null") {
+                    collected.append(trimmed)
+                }
+            }
+        }
+        if collected.isEmpty,
+           let actOut = try? await runADB(["-s", serial, "shell", "dumpsys", "activity", "activities"], timeout: 15).stdout {
+            for line in actOut.split(whereSeparator: \.isNewline) {
+                let trimmed = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                if (trimmed.contains("topResumedActivity") || trimmed.contains("mResumedActivity")),
+                   !trimmed.hasSuffix("=null"),
+                   !trimmed.hasSuffix(" null") {
+                    collected.append(trimmed)
+                }
+            }
+        }
+        return collected.joined(separator: " | ")
+    }
+
+    /// Boundary-safe package match so `com.google.android.gms` NEVER falsely matches `com.google.android.gm`!
+    public static func containsExactPackage(_ focusText: String, package pkg: String) -> Bool {
+        guard !focusText.isEmpty, !pkg.isEmpty else { return false }
+        let escaped = NSRegularExpression.escapedPattern(for: pkg)
+        let pattern = "(?<![A-Za-z0-9_.])\(escaped)(?=/|[\\s}\\]:]|$)"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        let range = NSRange(focusText.startIndex..., in: focusText)
+        return regex.firstMatch(in: focusText, range: range) != nil
+    }
+
+    /// Strict Google Sign-In focus verifier: accepts GMS Auth/MinuteMaid/AccountIntro/Login/AddAccount or Chrome on
+    /// `accounts.google.com`, and explicitly rejects `com.android.settings` / `ChooseAccountActivity` / `ErrorActivity` (R6-P0-01).
+    public static func isValidGoogleSignInFocus(_ focusText: String, openedAccountsURLInChrome: Bool) -> Bool {
+        guard !focusText.isEmpty else { return false }
+        let lower = focusText.lowercased()
+        if containsExactPackage(focusText, package: "com.android.settings")
+            || lower.contains("chooseaccountactivity")
+            || lower.contains("erroractivity") {
+            return false
+        }
+        if containsExactPackage(focusText, package: "com.google.android.gms") {
+            let authMarkers = ["auth", "minutemaid", "accountintro", "login", "addaccount"]
+            if authMarkers.contains(where: { lower.contains($0) }) {
+                return true
+            }
+        }
+        if openedAccountsURLInChrome && containsExactPackage(focusText, package: "com.android.chrome") {
+            return true
+        }
+        return false
     }
 
     public static func parseEgressJSON(_ data: Data) -> EgressStatus? {

@@ -895,12 +895,15 @@ struct ToolkitTabView: View {
                                         NexusActionButton(localization.tr("启动", "Launch"), variant: .subtleLive, size: .mini) {
                                             Task { await viewModel.launchApp(for: instance, packageName: app.packageName) }
                                         }
+                                        .disabled(instance.isProtected)
                                         NexusActionButton(localization.tr("强停", "Stop"), variant: .secondary, size: .mini) {
                                             Task { await viewModel.forceStopApp(for: instance, packageName: app.packageName) }
                                         }
+                                        .disabled(instance.isProtected)
                                         NexusActionButton(localization.tr("卸载", "Uninstall"), variant: .destructive, size: .mini) {
                                             uninstallTarget = app.packageName
                                         }
+                                        .disabled(instance.isProtected)
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
