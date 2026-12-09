@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+dist/
+*.xcodeproj/
+*.xcworkspace/
+.DS_Store
+*.apk
+*.img
+*.qcow2
+*secret*
+*clash*config*.yaml
