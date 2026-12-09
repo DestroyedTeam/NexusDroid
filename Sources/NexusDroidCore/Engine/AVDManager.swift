@@ -79,6 +79,8 @@ public final class AVDManager: @unchecked Sendable {
     public let runner: any ProcessRunning
     public let identityEngine: DeviceIdentityEngine
     public let portAllocator: PortAllocator
+    private let stateLock = NSLock()
+    private var stoppingAVDs: Set<String> = []
 
     public init(
         paths: SDKPaths = SDKLocator.detect(),
@@ -96,7 +98,8 @@ public final class AVDManager: @unchecked Sendable {
     public func listInstances() async throws -> [AVDInstance] {
         let fm = FileManager.default
         let running = (try? await adb.mapRunningAVDs()) ?? [:]
-        let telemetry = await hostTelemetry()
+        let isLiveHostCheck = runner is SystemProcessRunner
+        let telemetry = isLiveHostCheck ? await hostTelemetry() : [:]
         guard let iniURLs = try? fm.contentsOfDirectory(at: paths.avdHome, includingPropertiesForKeys: nil)
             .filter({ $0.pathExtension == "ini" && $0.lastPathComponent != "repositories.cfg" }) else {
             return []
@@ -112,18 +115,38 @@ public final class AVDManager: @unchecked Sendable {
             let runtime = running[name]
             let instanceMetadata = metadata.load(avdName: name)
             let rootStatus = await awaitRootStatus(avdDir: avdDir, config: config, metadata: instanceMetadata, runtime: runtime)
+            let hasLiveQEMU = telemetry[name] != nil
+            let state: InstanceState
+            if isStopping(name) {
+                state = .stopping
+            } else if isLiveHostCheck {
+                if let runtime, hasLiveQEMU {
+                    let bootCompleted = (try? await adb.runADB(["-s", runtime.serial, "shell", "getprop", "sys.boot_completed"], timeout: 3))?
+                        .stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+                    state = bootCompleted ? .running : .booting
+                } else if hasLiveQEMU {
+                    state = .booting
+                } else {
+                    state = .stopped
+                }
+            } else {
+                // Test and injected ProcessRunning implementations cannot observe host QEMU PIDs.
+                state = runtime == nil ? .stopped : .running
+            }
+            let lastErrorSummary = state == .stopped ? recentFatalLogSummary(for: name) : nil
             instances.append(AVDInstance(
                 name: name,
                 avdDirectoryPath: avdDir.path,
                 iniPath: iniURL.path,
                 isProtected: metadata.isProtected(name, avdHome: paths.avdHome),
-                state: runtime == nil ? .stopped : .running,
+                state: state,
                 adbSerial: runtime?.serial,
                 consolePort: runtime?.port,
                 hardware: config.hardwareSpec,
                 metadata: instanceMetadata,
                 telemetry: telemetry[name],
-                rootStatus: rootStatus
+                rootStatus: rootStatus,
+                lastErrorSummary: lastErrorSummary
             ))
         }
         return instances.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -266,6 +289,7 @@ public final class AVDManager: @unchecked Sendable {
     ) async throws -> AVDInstance {
         try ProtectedAVDGuard.validateAVDName(avdName)
         guard !metadata.isProtected(avdName, avdHome: paths.avdHome) else { throw NexusDroidError.protectedAVD(avdName) }
+        cleanupStalePIDFiles()
         let configURL = try configURL(for: avdName)
         let hardware = try AVDConfigINI(url: configURL).hardwareSpec
         let instanceMetadata = metadata.load(avdName: avdName)
@@ -315,6 +339,8 @@ public final class AVDManager: @unchecked Sendable {
         try ProtectedAVDGuard.validateAVDName(avdName)
         guard !metadata.isProtected(avdName, avdHome: paths.avdHome) else { throw NexusDroidError.protectedAVD(avdName) }
         guard let running = try await adb.mapRunningAVDs()[avdName] else { throw NexusDroidError.avdNotRunning(avdName) }
+        setStopping(avdName, true)
+        defer { setStopping(avdName, false) }
         _ = try await adb.runADB(["-s", running.serial, "emu", "kill"])
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
@@ -385,7 +411,18 @@ public final class AVDManager: @unchecked Sendable {
     public func loadSnapshot(avdName: String, tag: String) async throws {
         try ProtectedAVDGuard.validateAVDName(avdName)
         guard !metadata.isProtected(avdName, avdHome: paths.avdHome) else { throw NexusDroidError.protectedAVD(avdName) }
-        _ = try await adb.runADB(["-s", try await runningSerial(avdName), "emu", "avd", "snapshot", "load", tag])
+        let serial = try await runningSerial(avdName)
+        _ = try await adb.runADB(["-s", serial, "emu", "avd", "snapshot", "load", tag])
+        // Wait briefly for adbd to reconnect cleanly after VM memory state restore (R7-P2)
+        if runner is SystemProcessRunner {
+            let deadline = Date().addingTimeInterval(15)
+            while Date() < deadline {
+                if let online = try? await adb.mapRunningAVDs()[avdName], !online.serial.isEmpty {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+        }
     }
 
     public func deleteSnapshot(avdName: String, tag: String) async throws {
@@ -506,8 +543,26 @@ public final class AVDManager: @unchecked Sendable {
             throw NexusDroidError.pathTraversal("Resolved AVD directory has invalid basename '\(resolvedCandidate.lastPathComponent)'")
         }
         let resolvedName = String(resolvedCandidate.lastPathComponent.dropLast(4))
-        if mutating && metadata.isProtected(resolvedName, avdHome: paths.avdHome) {
-            throw NexusDroidError.protectedAVD(resolvedName)
+        if mutating {
+            if metadata.isProtected(requestedName, avdHome: paths.avdHome)
+                || metadata.isProtected(resolvedName, avdHome: paths.avdHome) {
+                throw NexusDroidError.protectedAVD(resolvedName)
+            }
+            // APFS case-insensitive & hardlink/fileResourceIdentifier protection check (R7-P0-02)
+            let candidateID = try? resolvedCandidate.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+            for protectedName in metadata.allProtectedAVDNames(in: paths.avdHome) {
+                if protectedName.lowercased() == resolvedName.lowercased()
+                    || protectedName.lowercased() == requestedName.lowercased() {
+                    throw NexusDroidError.protectedAVD(protectedName)
+                }
+                let protectedDir = paths.avdHome.appendingPathComponent("\(protectedName).avd", isDirectory: true)
+                if let candidateID,
+                   let protectedID = try? protectedDir.standardizedFileURL.resolvingSymlinksInPath()
+                       .resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+                   candidateID.isEqual(protectedID) {
+                    throw NexusDroidError.protectedAVD(protectedName)
+                }
+            }
         }
         return resolvedCandidate
     }
@@ -542,7 +597,7 @@ public final class AVDManager: @unchecked Sendable {
                 rooted = rooted || magiskVersion != nil
             } catch {}
             do {
-                let zygisk = try await adb.runADB(["-s", runtime.serial, "shell", "getprop", "persist.sys.zigisk"], timeout: 5)
+                let zygisk = try await adb.runADB(["-s", runtime.serial, "shell", "getprop", "persist.sys.zygisk"], timeout: 5)
                 let value = zygisk.stdout.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 zygiskEnabled = value == "1" || value == "true"
             } catch {}
@@ -591,5 +646,52 @@ public final class AVDManager: @unchecked Sendable {
             }
         }
         return answer
+    }
+
+    private func recentFatalLogSummary(for name: String) -> String? {
+        let url = paths.appSupportDir.appendingPathComponent("logs", isDirectory: true).appendingPathComponent(name + ".log")
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let modified = attrs[.modificationDate] as? Date,
+              Date().timeIntervalSince(modified) <= 120,
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let fatal = text.split(whereSeparator: \.isNewline).map(String.init).last(where: { line in
+            let lower = line.lowercased()
+            return line.uppercased().contains("ERROR |")
+                || lower.contains("segmentation fault")
+                || lower.contains("abort")
+                || lower.contains("kvm")
+                || lower.contains("failed to initialize")
+        })
+        return fatal.map(SecretRedactor.redact)
+    }
+
+    private func cleanupStalePIDFiles() {
+        let fm = FileManager.default
+        let dirs = [
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TemporaryItems/avd/running", isDirectory: true),
+            URL(fileURLWithPath: "/tmp/android-\(NSUserName())/avd/running", isDirectory: true)
+        ]
+        for dir in dirs {
+            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            for file in files where file.lastPathComponent.hasPrefix("pid_") && file.pathExtension == "ini" {
+                let stem = file.deletingPathExtension().lastPathComponent
+                let rawPID = String(stem.dropFirst("pid_".count))
+                guard let pid = Int32(rawPID), pid > 0, kill(pid, 0) != 0 else { continue }
+                try? fm.removeItem(at: file)
+            }
+        }
+    }
+
+    private func isStopping(_ name: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stoppingAVDs.contains(name)
+    }
+
+    private func setStopping(_ name: String, _ stopping: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if stopping { stoppingAVDs.insert(name) } else { stoppingAVDs.remove(name) }
     }
 }

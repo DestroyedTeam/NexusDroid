@@ -389,7 +389,7 @@ final class EngineCoverageTests: XCTestCase {
     }
 
     func testIdentityScriptsAndReadBackVerification() async throws {
-        let identity = DeviceIdentity(brand: "Acme'Brand", manufacturer: "Acme", model: "A", device: "dev", product: "prod", imei: "355386113615557", serialNo: "serial", androidID: "abcdef0123456789", locale: "en-SG", timezone: "Asia/Singapore")
+        let identity = DeviceIdentity(brand: "Acme'Brand", manufacturer: "Acme", model: "A", device: "dev", product: "prod", imei: "355386113615557", serialNo: "serial", androidID: "abcdef0123456789", locale: "en-SG", timezone: "Asia/Singapore", allowNonDefaultLocale: true)
         let engine = DeviceIdentityEngine()
         let reset = engine.generateResetpropScript(for: identity)
         XCTAssertTrue(reset.contains("exit 1"))

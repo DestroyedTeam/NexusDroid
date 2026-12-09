@@ -10,7 +10,7 @@ struct NexusDroidApp: App {
     var body: some Scene {
         WindowGroup("Nexus Droid", id: "workstation") {
             MainWindowView(viewModel: viewModel, localization: localization)
-                .frame(minWidth: 920, minHeight: 620)
+                .frame(minWidth: 1080, minHeight: 660)
                 .preferredColorScheme(viewModel.appearance.colorScheme)
                 .environment(\.locale, localization.locale)
                 .onAppear {
@@ -18,7 +18,7 @@ struct NexusDroidApp: App {
                     viewModel.startPolling()
                 }
         }
-        .defaultSize(width: 1140, height: 760)
+        .defaultSize(width: 1320, height: 780)
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -44,6 +44,54 @@ struct NexusDroidApp: App {
                     viewModel.showSettingsDoctor = true
                 }
                 .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandMenu(localization.tr("设备控制", "Device")) {
+                Button(localization.tr("粘贴 Mac 剪贴板到安卓 (UTF-8)", "Paste Mac Clipboard to Android")) {
+                    if let inst = viewModel.selectedInstance {
+                        Task { await viewModel.pasteFromMacClipboard(for: inst) }
+                    }
+                }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedInstance?.state != .running || viewModel.selectedInstance?.isProtected == true)
+
+                Button(localization.tr("从安卓复制到 Mac", "Copy from Android to Mac")) {
+                    if let inst = viewModel.selectedInstance {
+                        Task { await viewModel.copyFromAndroidToMac(for: inst) }
+                    }
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedInstance?.state != .running || viewModel.selectedInstance?.isProtected == true)
+
+                Button(localization.tr("聚焦宿主机快输框", "Focus Quick Input Bar")) {
+                    viewModel.focusQuickInputBar()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button(localization.tr("返回键 (Back)", "Back")) {
+                    if let inst = viewModel.selectedInstance {
+                        Task { await viewModel.sendHardwareAction(for: inst, action: .back) }
+                    }
+                }
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedInstance?.state != .running || viewModel.selectedInstance?.isProtected == true)
+
+                Button(localization.tr("主页键 (Home)", "Home")) {
+                    if let inst = viewModel.selectedInstance {
+                        Task { await viewModel.sendHardwareAction(for: inst, action: .home) }
+                    }
+                }
+                .keyboardShortcut("h", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedInstance?.state != .running || viewModel.selectedInstance?.isProtected == true)
+
+                Button(localization.tr("横竖屏旋转 (Rotate)", "Rotate Screen")) {
+                    if let inst = viewModel.selectedInstance {
+                        Task { await viewModel.sendHardwareAction(for: inst, action: .rotate) }
+                    }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(viewModel.selectedInstance?.state != .running || viewModel.selectedInstance?.isProtected == true)
             }
         }
 
@@ -115,7 +163,7 @@ private struct MenuBarQuickControllerView: View {
                         ForEach(viewModel.instances) { inst in
                             HStack(spacing: 8) {
                                 Circle()
-                                    .fill(inst.state == .running ? NexusTokens.live : NexusTokens.offline)
+                                    .fill(dotColor(for: inst.state))
                                     .frame(width: 7, height: 7)
 
                                 VStack(alignment: .leading, spacing: 1) {
@@ -171,7 +219,7 @@ private struct MenuBarQuickControllerView: View {
                                         }
                                     }
                                 }
-                                .disabled(viewModel.isBusy(inst.name))
+                                .disabled(viewModel.isBusy(inst.name) || inst.state == .booting || inst.state == .stopping)
                                 .help(inst.state == .running ? s.actionStop : s.actionStart)
                             }
                             .padding(.horizontal, 8)
@@ -221,5 +269,14 @@ private struct MenuBarQuickControllerView: View {
         }
         .padding(12)
         .frame(width: 316)
+    }
+
+    private func dotColor(for state: AVDState) -> Color {
+        switch state {
+        case .running: return NexusTokens.live
+        case .booting, .stopping: return NexusTokens.warning
+        case .stopped: return NexusTokens.offline
+        case .error: return NexusTokens.danger
+        }
     }
 }

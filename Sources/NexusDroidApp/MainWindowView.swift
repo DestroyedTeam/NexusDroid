@@ -28,7 +28,8 @@ private struct WindowChromeConfigurator: NSViewRepresentable {
         window.titleVisibility = .hidden
         window.titlebarSeparatorStyle = .none
         window.styleMask.insert(.fullSizeContentView)
-        window.isMovableByWindowBackground = true
+        // CRITICAL: Never allow window background dragging to hijack SwiftUI controls or split dividers
+        window.isMovableByWindowBackground = false
     }
 }
 
@@ -65,8 +66,17 @@ struct MainWindowView: View {
                         busyProgressStrip(busyMessage)
                     }
 
-                    InstanceDetailView(viewModel: viewModel, localization: localization)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    HStack(spacing: 0) {
+                        InstanceDetailView(viewModel: viewModel, localization: localization)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        if viewModel.showRightControlRail {
+                            Divider()
+                                .opacity(colorScheme == .dark ? 0.35 : 0.55)
+                            DeviceControlRailView(viewModel: viewModel, localization: localization)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -145,6 +155,15 @@ struct MainWindowView: View {
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
                 .help(localization.tr("点击关闭剪贴板自动同步", "Click to stop clipboard auto-sync"))
+            }
+
+            // Active Recording Indicator
+            if !viewModel.recordingAVDs.isEmpty {
+                NexusBadgePill(
+                    text: localization.tr("录制中 (\(viewModel.recordingAVDs.count))", "REC (\(viewModel.recordingAVDs.count))"),
+                    systemImage: "record.circle.fill",
+                    tint: NexusTokens.dangerForeground(for: colorScheme)
+                )
             }
 
             Spacer(minLength: 8)
@@ -245,6 +264,21 @@ struct MainWindowView: View {
                 viewModel.showSettingsDoctor = true
             }
             .help("\(s.doctorTitle) & \(s.settingsTitle)")
+
+            // Right-Side Device Control Rail Toggle (ON by default)
+            NexusIconButton(
+                systemImage: "sidebar.right",
+                dimension: 26,
+                iconSize: 12,
+                isActive: viewModel.showRightControlRail
+            ) {
+                viewModel.showRightControlRail.toggle()
+            }
+            .help(
+                viewModel.showRightControlRail
+                    ? localization.tr("隐藏右侧设备控制栏", "Hide Device Control Rail")
+                    : localization.tr("显示右侧设备控制栏", "Show Device Control Rail")
+            )
 
             // Primary CTA: + New Instance
             NexusActionButton(

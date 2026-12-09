@@ -1,6 +1,6 @@
 # Nexus Droid — 系统架构与工程设计规范 (ARCHITECTURE)
 
-> **文档状态**: v1.0 Baseline（基于本机实勘 Android Emulator `36.6.11.0`、ADB `37.0.0`、CMFA `2.11.37` APK 源码元数据、`rootAVD` 脚本及同家族 [`nexus-menu-bar`](file:///Users/vincentadamnemessis/.t3/projects/nexus-menu-bar) 架构）  
+> **文档状态**: v1.1 / v2.0（含 v1.0/v0.1.0 基线 + Section 10 中控台/控制栏/键盘/语言解耦/手动代理/混合状态机增量架构；基于本机实勘 Android Emulator `36.6.11.0`、ADB `37.0.0`、CMFA `2.11.37` APK 源码元数据、`rootAVD` 脚本及同家族 [`nexus-menu-bar`](file:///Users/vincentadamnemessis/.t3/projects/nexus-menu-bar) 架构）  
 > **技术栈**: Swift `6.0` 语言模式（本机 Swift `6.4.2` / Xcode `27.2`）· SwiftPM · SwiftUI + AppKit (macOS 15+ SDK / Apple Silicon `arm64`) · `grpc-swift-2` · `Yams` · SQLite3 (`libsqlite3`) · 官方 Android SDK / AVD
 
 ---
@@ -500,3 +500,316 @@ sequenceDiagram
 | **统一装配流水线 & MCP** | `ProvisioningPipelineActor` + `MCPServerHandler` (`nexus-droid mcp`) | 阶段化编排 `创建→冷启→内存/心跳核验→隔离Root→改机回读→固定家宽/防漏核验→剪贴板冒烟`，并原生暴露 stdio JSON-RPC 2.0 MCP 服务。 |
 | **宿主物理内存遥测** | `AVDManager`（`libproc` `proc_pid_rusage` `ri_phys_footprint` + `ps` 兼容回退） | 精确采集 Apple Silicon 真实物理内存占用与 65% 宿主内存预算预警。 |
 
+---
+
+## 10. v1.1 / v2.0 升级专项系统架构（6 大核心子系统技术设计）
+
+> **设计前提与实勘纠正**：
+> 1. 保留 `v0.1.0` **零外部 SwiftPM 依赖** 的高编译效率与极简供应链优势，新增能力优先复用 macOS 系统库（`libcurl.4` 含 `nghttp2`、`libsqlite3`、`Network.framework`、`Security.framework`、`Darwin`/`kqueue`/`libproc`）；
+> 2. **发现文件命名实勘纠正**：Android Emulator `36.6.11.0` 在 `$HOME/Library/Caches/TemporaryItems/avd/running/` 下实际写入的文件名为 **`pid_{pid}.ini`**（如 `pid_66531.ini`，内含 `avd.name`、`port.serial`、`port.adb`、`grpc.port`、`grpc.token`），解析器须同时兼容 `pid_{pid}.ini` 与 `pid_{pid}_info.ini` 且强制执行 PID 存活校验。
+
+---
+
+### 10.1 持久 HTTP/2 gRPC 控制面升级（消除 `/usr/bin/curl` 进程风暴）
+
+#### 1. 传输方案对比与选型结论
+
+| 备选方案 | 外部 SPM 依赖 | `h2c` 先验 HTTP/2 | 单次 `sendKey` 延迟 | 服务端流 (`streamClipboard`) | 架构结论 |
+|---|---|---|---|---|---|
+| 现状：每次调用 fork `/usr/bin/curl --http2-prior-knowledge` | 0 | 支持 | 35–80 ms（剪贴板轮询 ~80 次 fork/分） | 不适用 | ❌ 淘汰（仅作应急降级） |
+| `grpc-swift-2` (`GRPCNIOTransport` + `SwiftProtobuf`) | ~25+ 间接包 | 支持 | < 2 ms | 原生 `AsyncSequence` | 🟡 备选（仅未来需 >60Hz 双向音视频流时引入独立 Target） |
+| **macOS 系统 `libcurl` (`CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE`) 持久句柄池 + 现有零依赖 Protobuf 编解码** | **0**（仅 `.linkedLibrary("curl")`） | **原生支持**（本机实勘 `libcurl 8.14.1 + nghttp2 1.69.0`） | **< 2 ms**（复用同一长连接，0 fork） | **原生支持**（`CURLOPT_WRITEFUNCTION` 流式拆 5 字节 gRPC 帧） | ✅ **首选推荐方案** |
+
+#### 2. `EmulatorGRPCClient` 持久连接池设计
+- 新增无 UI 依赖组件 `EmulatorGRPCClient`（`actor`），按 `avdName` 维护单条持久 HTTP/2 `h2c` 连接上下文（连接 `127.0.0.1:{grpcPort}`，复用 `authorization: Bearer {grpc.token}` 头）；
+- 扩展现有 `EmulatorGRPCClipCodec` 为统一 **`EmulatorGRPCWireCodec`**（纯 Swift 零依赖，按实勘 `emulator_controller.proto` / `snapshot_service.proto` 字段号编解码）：
+  - `ClipData` (`1: string text`)
+  - `KeyboardEvent` (`1: codeType`, `2: eventType`, `3: keyCode`, `4: key`, `5: text`)
+  - `PhysicalModelValue` (`1: target`, `3: ParameterValue { repeated float data = 1; }`)
+  - `GpsState` (`1: passiveUpdate`, `2: latitude`, `3: longitude`, `6: altitude`, `7: satellites`)
+  - `Fingerprint` (`1: isTouching`, `2: touchId`)
+  - `ImageFormat` (`1: format=PNG`, `2: width`, `3: height`) → `Image` (`5: bytes image`)
+  - `VmRunState` (`1: state` — `RUNNING=0, PAUSED=3, SHUTDOWN=7`)
+  - `SnapshotPackage` (`1: snapshot_id`)
+
+#### 3. 原生控制栏 14 项全量动作传输路由表
+
+| 控制动作 | 主通道（持久 HTTP/2 gRPC） | 精准降级通道（ADB / Console TCP） | 工程细节与防坑点 |
+|---|---|---|---|
+| **返回 / 主页 / 多任务** | `sendKey(eventType: keypress, key: "GoBack" \| "GoHome" \| "AppSwitch")` | `adb shell input keyevent 4 \| 3 \| 187` | Proto 已实勘支持 W3C Phone Keys，响应 < 5 ms |
+| **电源（短按 / 长按）** | 短按：`sendKey(keypress, key: "Power")`；长按：`keydown("Power")` + 700ms + `keyup("Power")` | `adb shell input keyevent 26` / `--longpress 26` | 长按可靠调出系统关机/重启菜单 |
+| **音量 `+` / `-`** | `sendKey(codeType: Evdev, eventType: keypress, keyCode: 115 \| 114)` | `adb shell input keyevent 24 \| 25` | 使用标准 Linux Evdev `KEY_VOLUMEUP=115` / `KEY_VOLUMEDOWN=114` |
+| **屏幕旋转 `90°`** | `setPhysicalModel(target: ROTATION, data: [0, 0, deg])` | 同步执行 `settings put system accelerometer_rotation 0; settings put system user_rotation {0..3}` | 双写策略保证即使 App 锁定竖屏或忽略加速度计也立刻旋转 |
+| **截屏** | `getScreenshot(ImageFormat(PNG))` | `adb exec-out screencap -p` | 内存直得 PNG `Data`，同时写入 `NSPasteboard`（`.png`）与指定目录 |
+| **录屏 (MP4)** | — | `adb shell screenrecord --bit-rate 8000000 /sdcard/Movies/nd_rec_{ts}.mp4` | 停止时通过 `adb shell kill -INT {guestPid}` 发送 `SIGINT` 等待 1.5s 完整写出 MP4 `moov` 索引后再 `adb pull` 并清理机内临时文件，杜绝损坏视频 |
+| **暂停 / 恢复 VM** | `setVmState(PAUSED \| RUNNING)` | Console TCP `avd pause` / `avd resume` | 对标 Parallels 瞬时冻结 CPU 而不丢失 RAM 状态 |
+| **GPS 定位** | `setGps(passiveUpdate: false, lat, lon, ...)` | Console TCP `geo fix {lon} {lat}` | 必须设 `passiveUpdate=false` 防止被 Qt Location UI 以 1Hz 覆写 |
+| **APK / XAPK 安装** | — | `adb install -r` / 解压 XAPK 后 `adb install-multiple -r` | 整条侧栏与实例行统一支持 `UTType.fileURL` 拖拽 |
+| **ADB 终端** | — | `NSWorkspace` / AppleScript 打开首选终端并 `export ANDROID_SERIAL=emulator-{port}` | 支持配置 Terminal.app / Ghostty / iTerm2 |
+| **快照管理** | `SnapshotService.{List\|Save\|Load\|Delete}Snapshots` | Console TCP `avd snapshot ...` | 支持读取缩略图预览 |
+| **剪贴板 & 中文直输** | `setClipboard` / `streamClipboard` + `sendKey(Ctrl+V)` | `cmd clipboard` / `ADBKeyboard` (`ADB_INPUT_B64`) | 强制经 `ClipboardPrivacyFilter` 双向过滤 |
+| **指纹 / 深浅色 / 摇一摇** | `sendFingerprint` / `setSensor` | `cmd uimode night yes\|no` | — |
+
+---
+
+### 10.2 原生停靠式设备控制栏 (`DockedControlRailController`) 与前端重构
+
+#### 1. 悬浮/停靠面板生命周期与磁吸追踪架构
+- **窗口基元**：独立 `NSPanel` 子类 `DeviceControlRailPanel`（`styleMask: [.borderless, .nonactivatingPanel]`、`level: .floating`、`collectionBehavior: [.moveToActiveSpace, .fullScreenAuxiliary]`、`isFloatingPanel = true`、`hidesOnDeactivate = false`），内部宿主 SwiftUI `DockedControlRailView`（`VisualEffectBackground(.hudWindow)` + `44pt` 宽度 Tahoe 液态玻璃圆角胶囊）。
+- **双模式定位控制器 (`EmulatorWindowTracker`)**：
+  - **磁吸模式 (`AXIsProcessTrusted() == true`)**：按活跃运行实例 PID 查询 `CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements])` 获取 QEMU 主显示窗口（过滤掉宽高 < 100pt 的辅助/Qt 细条子窗！），并挂接 `AXObserver` 监听 `kAXMovedNotification`、`kAXResizedNotification`、`kAXApplicationActivatedNotification`、`kAXApplicationDeactivatedNotification`；将控制栏定位至 `x = min(screen.visibleFrame.maxX - 52, emuFrame.maxX + 8)`（右缘空间不足时自动翻转吸附左侧 `emuFrame.minX - 52`）。
+  - **零 TCC 悬浮模式 (`AXIsProcessTrusted() == false`)**：允许拖拽移动并按显示器 ID 持久化锚点，并在 Control Center 详情页 Header 下方内嵌同源精简硬件动作栏，彻底消除对辅助功能权限的硬依赖。
+
+#### 2. 现有右侧详情面板 6 处源码缺陷的定向修复设计
+1. **统一状态派生与复合视图身份**：
+   - 将 `InstanceDetailView` 与 `ToolkitTabView` 的 `.task(id: instance.name)` 改为 `.task(id: InstanceLoadKey(name: instance.name, state: instance.state))`，当 `stopped → running` 时自动拉取快照、已安装应用与 Logcat；
+   - 给 `InstanceOverviewTab`、`IdentityTabView`、`NetworkTabView` 绑定 `.id(instance.name)` 或同步 `onChange(of: instance.metadata)`，彻底杜绝切换 AVD 时的 `@State` 脏值串台；
+   - 将 `NetworkTabView` 中 `selectedThrottle` 的触发从 `.onChange(of: selectedThrottle)` 改为显式用户交互回调（Picker binding `set:` 仅在用户主动变更时调用 `setNetworkProfile`），根除切实例误发 ADB 命令。
+2. **激活 `RootModulesTabView` 死复选框**：将 `checkedRecommendations` 与模块真实安装状态（检测 `/data/adb/modules/*`）及底部「安装/同步所选模块」按钮闭环打通。
+3. **补齐忙态与停机态守卫**：`ToolkitTabView` 已安装应用按钮增加 `|| !isRunning || isBusy` 守卫；概览/网络/抓包按钮统一绑定 `viewModel.isBusy(instance.name)`。
+4. **响应式窄窗防裁切**：`InstanceDetailView` 顶栏 6 标签包裹在 `ScrollView(.horizontal, showsIndicators: false)` 或自适应紧凑布局中，`instanceHeaderCard` 与 `snapshotBarCard` 窄于 `640pt` 时自动折行或折叠次级按钮到溢出菜单，并移除 `Menu` 标签上阻断悬停的 `.allowsHitTesting(false)`。
+
+---
+
+### 10.3 物理键盘透传、`Cmd+C/V/X/A/Z` 映射与中文输入法桥架构
+
+#### 1. 硬件键盘基线 (`AVDConfigINI`)
+- `AVDConfigINI.applying(_:)` 强制写入：
+  ```ini
+  hw.keyboard = yes
+  hw.keyboard.charmap = qwerty2
+  hw.keyboard.lid = yes
+  ```
+- 启动前检查受管实例 `config.ini`，若发现历史遗留的 `hw.keyboard = no`，在 UI 显示非侵入式修复徽章并支持 CLI `nexus-droid hardware repair-keyboard <avd>`（受保护外部 AVD 严禁自动改写）。
+
+#### 2. `ShortcutBridgeEngine`（精准 PID 范围 `CGEventTap` + `Cmd+V` 混合 UTF-8 粘贴）
+
+```mermaid
+sequenceDiagram
+    participant User as 用户 (模拟器窗口聚焦)
+    participant Tap as ShortcutBridgeEngine (CGEventTap)
+    participant Filter as ClipboardPrivacyFilter
+    participant GRPC as EmulatorGRPCClient (libcurl h2c)
+    participant QEMU as Emulator Qt 窗口 (已验证 PID)
+
+    User->>Tap: 按下 Cmd + V (keyCode=9, flags=Command)
+    Tap->>Tap: 校验 frontmostPID ∈ runningEmulatorPIDs？
+    alt 非模拟器前台 或 命中系统键 (Cmd+Q/W/H/M/Tab/Space)
+        Tap-->>QEMU: 原样放行，零干预
+    else 命中白名单编辑键 Cmd+C / X / A / Z
+        Tap->>QEMU: 仅将修饰位 Command 改写为 Control (不改物理键码)
+        Note over GRPC,QEMU: 若为 Cmd+C/X，streamClipboard 自动回传至 Mac 剪贴板
+    else 命中 Cmd+V (智能 UTF-8/中文粘贴)
+        Tap->>Tap: 吞掉原始 Cmd+V keyDown，进入异步粘贴管线
+        Tap->>Filter: 读取 NSPasteboard.general 并执行对称隐私检查
+        alt 命中密码管理器 / ConcealedType / 敏感凭据
+            Filter-->>User: 阻断同步 + 显示轻提示 "敏感内容已拦截"
+        else 安全 UTF-8 文本 (含中英文/Emoji/多行)
+            Filter->>GRPC: setClipboard(ClipData(utf8)) (5ms 级持久 h2c)
+            GRPC-->>Tap: HTTP/2 200 + grpc-status: 0 ACK
+            Tap->>QEMU: 合成发送单次 Ctrl+V (postToPid: emuPID)
+        end
+    end
+```
+
+- **防卡键与容错机制**：
+  - 监听 `kCGEventTapDisabledByTimeout` 与 `kCGEventTapDisabledByUserInput`，自动尝试 `CGEvent.tapEnable(tap:enable:true)` 并在连续超时时熔断回退至安全模式，绝不拖慢系统输入事件管线（`CGEventTap` 回调本身**严格非阻塞**：`Cmd+V` 回调立即返回 `nil` 吞掉事件并派发至高优 `Task` 完成 `setClipboard` + `CGEvent.postToPid`！）；
+  - 仅在 `eventType == .keyDown` 触发混合粘贴，同步吞掉对应的 `Cmd+V` `.keyUp`（防止孤立 `v` 释放事件）；绝不修改 `flagsChanged` 事件，杜绝 `Ctrl`/`Cmd` 修饰键粘滞。
+- **零 TCC 中文输入法直输桥 (`CJKQuickInputBar`)**：
+  - 呼出轻量 `NSPanel` 输入条（原生支持 macOS 拼音/Rime/搜狗完整组字候选框）；用户提交后通过 `setClipboard(utf8)` + gRPC `sendKey(Ctrl+V)`（若目标输入框禁止粘贴，可切换 `ADBKeyboard` `ADB_INPUT_B64` 模式）提交纯 UTF-8 文本，并自动调用 `NSRunningApplication(processIdentifier: emuPID)?.activate()` 归还窗口焦点。
+
+---
+
+### 10.4 地区伪装与系统显示语言解耦架构
+
+#### 1. 领域模型升级（消除 `city.defaultLocale` 强耦合）
+```swift
+public enum DisplayLocalePolicy: Codable, Equatable, Sendable {
+    case englishUS                      // "en-US" (默认推荐)
+    case chineseSimplified              // "zh-CN"
+    case customOverride(String)         // 需显式 Opt-in，校验 BCP-47 格式 ^[a-z]{2,3}(-[A-Z][a-z]{3})?(-[A-Z]{2})?$
+
+    public var bcp47Tag: String {
+        switch self {
+        case .englishUS: return "en-US"
+        case .chineseSimplified: return "zh-CN"
+        case .customOverride(let tag): return tag
+        }
+    }
+}
+```
+- **核心代码修改边界（供主开发精准定位）**：
+  1. `DroidModels.swift:725-733`：将 `CityGPSPreset.defaultLocale` 语义明确为 `suggestedRegionalLocale`（仅供高级手动覆写参考，不再作为默认系统语言）；在 `DeviceIdentity` 增加 `displayLocalePolicy: DisplayLocalePolicy = .englishUS`（向后兼容旧 JSON 解码：已有 `locale == "zh-CN"` 映射 `.chineseSimplified`，`"en-US"` 映射 `.englishUS`，其余保留 `.customOverride` 并提示用户是否切回 `en-US`）；
+  2. `DeviceIdentityEngine.swift:289` (`generateRandomIdentity`)、`:332` (`alignIdentity(_:to:)`)、`:378` (`importMuMuBackup`)：**彻底移除用 `city.defaultLocale` 覆盖 `locale` 的逻辑**！`alignIdentity` 仅对齐 `timezone` 与 `region`（及对应城市的 GPS），完全保持用户的 `displayLocalePolicy` 不变；
+  3. `DeviceIdentityEngine.swift:460,491,553`（持久化与实时生效脚本）：针对 Android 13–16 `LocaleService` 优先级陷阱，同时写入：
+     ```sh
+     resetprop -n persist.sys.locale "$LOCALE_TAG"
+     settings put system system_locales "$LOCALE_TAG"
+     am update-config --locale "$LOCALE_TAG" >/dev/null 2>&1 || true
+     ```
+  4. **既有实例无损纠正**：对已装配的 `AVD_KR_Seoul` 提供一键「恢复系统语言为 en-US / zh-CN（保留首尔时区与 GPS）」动作。
+
+---
+
+### 10.5 手动自定义代理与 Keychain 零明文融合架构
+
+#### 1. 数据流与存储边界
+```swift
+public enum OutboundProxySource: Codable, Equatable, Sendable {
+    case clashPartyNode(nodeName: String, fallbackNodeName: String?)
+    case manualCustom(ManualProxyReference)
+}
+
+public struct ManualProxyReference: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let displayLabel: String
+    public let scheme: ManualProxyScheme    // .socks5 | .http | .https
+    public let maskedEndpoint: String       // 仅保存脱敏展示，如 "socks5://•••:1080"
+    public let udpEnabled: Bool
+    public let tlsEnabled: Bool
+    public let keychainAccount: String      // "manual-proxy:\(avdName):\(id.uuidString)"
+}
+```
+- **`ManualProxyKeychainStore`（基于 `Security.framework`）**：
+  - 使用 `kSecClassGenericPassword`、`kSecAttrService = "dev.nexus.droid.manual-proxy"`、`kSecAttrAccessible = kSecAttrAccessibleWhenUnlockedThisDeviceOnly`、`kSecAttrSynchronizable = kCFBooleanFalse`（禁止 iCloud 同步敏感代理凭据）；
+  - 仅在 `provisionClashMetaVPN` 与连通性预检瞬间读取至内存结构 `ManualProxySecret`，推入设备后立即释放并擦除宿主 `0700` 暂存 YAML；
+  - 实例删除或切回 Clash Party 模式时自动调用 `SecItemDelete` 清理孤立 Keychain 条目。
+- **与 Clash Meta TUN 防漏框架融合 (`ClashNetworkEngine`)**：
+  - `generateManualProxyConfigYAML(secret:)` 构造单节点 `proxies:` 条目（`type: socks5` 或 `type: http`、`tls: true/false`、`udp: secret.scheme == .socks5 ? secret.udpEnabled : false`），包裹在完全相同的安全外壳中（`mode: global`、`allow-lan: false`、`ipv6: false`、`dns.enhanced-mode: redir-host`、IP DoH `proxy-server-nameserver`、`rules: [MATCH,GLOBAL]`），**强制经过 `validateFixedIPConfigYAML` 校验**；
+  - 当协议为 `HTTP`/`HTTPS` 时，显式禁用代理侧 `udp: false` 且保持 `MATCH,GLOBAL`（不添加 `DIRECT` 旁路规则），确保 UDP/DNS 不会绕过 TUN 裸奔泄露真实宿主 IP；
+  - 扩展 `SecretRedactor` 增加正则拦截 `(?i)\b(?:socks5h?|https?)://[^/\s:@]+:[^/\s@]+@[^\s]+` 与 `host:port:user:pass` 格式，杜绝手输凭据出现在报错横幅、日志或 MCP 返回值中。
+
+---
+
+### 10.6 高可靠实时状态机与 4 信号事件驱动同步架构
+
+#### 1. 7 态有限状态机 (`InstanceLifecycleState`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> stopped
+    stopped --> starting : 启动命令 / 检测到新存活 PID
+    starting --> booting : 发现 pid.ini 或 ADB offline
+    booting --> running : gRPC booted=true 或 sys.boot_completed=1
+    running --> unresponsive : gRPC 心跳停滞 ≥ 15s 且 ADB 无响应
+    unresponsive --> running : 心跳恢复
+    running --> stopping : 用户点击停止 / CLI stop
+    booting --> stopping : 取消启动 / 停止
+    unresponsive --> stopping : 强制重启 / 停止
+    starting --> crashed : kqueue NOTE_EXIT (非零退出)
+    booting --> crashed : kqueue NOTE_EXIT (非零退出)
+    running --> stopped : kqueue NOTE_EXIT (正常退出=0)
+    running --> crashed : kqueue NOTE_EXIT (异常退出/OOM/信号)
+    stopping --> stopped : kqueue NOTE_EXIT 确认进程消亡
+    crashed --> starting : 重新启动
+    crashed --> stopped : 用户确认/清除告警
+```
+
+> **正交所有权模型**：`protectionState`（`managed` / `externalProtected` / `externalUnlocked`）与运行态严格正交。`externalProtected` 允许实时观测运行态、聚焦窗口与打开只读终端，同时硬门禁一切写入/Root/改机/删除操作，彻底解决“外部运行中实例显示异常或无状态”的割裂问题。
+
+#### 2. `InstanceStateReconcilerActor` 四信号融合设计
+
+```mermaid
+flowchart LR
+    S1["信号 1：kqueue EVFILT_PROC\nDispatchSource.makeProcessSource(.exit)\n(5ms 内核级进程退出回调)"] --> REC["InstanceStateReconcilerActor\n(单调 generation 序列化状态归并)"]
+    S2["信号 2：avd/running 目录监听\nDispatchSource.makeFileSystemObjectSource\n(pid_{pid}.ini 增删 + kill(pid,0) + proc_pidpath 门禁)"] --> REC
+    S3["信号 3：ADB 持久推送流\nNWConnection 127.0.0.1:5037\nhost:track-devices (0 fork, 瞬断防抖)"] --> REC
+    S4["信号 4：自适应低频 Watchdog\n(仅运行态 3s libproc/gRPC 心跳 +\n15s/休眠唤醒全量对账)"] --> REC
+    REC -->|"AsyncStream(WorkspaceSnapshot)\n(单调递增 generation 防乱序)"| VM["@MainActor DroidViewModel\n(自动清理退出实例全部瞬态缓存)"]
+```
+
+#### 3. 关键工程不变量（根治全部 6 处状态漂移缺陷）
+1. **内核级退出感知 (`ProcessExitMonitor`)**：`startInstance` 必须保留 `launchDetached` 返回的 `pid_t` 并立即注册 `DispatchSource.makeProcessSource(identifier: pid, eventMask: [.exit])`；同时对外部启动发现的 `pid_{pid}.ini` 同样注册该监听器。触发 `.exit` 时毫秒级取消源（防 `kqueue` 描述符泄漏）、推进状态至 `stopped`/`crashed`、并原子清理该实例的 `egressByAVD`、`rootStatusByAVD`、`snapshotsByAVD`、`installedAppsByAVD`、`logcatByAVD` 与 `clipboardSyncTargetAVD`。
+2. **强制 PID 存活与防复用门禁 (`LivePIDVerifier`)**：任何读取 `pid_{pid}.ini` 的路径（`PortAllocator`、`EmulatorGRPCClient`、`InstanceStateReconcilerActor`）必须同时通过：① `kill(pid, 0) == 0 || errno == EPERM`；② `proc_pidpath(pid)` 包含 `qemu-system` 或 `emulator`（防止 OS 复用了同一 PID 给无关进程）。死亡 `.ini` 自动忽略不占端口。
+3. **ADB `host:track-devices` 持久流与防抖保护**：
+   - 使用 `NWConnection` 长连接 `127.0.0.1:5037` 发送 `0012host:track-devices`，按 4 字节 ASCII 十六进制长度帧实时接收设备变化；解析 `emu avd name` 时严格过滤 `ERROR` 与 `KO:` 前缀；
+   - **瞬断免疫不变量**：当 ADB 通道断开或单个设备瞬时丢失，但 `LivePIDVerifier` 仍确认对应 QEMU PID 存活时，绝不将状态降级为 `stopped`，且不清空 `egressByAVD` 或终止剪贴板同步，仅标记 `adbTransportDegraded = true` 并等待 3 秒重连自愈。
+4. **幂等三阶段停机算法 (`stopInstance`)**：
+   - 状态置为 `.stopping` → 阶段 1：若有在线 gRPC/ADB，发送 `setVmState(SHUTDOWN)` / `emu kill`（捕获 `device not found` 视为已停机不报错），等待 `kqueue .exit`（10s）→ 阶段 2：若 PID 仍活，发送 `SIGTERM` 等待 3s → 阶段 3：若仍未退，发送 `SIGKILL` 等待 2s → 核验 `kill(pid, 0) != 0` 后清理该 AVD 残留 `*.lock` 文件，状态收敛为 `.stopped` 并幂等返回成功。
+5. **休眠唤醒与跨进程协同**：订阅 `NSWorkspace.didWakeNotification` 与 `DistributedNotificationCenter`（`dev.nexus.droid.instanceStateChanged`），唤醒或 CLI 变更后立即触发一次带单调 `generation` 编号的全量对账；ViewModel 丢弃任何 `snapshot.generation < currentGeneration` 的过时回调，彻底消灭并发竞态。
+
+---
+
+### 10.7 增量架构决策记录 (ADR-007 ~ ADR-011) 与新增终审红线
+
+#### 增量 ADR 清单
+
+| ADR | 决策主题 | 最终选型 | 核心权衡 |
+|---|---|---|---|
+| **ADR-007** | gRPC 持久传输层 | **macOS 系统 `libcurl` (`CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE`) + 现有零依赖 Protobuf 编解码** | 相比每次 fork `/usr/bin/curl` 消除 ~80 次/分进程创建并压低 `sendKey` 延迟至 `< 2ms`；相比引入 `grpc-swift-2` 保持 0 外部 SPM 依赖与秒级编译。 |
+| **ADR-008** | 替代 QEMU Qt 右侧工具条 | **原生 AppKit `.nonactivatingPanel` 停靠/悬浮控制栏（全量走 gRPC + ADB）** | 彻底绕开 Qt `ToolWindow` 在 macOS Apple Silicon 的点击失效与 `QtWebEngineProcess` 卡死问题；具备 AX 磁吸与零 TCC 悬浮双模式降级。 |
+| **ADR-009** | `Cmd+C/V/X/A/Z` 与中文输入法策略 | **三层方案：`hw.keyboard=yes` + 显式授权 PID 白名单 `CGEventTap`（`Cmd+V` 先 gRPC 剪贴板再 `Ctrl+V`）+ 零 TCC `CJKQuickInputBar`** | 避免向非模拟器应用泄露钩子、严禁劫持 macOS 系统快捷键，且通过原生输入框桥完美规避 QEMU `evdev` 不支持中文键码的底层限制。 |
+| **ADR-010** | 地区伪装与系统语言解耦 | **`GeoAlignmentPolicy` ⊥ `DisplayLocalePolicy`（默认 `en-US`，可选 `zh-CN`，其他语言显式覆写）** | 根除韩国/日本节点把系统 UI 变成不可读小语种的痛点，兼顾海外账号低风控与人工可操作性，并双写 `persist.sys.locale` + `system_locales` 适配 Android 13–16。 |
+| **ADR-011** | 手动代理与状态机同步 | **手动代理统一进 Clash Meta TUN + macOS Keychain 零明文；状态同步升级为 `kqueue` + `pid.ini` + ADB `track-devices` + Watchdog 四信号事件机** | 手动代理天然继承防 DNS/IPv6 泄露红线且零凭据落盘；事件驱动状态机将退出感知从 4s 缩短至 < 500ms 并消除僵尸/瞬断漂移。 |
+
+#### 新增终审官 P0 一票否决红线（延续 8.2 节）
+- ❌ **红线 8（系统语言越权篡改）**：绑定首尔/东京等非英语/中文地区节点或执行城市对齐时，未经用户显式选择 `.customOverride`，自动将系统 `locale` / `system_locales` 改为 `ko-KR`/`ja-JP` 等小语种。
+- ❌ **红线 9（物理键盘缺失或系统快捷键劫持）**：新建受管 AVD 仍写入 `hw.keyboard=no`；或 `CGEventTap` 在非模拟器前台进程触发、或拦截 `Cmd+Q/W/H/M/Tab/Space` 等系统快捷键、或在未授辅助功能权限时崩溃。
+- ❌ **红线 10（手动代理凭据落盘或旁路泄露）**：手动输入的代理 IP/用户名/密码以明文出现在 `workspace.json`、日志、报错提示、MCP 返回或 Git 中；或手输代理绕过 Clash Meta TUN 直接退化为不防漏的裸 HTTP 代理。
+- ❌ **红线 11（状态机鬼影/僵尸与误清状态）**：外部关闭模拟器后 > 1 秒仍显示 `running` 或残留已退出实例的 Root/应用/出口状态；或 `pid_*.ini` 未做 `kill(pid, 0)` + `proc_pidpath` 校验导致端口耗尽或误报在线；或单次 ADB 抖动误停剪贴板同步。
+- ❌ **红线 12（侧栏控制面回归进程风暴或损坏媒体）**：持续轮询/高频侧栏按键仍高频 fork `/usr/bin/curl`；或录屏停止采用 `SIGKILL` 导致拉取的 MP4 损坏无法播放。
+
+---
+
+### 10.8 Nexus Paste (原 NemessixPaste 0.3.x) ↔ Nexus Droid 跨产品剪贴板互通协议 (`Interop v1`)
+
+为打通同家族两大桌面工具（**NemessixPaste → Nexus Paste** 与 **Nexus Droid**），定义轻量、零网络暴露、向后兼容更名的双边契约：
+
+#### 1. 架构协同全景
+
+```mermaid
+sequenceDiagram
+    participant Paste as Nexus Paste (0.3.x)\nMacAppWindowManager + paste_profile.rs
+    participant Bridge as Nexus Droid Interop Bridge\n(interop.sock [0600] / CLI 降级)
+    participant Droid as NexusDroidCore\n(gRPC h2c + ADB Push + MediaScanner)
+    participant AVD as Target Android Emulator\n(已校验 PID 映射至唯一 AVD)
+
+    Note over Paste,AVD: 场景：用户在模拟器窗口内呼出 Nexus Paste 选中文本/图片/文件粘贴
+    Paste->>Paste: 1. 捕获前台无 BundleID 进程 (合成 ID: unbundled.qemu-system-aarch64 + PID)
+    Paste->>Paste: 2. paste_profile.rs 命中 TargetAppFamily::AndroidEmulator
+    Paste->>Paste: 3. 立即收起 Shelf (hideSearchWindow) 并归还焦点至 targetPID
+    alt 检测到 Nexus Droid interop.sock 在线
+        Paste->>Bridge: 4. 发送 JSON Interop v1 投递请求 (targetPID, kind, payload/paths, explicitUserAction=true)
+        Bridge->>Droid: 5. 校验 getpeereid 同 UID + 映射 targetPID → avdName/serial/grpcPort
+        Droid->>AVD: 6a. Text: gRPC setClipboard(utf8) + sendKey(Ctrl+V)
+        Droid->>AVD: 6b. Image: adb push /sdcard/Pictures/NexusPaste/ + MEDIA_SCANNER
+        Droid->>AVD: 6c. File/APK: adb push /sdcard/Download/NexusPaste/ (APK 可选 install)
+        Droid-->>Paste: 7. 返回 delivered / fallback JSON 回执 (零 Cmd+V 误触发)
+    else Nexus Droid 未运行 (独立 Android Studio AVD 降级)
+        Paste->>AVD: 写入 NSPasteboard (附来源标记) + 归还焦点 + 注入 Ctrl+V (非 Cmd+V!)
+    end
+```
+
+#### 2. 共享 `NSPasteboard` 来源标记与双边防回环协议
+- **统一 UTI 标记（平滑兼容更名）**：
+  - Nexus Paste 出站标记：`com.destroyedteam.nemessixpaste`（现有）+ `dev.nexus.paste.origin`（0.3.x 新增）；
+  - Nexus Droid 出站标记（Android → Mac）：`dev.nexus.droid.origin`（UTF-8 JSON：`{"avdName":"...","kind":"text|image|file","ts":...}`）。
+- **双边防碰撞规则**：
+  1. **Nexus Droid 侧**：保留 `ConcealedType` / 密码管理器 / 敏感凭据正则硬拦截；对携带 `com.destroyedteam.nemessixpaste` / `dev.nexus.paste.origin` 的非敏感条目允许同步（不被 `TransientType` 误杀）；自动忽略自身 `dev.nexus.droid.origin` 防回环；
+  2. **Nexus Paste 侧**：读取到 `dev.nexus.droid.origin` 时正常入库并展示 `Nexus Droid · {avdName}` 来源徽章，绝不回推到源 AVD，且不因 `LazyFilePasteboardProvider` 触发重复采集。
+
+#### 3. 本地互通桥接口规范 (`~/Library/Application Support/NexusDroid/interop.sock`)
+- **安全边界**：Unix Domain Socket 权限 `0600`，`accept` 时通过 `getpeereid(fd, &euid, &egid)` 强制校验 `euid == geteuid()`（仅限本机同用户进程），绝不监听 TCP；CLI 降级入口 `nexus-droid interop-deliver --pid <emuPid> --stdin-json`。
+- **请求/响应载荷（`schema: "nexus.paste.interop.v1"`）**：
+  ```json
+  {
+    "schema": "nexus.paste.interop.v1",
+    "requestId": "uuid",
+    "sourceApp": "dev.nexus.paste",
+    "targetPid": 66531,
+    "explicitUserTrigger": true,
+    "kind": "text | image | files | composite",
+    "text": "UTF-8 string (optional)",
+    "filePaths": ["/abs/path/to/img_or_file"],
+    "apkInstallPolicy": "ask | push_only | auto_install",
+    "clearGuestClipboardAfterSec": 0
+  }
+  ```
+- **安全校验铁律**：
+  - 校验 `targetPid` 必须属于运行中的 `qemu-system` / `emulator` 且非 `externalProtected`（外部受保护 AVD 仅允许纯文本剪贴板，禁止未经授权的 APK 自动安装与磁盘写入）；
+  - 所有推送至 `/sdcard/Pictures/NexusPaste/` 与 `/sdcard/Download/NexusPaste/` 的文件名严格剥离路径分隔符与 `..`（防路径穿越），单文件大小与总批次受显式上限保护；
+  - `explicitUserTrigger == false` 时必须经过全量 `ClipboardPrivacyFilter` 阻断敏感凭据；`explicitUserTrigger == true` 时单次定向投递目标 PID 对应 AVD，严禁跨实例广播。
+
+#### 4. 增量 ADR 与终审红线补充
+- **ADR-012（跨产品互通解耦）**：采用同 UID 本地 Unix Socket (`interop.sock`) + `NSPasteboard` 双命名空间标记，而非直接耦合 JVM/Rust/Swift 运行时库，使 **Nexus Paste (Kotlin/Rust)** 与 **Nexus Droid (Swift 6)** 可独立发版、优雅降级且无缝过渡至 `Nexus Paste` 品牌更名。
+- ❌ **红线 13（Nexus Paste 家族互通回归）**：在运行中的 Android Emulator (`qemu-system-aarch64`, `bundleIdentifier == nil`) 前台窗口呼出 Nexus Paste 执行粘贴后，若面板未自动收起、误粘贴到背后其他应用、触发 Mac↔Android 剪贴板死循环，或图片/文件投递存在路径穿越/越权安装受保护外部 AVD，一律判定不通过。

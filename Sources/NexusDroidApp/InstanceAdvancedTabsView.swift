@@ -45,8 +45,13 @@ struct IdentityTabView: View {
                                 showMuMuSheet = true
                             }
                             NexusActionButton(localization.tr("随机全套指纹", "Randomize All"), systemImage: "shuffle", variant: .secondary, size: .mini) {
+                                let prevLocale = identity.locale
+                                let prevOverride = identity.allowNonDefaultLocale
                                 let preset = DeviceIdentityEngine.presetLibrary.first(where: { $0.id == selectedPresetID }) ?? DeviceIdentityEngine.presetLibrary[0]
-                                identity = DeviceIdentityEngine.generateRandomIdentity(from: preset)
+                                var generated = DeviceIdentityEngine.generateRandomIdentity(from: preset)
+                                generated.allowNonDefaultLocale = prevOverride
+                                generated.locale = DeviceIdentity.normalizedDisplayLocale(prevLocale, allowNonDefault: prevOverride)
+                                identity = generated
                             }
                         }
                     }
@@ -56,7 +61,12 @@ struct IdentityTabView: View {
                         localization: localization,
                         listHeight: 220
                     ) { preset in
-                        identity = DeviceIdentityEngine.generateRandomIdentity(from: preset)
+                        let prevLocale = identity.locale
+                        let prevOverride = identity.allowNonDefaultLocale
+                        var generated = DeviceIdentityEngine.generateRandomIdentity(from: preset)
+                        generated.allowNonDefaultLocale = prevOverride
+                        generated.locale = DeviceIdentity.normalizedDisplayLocale(prevLocale, allowNonDefault: prevOverride)
+                        identity = generated
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -106,6 +116,62 @@ struct IdentityTabView: View {
                             .fixedSize()
                     }
 
+                    Divider().opacity(0.5)
+
+                    // Req 1: System Display Language (Default strictly en-US / zh-CN; explicit opt-in override)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(s.identityDisplayLanguage)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(s.identityDisplayLanguageNote)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            NexusSegmentedControl(
+                                options: PreferredDisplayLocale.allCases,
+                                selection: Binding(
+                                    get: {
+                                        let normalized = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: false)
+                                        return PreferredDisplayLocale(rawValue: normalized) ?? .englishUS
+                                    },
+                                    set: { picked in
+                                        identity.allowNonDefaultLocale = false
+                                        identity.locale = picked.rawValue
+                                    }
+                                ),
+                                title: { loc in
+                                    switch loc {
+                                    case .englishUS: return "English (en-US)"
+                                    case .chineseCN: return "简体中文 (zh-CN)"
+                                    }
+                                }
+                            )
+                            .disabled(identity.allowNonDefaultLocale)
+                            .opacity(identity.allowNonDefaultLocale ? 0.55 : 1.0)
+                        }
+
+                        HStack(spacing: 12) {
+                            Toggle(s.identityOverrideLocale, isOn: $identity.allowNonDefaultLocale)
+                                .toggleStyle(NexusSwitchStyle())
+                                .font(.system(size: 11.5))
+                                .onChange(of: identity.allowNonDefaultLocale) { _, allowCustom in
+                                    if !allowCustom {
+                                        identity.locale = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: false)
+                                    }
+                                }
+
+                            if identity.allowNonDefaultLocale {
+                                TextField(s.identityCustomLocalePlaceholder, text: $identity.locale)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(NexusTokens.monoCaption)
+                                    .frame(maxWidth: 220)
+                            }
+                            Spacer()
+                        }
+                    }
+
                     HStack {
                         Text(s.identityPersistHint)
                             .font(.system(size: 11))
@@ -117,7 +183,13 @@ struct IdentityTabView: View {
                             variant: .primary,
                             size: .regular
                         ) {
-                            Task { await viewModel.applyIdentity(for: instance, identity: identity) }
+                            var normalized = identity
+                            normalized.locale = DeviceIdentity.normalizedDisplayLocale(
+                                identity.locale,
+                                allowNonDefault: identity.allowNonDefaultLocale
+                            )
+                            identity = normalized
+                            Task { await viewModel.applyIdentity(for: instance, identity: normalized) }
                         }
                         .disabled(viewModel.isBusy(instance.name))
                     }
@@ -376,8 +448,76 @@ struct RootModulesTabView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                recommendationRowAccessory(for: kind)
                             }
                             .padding(.vertical, 3)
+                        }
+                    }
+
+                    Divider().opacity(0.5)
+
+                    // Action bar wired directly to checkedRecommendations (zero dead UI controls)
+                    HStack(spacing: 8) {
+                        let hasBuiltin = checkedRecommendations.contains(.magisk) || checkedRecommendations.contains(.zygisk)
+                        let hasZipModules = !checkedRecommendations.intersection([.lsposed, .playIntegrityFix, .shamiko]).isEmpty
+                        let hasSystemCA = checkedRecommendations.contains(.systemCA)
+                        let hasFrida = checkedRecommendations.contains(.fridaServer)
+
+                        Text(
+                            checkedRecommendations.isEmpty
+                                ? localization.tr("勾选上方推荐项以批量执行或快速导入对应模块。", "Check recommended items above to execute built-in steps or import archives.")
+                                : localization.tr("已勾选 \(checkedRecommendations.count) 项推荐组件", "\(checkedRecommendations.count) recommended item(s) selected")
+                        )
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+
+                        Spacer()
+
+                        if hasBuiltin {
+                            NexusActionButton(
+                                localization.tr("执行已选内置项 (Root/Zygisk)", "Apply Built-in (Root/Zygisk)"),
+                                systemImage: "bolt.shield.fill",
+                                variant: .primary,
+                                size: .mini
+                            ) {
+                                applySelectedBuiltinRecommendations()
+                            }
+                            .disabled(instance.isProtected || !isRunning || viewModel.isBusy(instance.name))
+                        }
+
+                        if hasZipModules {
+                            NexusActionButton(
+                                localization.tr("导入模块 .zip", "Import Module .zip"),
+                                systemImage: "doc.zipper",
+                                variant: .secondary,
+                                size: .mini
+                            ) {
+                                pickAndInstallModuleZip()
+                            }
+                            .disabled(instance.isProtected || !isRunning || viewModel.isBusy(instance.name))
+                        }
+
+                        if hasSystemCA {
+                            NexusActionButton(
+                                localization.tr("配置系统 CA", "Configure CA"),
+                                systemImage: "checkmark.seal",
+                                variant: .secondary,
+                                size: .mini
+                            ) {
+                                viewModel.selectedTab = .networkIP
+                            }
+                        }
+
+                        if hasFrida {
+                            NexusActionButton(
+                                localization.tr("部署 Frida", "Deploy Frida"),
+                                systemImage: "ladybug.fill",
+                                variant: .secondary,
+                                size: .mini
+                            ) {
+                                pickAndInstallFrida()
+                            }
+                            .disabled(instance.isProtected || !isRunning || viewModel.isBusy(instance.name))
                         }
                     }
                 }
@@ -438,6 +578,60 @@ struct RootModulesTabView: View {
         }
     }
 
+    @ViewBuilder
+    private func recommendationRowAccessory(for kind: RecommendedModuleKind) -> some View {
+        switch kind {
+        case .magisk:
+            if rootStatus.isRooted {
+                NexusBadgePill(text: s.rootRooted, tint: NexusTokens.liveForeground(for: colorScheme))
+            } else {
+                NexusActionButton(localization.tr("安装", "Install"), variant: .secondary, size: .mini) {
+                    showRootConfirm = true
+                }
+                .disabled(instance.isProtected || !isRunning || viewModel.isBusy(instance.name))
+            }
+        case .zygisk:
+            if rootStatus.zygiskEnabled {
+                NexusBadgePill(text: s.labelEnabled, tint: NexusTokens.liveForeground(for: colorScheme))
+            } else {
+                NexusActionButton(localization.tr("启用", "Enable"), variant: .secondary, size: .mini) {
+                    Task { await viewModel.setZygisk(for: instance, enabled: true) }
+                }
+                .disabled(instance.isProtected || !isRunning || !rootStatus.isRooted || viewModel.isBusy(instance.name))
+            }
+        case .lsposed, .playIntegrityFix, .shamiko:
+            NexusActionButton(localization.tr("选择 .zip", "Pick .zip"), variant: .secondary, size: .mini) {
+                pickAndInstallModuleZip()
+            }
+            .disabled(instance.isProtected || !isRunning || viewModel.isBusy(instance.name))
+        case .systemCA:
+            NexusActionButton(localization.tr("网络页注入", "Network Tab"), variant: .secondary, size: .mini) {
+                viewModel.selectedTab = .networkIP
+            }
+        case .fridaServer:
+            NexusActionButton(localization.tr("选择二进制", "Pick Binary"), variant: .secondary, size: .mini) {
+                pickAndInstallFrida()
+            }
+            .disabled(instance.isProtected || !isRunning || viewModel.isBusy(instance.name))
+        }
+    }
+
+    private func applySelectedBuiltinRecommendations() {
+        if checkedRecommendations.contains(.magisk) && !rootStatus.isRooted {
+            showRootConfirm = true
+            return
+        }
+        if checkedRecommendations.contains(.zygisk) {
+            if !rootStatus.isRooted {
+                viewModel.reportErrorMessage(localization.tr("请先完成 Magisk Root 后再开启 Zygisk。", "Install Magisk Root before enabling Zygisk."))
+                return
+            }
+            Task { await viewModel.setZygisk(for: instance, enabled: true) }
+        } else {
+            viewModel.showToast(localization.tr("所选内置组件已处于就绪状态", "Selected built-in components are already active"), kind: .info)
+        }
+    }
+
     private func pickAndInstallModuleZip() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
@@ -478,6 +672,17 @@ struct NetworkTabView: View {
     @State private var pendingCACertURL: URL? = nil
     @State private var showCAConfirmAlert: Bool = false
 
+    // Req 5: Manual Custom Proxy state (password is never persisted to metadata or logs)
+    @State private var manualURI: String = ""
+    @State private var manualScheme: ManualProxyScheme = .socks5
+    @State private var manualHost: String = ""
+    @State private var manualPort: String = ""
+    @State private var manualUsername: String = ""
+    @State private var manualPassword: String = ""
+    @State private var manualLabel: String = ""
+    @State private var manualCityPreset: CityGPSPreset? = nil
+    @State private var manualLockdown: Bool = true
+
     private var s: DroidStrings { localization.strings }
     private var isRunning: Bool { instance.state == .running }
 
@@ -489,6 +694,13 @@ struct NetworkTabView: View {
         self._proxyHost = State(initialValue: instance.metadata.packetCapture.hostProxyHost)
         self._proxyPort = State(initialValue: String(instance.metadata.packetCapture.hostProxyPort))
         self._selectedThrottle = State(initialValue: instance.metadata.networkProfile)
+        if let summary = instance.metadata.manualProxySummary {
+            self._manualScheme = State(initialValue: summary.scheme)
+            self._manualHost = State(initialValue: summary.host)
+            self._manualPort = State(initialValue: String(summary.port))
+            self._manualUsername = State(initialValue: summary.username ?? "")
+        }
+        self._manualCityPreset = State(initialValue: instance.metadata.boundCityPreset)
     }
 
     private var filteredNodes: [ClashProxyNode] {
@@ -649,6 +861,9 @@ struct NetworkTabView: View {
                 }
             }
 
+            // Req 5: Manual Custom Proxy Card (HTTP / SOCKS5 + URI Quick-Parse + Safety Advisory)
+            manualCustomProxyCard
+
             // Packet Capture & System CA Card
             LiquidGlassCard(
                 padding: 14,
@@ -732,7 +947,7 @@ struct NetworkTabView: View {
                 }
             }
 
-            // Virtual Network Throttling Card
+            // Virtual Network Throttling Card (Defect 3 fix: explicit Apply — never fires on view appear/switch!)
             LiquidGlassCard(padding: 14) {
                 HStack(spacing: 12) {
                     NexusSectionHeader(s.networkThrottle, subtitle: localization.tr("模拟弱网 / 蜂窝延迟与限速", "Simulate cellular speed & latency profiles"), systemImage: "antenna.radiowaves.left.and.right")
@@ -743,11 +958,17 @@ struct NetworkTabView: View {
                     }
                     .labelsHidden()
                     .frame(width: 170)
-                    .disabled(!isRunning)
-                    .onChange(of: selectedThrottle) { _, newProfile in
-                        guard isRunning else { return }
-                        Task { await viewModel.setNetworkProfile(for: instance, profile: newProfile) }
+                    .disabled(!isRunning || instance.isProtected)
+
+                    NexusActionButton(
+                        s.actionApply,
+                        systemImage: "checkmark",
+                        variant: selectedThrottle != instance.metadata.networkProfile ? .primary : .secondary,
+                        size: .compact
+                    ) {
+                        Task { await viewModel.setNetworkProfile(for: instance, profile: selectedThrottle) }
                     }
+                    .disabled(!isRunning || instance.isProtected || viewModel.isBusy(instance.name))
                 }
             }
         }
@@ -758,6 +979,21 @@ struct NetworkTabView: View {
             selectedThrottle = instance.metadata.networkProfile
             pendingCACertURL = nil
             showCAConfirmAlert = false
+            manualURI = ""
+            manualPassword = ""
+            manualLabel = ""
+            manualCityPreset = instance.metadata.boundCityPreset
+            if let summary = instance.metadata.manualProxySummary {
+                manualScheme = summary.scheme
+                manualHost = summary.host
+                manualPort = String(summary.port)
+                manualUsername = summary.username ?? ""
+            } else {
+                manualScheme = .socks5
+                manualHost = ""
+                manualPort = ""
+                manualUsername = ""
+            }
         }
         .alert(
             localization.tr("安装系统 CA 证书？", "Install System CA Certificate?"),
@@ -780,6 +1016,216 @@ struct NetworkTabView: View {
                 )
             )
         }
+    }
+
+    private var manualCustomProxyCard: some View {
+        let parsedPort = Int(manualPort.trimmingCharacters(in: .whitespacesAndNewlines))
+        let isValidInput = !manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (parsedPort.map { (1...65535).contains($0) } ?? false)
+
+        return LiquidGlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                NexusSectionHeader(
+                    s.networkManualProxyTitle,
+                    subtitle: s.networkManualProxySubtitle,
+                    systemImage: "slider.horizontal.below.rectangle"
+                ) {
+                    if let summary = instance.metadata.manualProxySummary {
+                        HStack(spacing: 5) {
+                            NexusBadgePill(
+                                text: "\(summary.scheme.rawValue.uppercased()) \(summary.host):\(summary.port)",
+                                systemImage: "checkmark.shield.fill",
+                                tint: NexusTokens.liveForeground(for: colorScheme)
+                            )
+                            if summary.hasAuth {
+                                NexusBadgePill(
+                                    text: summary.username.map { "Keychain · \($0)" } ?? "Keychain Auth",
+                                    systemImage: "key.fill",
+                                    tint: NexusTokens.accentForeground(for: colorScheme)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Calm Amber Safety Advisory Banner
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        .padding(.top, 1)
+                    Text(s.networkManualProxyWarning)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(NexusTokens.warning.opacity(colorScheme == .dark ? 0.16 : 0.11))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(NexusTokens.warning.opacity(0.32), lineWidth: 0.75)
+                )
+
+                // Quick URI Paste & Parse
+                HStack(spacing: 8) {
+                    TextField(
+                        localization.tr("快捷粘贴代理 URI：socks5://user:pass@host:port 或 http://…", "Quick URI: socks5://user:pass@host:port or http://…"),
+                        text: $manualURI
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(NexusTokens.monoCaption)
+
+                    NexusActionButton(
+                        s.networkManualProxyParseURI,
+                        systemImage: "wand.and.rays",
+                        variant: .secondary,
+                        size: .compact
+                    ) {
+                        if let parsed = viewModel.parseManualProxyURI(manualURI) {
+                            manualScheme = parsed.scheme
+                            manualHost = parsed.host
+                            manualPort = String(parsed.port)
+                            manualUsername = parsed.username ?? ""
+                            manualPassword = parsed.password ?? ""
+                            if let lbl = parsed.label, !lbl.isEmpty {
+                                manualLabel = lbl
+                            }
+                            manualURI = ""
+                        }
+                    }
+                    .disabled(manualURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                // Protocol, Host, Port Row
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(s.networkProxyScheme)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        NexusSegmentedControl(
+                            options: ManualProxyScheme.allCases,
+                            selection: $manualScheme,
+                            title: { $0.rawValue.uppercased() }
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(s.networkProxyHost)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        TextField("1.2.3.4 / proxy.example.com", text: $manualHost)
+                            .textFieldStyle(.roundedBorder)
+                            .font(NexusTokens.monoCaption)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(s.networkProxyPort)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        TextField("1080", text: $manualPort)
+                            .textFieldStyle(.roundedBorder)
+                            .font(NexusTokens.monoCaption)
+                            .frame(width: 82)
+                            .onChange(of: manualPort) { _, newValue in
+                                let digits = newValue.filter(\.isNumber)
+                                if digits != newValue { manualPort = digits }
+                            }
+                    }
+                }
+
+                // Optional Auth & Label Row
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(localization.tr("用户名（可选）", "Username (Optional)"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        TextField(s.labelOptional, text: $manualUsername)
+                            .textFieldStyle(.roundedBorder)
+                            .font(NexusTokens.monoCaption)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(localization.tr("密码（可选 · 仅存 Keychain）", "Password (Optional · Keychain)"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        SecureField("••••••••", text: $manualPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .font(NexusTokens.monoCaption)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(localization.tr("备注标签（可选）", "Label (Optional)"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        TextField(localization.tr("例如 KR 独立住宅", "e.g. KR Custom Res"), text: $manualLabel)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5))
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    HStack(spacing: 6) {
+                        Text(s.wizardBindCity)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Picker("", selection: $manualCityPreset) {
+                            Text(localization.tr("不改 GPS", "Keep GPS")).tag(CityGPSPreset?.none)
+                            ForEach(CityGPSPreset.allCases) { city in
+                                Text(s.cityTitle(city)).tag(CityGPSPreset?.some(city))
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 145)
+                    }
+
+                    Toggle(localization.tr("Always-on 锁定", "Lockdown"), isOn: $manualLockdown)
+                        .toggleStyle(NexusSwitchStyle())
+                        .font(.system(size: 11.5))
+
+                    Spacer()
+
+                    NexusActionButton(
+                        s.networkManualProxyApply,
+                        systemImage: "checkmark.shield.fill",
+                        variant: .primary,
+                        size: .regular
+                    ) {
+                        guard let port = parsedPort else { return }
+                        let cleanHost = manualHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanUser = manualUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cleanPass = manualPassword
+                        let cleanLabel = manualLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let cfg = ManualProxyConfig(
+                            scheme: manualScheme,
+                            host: cleanHost,
+                            port: port,
+                            username: cleanUser.isEmpty ? nil : cleanUser,
+                            password: cleanPass.isEmpty ? nil : cleanPass,
+                            label: cleanLabel.isEmpty ? nil : cleanLabel
+                        )
+                        Task {
+                            let ok = await viewModel.bindManualProxy(
+                                for: instance,
+                                config: cfg,
+                                cityPreset: manualCityPreset,
+                                lockdown: manualLockdown
+                            )
+                            if ok {
+                                manualPassword = ""
+                                manualURI = ""
+                            }
+                        }
+                    }
+                    .disabled(instance.isProtected || !isRunning || !isValidInput || viewModel.isBusy(instance.name))
+                }
+            }
+        }
+        .disabled(instance.isProtected)
+        .opacity(instance.isProtected ? 0.65 : 1.0)
     }
 
     private func pickAndInstallCA() {
@@ -815,6 +1261,9 @@ struct ToolkitTabView: View {
 
     private var s: DroidStrings { localization.strings }
     private var isRunning: Bool { instance.state == .running }
+    private var liveActionDisabled: Bool {
+        !isRunning || instance.isProtected || viewModel.isBusy(instance.name)
+    }
 
     private var apps: [InstalledAppInfo] {
         let all = viewModel.installedAppsByAVD[instance.name] ?? []
@@ -840,23 +1289,24 @@ struct ToolkitTabView: View {
                     NexusActionButton(s.toolkitScreenshot, systemImage: "camera.fill", variant: .primary, size: .regular) {
                         Task { await viewModel.captureScreenshot(for: instance) }
                     }
-                    .disabled(!isRunning)
+                    .disabled(liveActionDisabled)
 
                     NexusActionButton(s.toolkitADBTerminal, systemImage: "terminal.fill", variant: .secondary, size: .regular) {
                         viewModel.openADBTerminal(for: instance)
                     }
+                    .disabled(liveActionDisabled)
 
                     Spacer()
 
                     NexusActionButton(localization.tr("刷新应用列表", "Refresh Apps"), systemImage: "app.badge", variant: .secondary, size: .compact) {
                         Task { await viewModel.refreshInstalledApps(for: instance) }
                     }
-                    .disabled(!isRunning)
+                    .disabled(liveActionDisabled)
 
                     NexusActionButton(localization.tr("拉取 Logcat", "Fetch Logcat"), systemImage: "doc.text.magnifyingglass", variant: .secondary, size: .compact) {
                         Task { await viewModel.refreshLogcat(for: instance, lines: logLines) }
                     }
-                    .disabled(!isRunning)
+                    .disabled(liveActionDisabled)
                 }
             }
 
@@ -895,15 +1345,15 @@ struct ToolkitTabView: View {
                                         NexusActionButton(localization.tr("启动", "Launch"), variant: .subtleLive, size: .mini) {
                                             Task { await viewModel.launchApp(for: instance, packageName: app.packageName) }
                                         }
-                                        .disabled(instance.isProtected)
+                                        .disabled(liveActionDisabled)
                                         NexusActionButton(localization.tr("强停", "Stop"), variant: .secondary, size: .mini) {
                                             Task { await viewModel.forceStopApp(for: instance, packageName: app.packageName) }
                                         }
-                                        .disabled(instance.isProtected)
+                                        .disabled(liveActionDisabled)
                                         NexusActionButton(localization.tr("卸载", "Uninstall"), variant: .destructive, size: .mini) {
                                             uninstallTarget = app.packageName
                                         }
-                                        .disabled(instance.isProtected)
+                                        .disabled(liveActionDisabled)
                                     }
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 5)
@@ -940,7 +1390,7 @@ struct ToolkitTabView: View {
                             NexusActionButton(s.actionRefresh, systemImage: "arrow.clockwise", variant: .secondary, size: .mini) {
                                 Task { await viewModel.refreshLogcat(for: instance, lines: logLines) }
                             }
-                            .disabled(!isRunning)
+                            .disabled(liveActionDisabled)
 
                             NexusActionButton(s.toolkitLogcatCopy, systemImage: "doc.on.doc", variant: .secondary, size: .mini) {
                                 NSPasteboard.general.clearContents()
@@ -975,7 +1425,7 @@ struct ToolkitTabView: View {
                 }
             }
         }
-        .task(id: instance.name) {
+        .task(id: "\(instance.name)-\(instance.state.rawValue)") {
             if isRunning {
                 await viewModel.refreshInstalledApps(for: instance, silent: true)
                 await viewModel.refreshLogcat(for: instance, lines: logLines)

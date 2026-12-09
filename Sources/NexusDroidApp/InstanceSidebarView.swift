@@ -67,31 +67,36 @@ struct InstanceSidebarView: View {
 
     private var s: DroidStrings { localization.strings }
 
+    private func isActiveState(_ state: AVDState) -> Bool {
+        state == .running || state == .booting || state == .stopping
+    }
+
     private var filteredInstances: [AVDInstance] {
         viewModel.instances.filter { inst in
             switch filter {
             case .all: break
-            case .running: if inst.state != .running { return false }
-            case .stopped: if inst.state == .running { return false }
+            case .running: if !isActiveState(inst.state) { return false }
+            case .stopped: if isActiveState(inst.state) { return false }
             }
             let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else { return true }
             return inst.name.localizedCaseInsensitiveContains(query)
                 || (inst.metadata.boundProxyNode?.localizedCaseInsensitiveContains(query) ?? false)
+                || (inst.metadata.manualProxySummary?.host.localizedCaseInsensitiveContains(query) ?? false)
                 || "api \(inst.hardware.apiLevel)".localizedCaseInsensitiveContains(query)
         }
     }
 
     private var runningFiltered: [AVDInstance] {
-        filteredInstances.filter { $0.state == .running }
+        filteredInstances.filter { isActiveState($0.state) }
     }
 
     private var stoppedManagedFiltered: [AVDInstance] {
-        filteredInstances.filter { $0.state != .running && !$0.isProtected }
+        filteredInstances.filter { !isActiveState($0.state) && !$0.isProtected }
     }
 
     private var protectedStoppedFiltered: [AVDInstance] {
-        filteredInstances.filter { $0.state != .running && $0.isProtected }
+        filteredInstances.filter { !isActiveState($0.state) && $0.isProtected }
     }
 
     var body: some View {
@@ -185,7 +190,7 @@ struct InstanceSidebarView: View {
                     badgeCount: { option in
                         switch option {
                         case .all: return viewModel.instances.count
-                        case .running: return viewModel.runningInstances.count
+                        case .running: return viewModel.activeInstances.count
                         case .stopped: return viewModel.stoppedInstances.count
                         }
                     }
@@ -382,8 +387,9 @@ struct InstanceSidebarView: View {
         InstanceSidebarCard(
             instance: instance,
             isSelected: viewModel.selectedInstanceName == instance.name,
-            isBusy: viewModel.isBusy(instance.name),
+            isBusy: viewModel.isBusy(instance.name) || instance.state == .booting || instance.state == .stopping,
             isClipboardTarget: viewModel.clipboardSyncTargetAVD == instance.name,
+            isRecording: viewModel.isRecording(instance.name),
             flag: viewModel.countryFlag(for: instance),
             egress: viewModel.resolvedEgress(for: instance),
             rootStatus: viewModel.resolvedRootStatus(for: instance),
@@ -391,11 +397,15 @@ struct InstanceSidebarView: View {
             onSelect: {
                 viewModel.selectedInstanceName = instance.name
             },
+            onOpenSettings: {
+                viewModel.selectedInstanceName = instance.name
+                viewModel.selectedTab = .hardware
+            },
             onPlayStop: {
                 Task {
                     if instance.state == .running {
                         await viewModel.stopInstance(instance)
-                    } else {
+                    } else if instance.state == .stopped || instance.state == .error {
                         await viewModel.startInstance(instance)
                     }
                 }
@@ -412,22 +422,35 @@ struct InstanceSidebarView: View {
                 Button(s.actionRestart) {
                     Task { await viewModel.restartInstance(instance, coldBoot: false) }
                 }
+                Button(localization.tr("快速快照 (Quick Snapshot)", "Quick Snapshot")) {
+                    Task { await viewModel.quickSnapshot(for: instance) }
+                }
+                .disabled(instance.isProtected)
                 Button(s.toolkitADBTerminal) {
                     viewModel.openADBTerminal(for: instance)
                 }
+                .disabled(instance.isProtected)
                 Button(s.toolkitClipboardSync) {
                     viewModel.toggleClipboardSync(for: instance)
                 }
+                .disabled(instance.isProtected)
             } else {
                 Button(s.actionStart) {
                     Task { await viewModel.startInstance(instance, coldBoot: false) }
                 }
+                .disabled(instance.isProtected || instance.state == .booting || instance.state == .stopping)
                 Button(localization.tr("冷启动 (Cold Boot)", "Cold Boot")) {
                     Task { await viewModel.startInstance(instance, coldBoot: true) }
                 }
+                .disabled(instance.isProtected || instance.state == .booting || instance.state == .stopping)
                 Button(localization.tr("无头启动 (Headless)", "Start Headless")) {
                     Task { await viewModel.startInstance(instance, coldBoot: false, headless: true) }
                 }
+                .disabled(instance.isProtected || instance.state == .booting || instance.state == .stopping)
+                Button(s.toolkitADBTerminal) {
+                    viewModel.openADBTerminal(for: instance)
+                }
+                .disabled(instance.isProtected)
             }
 
             Divider()
@@ -436,6 +459,7 @@ struct InstanceSidebarView: View {
                 cloneNewName = "\(instance.name)_Copy"
                 cloneSource = instance
             }
+            .disabled(instance.isProtected)
 
             Button(s.actionRevealInFinder) {
                 NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: instance.avdDirectoryPath)
@@ -481,11 +505,13 @@ private struct InstanceSidebarCard: View {
     let isSelected: Bool
     let isBusy: Bool
     let isClipboardTarget: Bool
+    let isRecording: Bool
     let flag: String?
     let egress: EgressStatus?
     let rootStatus: RootStatus
     let localization: LocalizationStore
     let onSelect: () -> Void
+    let onOpenSettings: () -> Void
     let onPlayStop: () -> Void
     let onDropAPK: @MainActor ([URL]) -> Void
 
@@ -496,8 +522,18 @@ private struct InstanceSidebarCard: View {
     private var statusColor: Color {
         switch instance.state {
         case .running: return NexusTokens.live
-        case .booting: return NexusTokens.warning
+        case .booting, .stopping: return NexusTokens.warning
         case .stopped: return NexusTokens.offline
+        case .error: return NexusTokens.danger
+        }
+    }
+
+    private var stateBadgeTint: Color {
+        switch instance.state {
+        case .running: return NexusTokens.liveForeground(for: colorScheme)
+        case .booting, .stopping: return NexusTokens.warningForeground(for: colorScheme)
+        case .stopped: return NexusTokens.offline
+        case .error: return NexusTokens.dangerForeground(for: colorScheme)
         }
     }
 
@@ -505,22 +541,32 @@ private struct InstanceSidebarCard: View {
         LiquidGlassCard(
             cornerRadius: NexusTokens.radiusCard,
             padding: 10,
-            isHighlighted: isDropTargeted || isSelected,
-            highlightColor: isDropTargeted ? NexusTokens.androidGreen : NexusTokens.brandPrimary
+            isHighlighted: isDropTargeted || isSelected || instance.state == .error,
+            highlightColor: isDropTargeted
+                ? NexusTokens.androidGreen
+                : (instance.state == .error ? NexusTokens.danger : NexusTokens.brandPrimary)
         ) {
             VStack(alignment: .leading, spacing: 7) {
-                // Top Row: Status dot + Name + Play/Stop button
+                // Top Row: Status dot + Name + Quick Settings Gear + Play/Stop button
                 HStack(alignment: .center, spacing: 7) {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 8, height: 8)
                         .shadow(color: instance.state == .running ? NexusTokens.live.opacity(0.6) : .clear, radius: 4)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(instance.name)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        HStack(spacing: 5) {
+                            Text(instance.name)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if isRecording {
+                                Circle()
+                                    .fill(NexusTokens.danger)
+                                    .frame(width: 6, height: 6)
+                                    .help(localization.tr("正在录屏", "Recording screen"))
+                            }
+                        }
 
                         HStack(spacing: 5) {
                             Text("API \(instance.hardware.apiLevel)")
@@ -536,25 +582,41 @@ private struct InstanceSidebarCard: View {
 
                     Spacer(minLength: 4)
 
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                            .frame(width: 24, height: 24)
-                    } else {
+                    HStack(spacing: 4) {
                         NexusIconButton(
-                            systemImage: instance.state == .running ? "stop.fill" : "play.fill",
-                            dimension: 24,
-                            iconSize: 10.5,
-                            isActive: instance.state == .running
+                            systemImage: "gearshape",
+                            dimension: 22,
+                            iconSize: 10
                         ) {
-                            onPlayStop()
+                            onOpenSettings()
                         }
-                        .help(instance.state == .running ? s.actionStop : s.actionStart)
+                        .help(localization.tr("硬件与实例配置", "Instance Hardware & Configuration"))
+
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: 22, height: 22)
+                        } else {
+                            NexusIconButton(
+                                systemImage: instance.state == .running ? "stop.fill" : "play.fill",
+                                dimension: 22,
+                                iconSize: 10,
+                                isActive: instance.state == .running
+                            ) {
+                                onPlayStop()
+                            }
+                            .help(instance.state == .running ? s.actionStop : s.actionStart)
+                        }
                     }
                 }
 
-                // Badges Row: Protected / Country + IP / Root / MITM CA / Clipboard
+                // State Pill + Metadata Badges Row
                 HStack(spacing: 5) {
+                    NexusBadgePill(
+                        text: s.stateTitle(instance.state),
+                        tint: stateBadgeTint
+                    )
+
                     if instance.isProtected {
                         NexusBadgePill(
                             text: "🔒 \(s.sidebarProtected)",
@@ -570,6 +632,11 @@ private struct InstanceSidebarCard: View {
                     } else if let boundNode = instance.metadata.boundProxyNode, !boundNode.isEmpty {
                         NexusBadgePill(
                             text: Self.deduplicatedProxyLabel(boundNode: boundNode, flag: flag),
+                            tint: NexusTokens.infoForeground(for: colorScheme)
+                        )
+                    } else if let manual = instance.metadata.manualProxySummary {
+                        NexusBadgePill(
+                            text: "\(manual.scheme.rawValue.uppercased()) \(manual.host)",
                             tint: NexusTokens.infoForeground(for: colorScheme)
                         )
                     }
@@ -597,20 +664,63 @@ private struct InstanceSidebarCard: View {
                     }
                 }
 
-                // Running Telemetry Row
-                if instance.state == .running {
-                    HStack(spacing: 8) {
-                        if let serial = instance.adbSerial {
-                            Text(serial)
-                                .font(NexusTokens.monoCaption)
-                                .foregroundStyle(.secondary)
+                // Inline Error Summary Chip when .error or lastErrorSummary present
+                if instance.state == .error || (instance.lastErrorSummary?.isEmpty == false) {
+                    if let err = instance.lastErrorSummary, !err.isEmpty {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.octagon.fill")
+                                .font(.system(size: 9.5))
+                            Text(err)
+                                .font(.system(size: 10, weight: .medium))
+                                .lineLimit(2)
                         }
-                        Spacer()
+                        .foregroundStyle(NexusTokens.dangerForeground(for: colorScheme))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(NexusTokens.danger.opacity(colorScheme == .dark ? 0.18 : 0.10))
+                        )
+                    }
+                }
+
+                // Running Telemetry Micro RSS / CPU Progress Bars (Parallels Control Center style)
+                if instance.state == .running {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            if let serial = instance.adbSerial {
+                                Text(serial)
+                                    .font(NexusTokens.monoCaption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let tel = instance.telemetry {
+                                Text(String(format: "%.1f GB · %.0f%% CPU", tel.rssMB / 1024.0, tel.cpuPercent))
+                                    .font(NexusTokens.monoCaption)
+                                    .foregroundStyle(.primary.opacity(0.84))
+                                    .monospacedDigit()
+                            }
+                        }
+
                         if let tel = instance.telemetry {
-                            Text(String(format: "%.1f GB · %.0f%%", tel.rssMB / 1024.0, tel.cpuPercent))
-                                .font(NexusTokens.monoCaption)
-                                .foregroundStyle(.primary.opacity(0.82))
-                                .monospacedDigit()
+                            let ramBudgetMB = max(Double(instance.hardware.ramMB), 1024.0)
+                            let rssRatio = min(max(tel.rssMB / ramBudgetMB, 0.04), 1.0)
+                            let cpuMax = max(Double(instance.hardware.cpuCores) * 100.0, 100.0)
+                            let cpuRatio = min(max(tel.cpuPercent / cpuMax, 0.03), 1.0)
+
+                            HStack(spacing: 8) {
+                                microBar(
+                                    label: "RAM",
+                                    ratio: rssRatio,
+                                    tint: rssRatio > 0.9 ? NexusTokens.warning : NexusTokens.brandPrimary
+                                )
+                                microBar(
+                                    label: "CPU",
+                                    ratio: cpuRatio,
+                                    tint: cpuRatio > 0.8 ? NexusTokens.warning : NexusTokens.live
+                                )
+                            }
                         }
                     }
                 }
@@ -631,6 +741,24 @@ private struct InstanceSidebarCard: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             guard instance.state == .running else { return false }
             return DroppedFileURLCollector.handleDrop(providers: providers, onURLs: onDropAPK)
+        }
+    }
+
+    private func microBar(label: String, ratio: Double, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.secondary)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
+                    Capsule(style: .continuous)
+                        .fill(tint)
+                        .frame(width: max(3, geo.size.width * ratio))
+                }
+            }
+            .frame(height: 3.5)
         }
     }
 

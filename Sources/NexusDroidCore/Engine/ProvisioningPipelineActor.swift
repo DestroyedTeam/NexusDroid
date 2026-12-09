@@ -113,7 +113,7 @@ public actor ProvisioningPipelineActor {
                 let s3Start = Date()
                 onProgress?(.rootAndShellSU, "Patching isolated Magisk ramdisk & granting Shell SU...")
                 let ramdiskURL = try await service.rootInstance(avdName: request.name, hardware: inst.hardware)
-                try? await service.stopInstance(avdName: request.name)
+                try await service.stopInstance(avdName: request.name)
                 _ = try await service.startInstance(avdName: request.name, coldBoot: true, waitForBoot: true)
                 try await service.grantShellPermanentRoot(avdName: request.name)
                 let s3Msg = "Rooted via isolated ramdisk \(ramdiskURL.lastPathComponent) + Shell SU granted"
@@ -126,10 +126,19 @@ public actor ProvisioningPipelineActor {
                 let s4Start = Date()
                 onProgress?(.applyIdentity, "Applying persistent Magisk resetprop identity...")
                 let effectiveIdentity: DeviceIdentity
-                if let city = request.boundCityPreset, (rawIdentity.timezone.isEmpty || rawIdentity.timezone == "UTC") {
-                    effectiveIdentity = DeviceIdentityEngine.alignIdentity(rawIdentity, to: city)
+                if let city = request.boundCityPreset {
+                    effectiveIdentity = DeviceIdentityEngine.alignIdentity(
+                        rawIdentity,
+                        to: city,
+                        allowNonDefaultLocale: rawIdentity.allowNonDefaultLocale
+                    )
                 } else {
-                    effectiveIdentity = rawIdentity
+                    var normalized = rawIdentity
+                    normalized.locale = DeviceIdentity.normalizedDisplayLocale(
+                        rawIdentity.locale,
+                        allowNonDefault: rawIdentity.allowNonDefaultLocale
+                    )
+                    effectiveIdentity = normalized
                 }
                 let verify = try await service.applyIdentityAndVerify(avdName: request.name, identity: effectiveIdentity)
                 guard verify.allMatched else {
@@ -191,11 +200,18 @@ public actor ProvisioningPipelineActor {
             if !clipboardMatched && options.rollbackOnFailure {
                 throw NexusDroidError.verificationFailed(s7Msg)
             }
-        } catch {
+        } catch let pipelineError {
             if options.rollbackOnFailure && createdAVD {
                 try? await service.deleteInstance(avdName: request.name)
             }
-            throw error
+            do {
+                try ProtectedAVDGuard.verifyProtectedBaseline(baseline)
+            } catch let baselineError {
+                throw NexusDroidError.verificationFailed(
+                    "Protected baseline verification failed after provisioning error: \(baselineError.localizedDescription); original error: \(pipelineError.localizedDescription)"
+                )
+            }
+            throw pipelineError
         }
 
         try ProtectedAVDGuard.verifyProtectedBaseline(baseline)

@@ -24,21 +24,21 @@ struct InstanceDetailView: View {
                     .padding(.top, NexusTokens.spaceMD)
                     .padding(.bottom, NexusTokens.spaceSM)
 
-                // Segmented 6-Tab Bar
-                HStack {
+                // Horizontally scrollable Segmented 6-Tab Bar (never clips on narrow windows)
+                ScrollView(.horizontal, showsIndicators: false) {
                     NexusSegmentedControl(
                         options: NexusDroidTab.allCases,
                         selection: $viewModel.selectedTab,
                         title: { tab in s.tabTitle(tab) }
                     )
-                    Spacer()
+                    .padding(.vertical, 1)
                 }
                 .padding(.horizontal, NexusTokens.spaceLG)
                 .padding(.bottom, NexusTokens.spaceSM)
 
                 Divider().opacity(0.5)
 
-                // Active Tab Body
+                // Active Tab Body (each tab keyed with .id(instance.name) to prevent @State leakage across AVDs)
                 ScrollView {
                     VStack(alignment: .leading, spacing: NexusTokens.spaceMD) {
                         switch viewModel.selectedTab {
@@ -48,36 +48,42 @@ struct InstanceDetailView: View {
                                 viewModel: viewModel,
                                 localization: localization
                             )
+                            .id(instance.name)
                         case .hardware:
                             InstanceHardwareTab(
                                 instance: instance,
                                 viewModel: viewModel,
                                 localization: localization
                             )
+                            .id(instance.name)
                         case .identity:
                             IdentityTabView(
                                 instance: instance,
                                 viewModel: viewModel,
                                 localization: localization
                             )
+                            .id(instance.name)
                         case .rootModules:
                             RootModulesTabView(
                                 instance: instance,
                                 viewModel: viewModel,
                                 localization: localization
                             )
+                            .id(instance.name)
                         case .networkIP:
                             NetworkTabView(
                                 instance: instance,
                                 viewModel: viewModel,
                                 localization: localization
                             )
+                            .id(instance.name)
                         case .toolkitLogcat:
                             ToolkitTabView(
                                 instance: instance,
                                 viewModel: viewModel,
                                 localization: localization
                             )
+                            .id(instance.name)
                         }
                     }
                     .padding(NexusTokens.spaceLG)
@@ -117,7 +123,7 @@ struct InstanceDetailView: View {
                     )
                 )
             }
-            .task(id: instance.name) {
+            .task(id: "\(instance.name)-\(instance.state.rawValue)") {
                 if instance.state == .running {
                     await viewModel.refreshSnapshots(for: instance, silent: true)
                     await viewModel.inspectRootStatus(for: instance.name, hardware: instance.hardware, silent: true)
@@ -141,54 +147,80 @@ struct InstanceDetailView: View {
 
     // MARK: - Instance Header Card
 
+    private func stateDotColor(_ state: AVDState) -> Color {
+        switch state {
+        case .running: return NexusTokens.live
+        case .booting, .stopping: return NexusTokens.warning
+        case .stopped: return NexusTokens.offline
+        case .error: return NexusTokens.danger
+        }
+    }
+
+    private func statePillTint(_ state: AVDState) -> Color {
+        switch state {
+        case .running: return NexusTokens.liveForeground(for: colorScheme)
+        case .booting, .stopping: return NexusTokens.warningForeground(for: colorScheme)
+        case .stopped: return NexusTokens.offline
+        case .error: return NexusTokens.dangerForeground(for: colorScheme)
+        }
+    }
+
     private func instanceHeaderCard(_ instance: AVDInstance) -> some View {
         let isRunning = instance.state == .running
-        let isBusy = viewModel.isBusy(instance.name)
+        let isTransitioning = instance.state == .booting || instance.state == .stopping
+        let isBusy = viewModel.isBusy(instance.name) || isTransitioning
         let rootStatus = viewModel.resolvedRootStatus(for: instance)
 
         return LiquidGlassCard(cornerRadius: NexusTokens.radiusPanel, padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 10) {
-                    // Status dot + Name
-                    Circle()
-                        .fill(isRunning ? NexusTokens.live : NexusTokens.offline)
-                        .frame(width: 10, height: 10)
-                        .shadow(color: isRunning ? NexusTokens.live.opacity(0.65) : .clear, radius: 5)
+                VStack(alignment: .leading, spacing: 7) {
+                    // Row 1: Status dot + Name + Badges (never truncated!)
+                    HStack(alignment: .center, spacing: 8) {
+                        Circle()
+                            .fill(stateDotColor(instance.state))
+                            .frame(width: 10, height: 10)
+                            .shadow(color: isRunning ? NexusTokens.live.opacity(0.65) : .clear, radius: 5)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            if let flag = viewModel.countryFlag(for: instance) {
-                                Text(flag).font(.system(size: 14))
-                            }
-                            Text(instance.name)
-                                .font(.system(size: 16, weight: .bold))
-                                .lineLimit(1)
+                        if let flag = viewModel.countryFlag(for: instance) {
+                            Text(flag).font(.system(size: 14))
+                        }
+                        Text(instance.name)
+                            .font(.system(size: 15.5, weight: .bold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
 
+                        NexusBadgePill(
+                            text: s.stateTitle(instance.state),
+                            tint: statePillTint(instance.state)
+                        )
+                        .fixedSize()
+
+                        if instance.isProtected {
                             NexusBadgePill(
-                                text: s.stateTitle(instance.state),
-                                tint: isRunning ? NexusTokens.liveForeground(for: colorScheme) : NexusTokens.offline
+                                text: "🔒 \(s.sidebarProtected)",
+                                tint: NexusTokens.warningForeground(for: colorScheme)
                             )
-
-                            if instance.isProtected {
-                                NexusBadgePill(
-                                    text: "🔒 \(s.sidebarProtected)",
-                                    tint: NexusTokens.warningForeground(for: colorScheme)
-                                )
-                            }
-
-                            if rootStatus.isRooted {
-                                let shortMagisk = rootStatus.magiskVersion?
-                                    .split(separator: ":").first
-                                    .map { "Magisk \($0)" } ?? s.rootRooted
-                                NexusBadgePill(
-                                    text: shortMagisk,
-                                    systemImage: "shield.lefthalf.filled",
-                                    tint: NexusTokens.accentForeground(for: colorScheme)
-                                )
-                            }
+                            .fixedSize()
                         }
 
-                        HStack(spacing: 6) {
+                        if rootStatus.isRooted {
+                            let shortMagisk = rootStatus.magiskVersion?
+                                .split(separator: ":").first
+                                .map { "Magisk \($0)" } ?? s.rootRooted
+                            NexusBadgePill(
+                                text: shortMagisk,
+                                systemImage: "shield.lefthalf.filled",
+                                tint: NexusTokens.accentForeground(for: colorScheme)
+                            )
+                            .fixedSize()
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+
+                    // Row 2: Telemetry ribbon + Primary Controls
+                    HStack(alignment: .center, spacing: 8) {
+                        HStack(spacing: 5) {
                             let shortABI = instance.hardware.abi == "arm64-v8a" ? "arm64" : instance.hardware.abi
                             Text("API \(instance.hardware.apiLevel) · \(shortImageLabel(instance.hardware.imageTag)) · \(shortABI)")
                                 .font(NexusTokens.monoCaption)
@@ -205,87 +237,87 @@ struct InstanceDetailView: View {
                             if let tel = instance.telemetry, isRunning {
                                 Text("·")
                                     .foregroundStyle(.secondary.opacity(0.6))
-                                Text(String(format: "%.2f GB · %.0f%% CPU", tel.rssMB / 1024.0, tel.cpuPercent))
+                                Text(String(format: "%.2f GB · %.0f%%", tel.rssMB / 1024.0, tel.cpuPercent))
                                     .font(NexusTokens.monoCaption)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
                                     .lineLimit(1)
                             }
                         }
-                    }
-                    .layoutPriority(0)
 
-                    Spacer(minLength: 8)
+                        Spacer(minLength: 6)
 
-                    // Primary Instance Controls
-                    HStack(spacing: 6) {
-                        if isRunning {
-                            NexusChipToggle(
-                                title: localization.tr("剪贴板同步", "Clip Sync"),
-                                activeIcon: "doc.on.clipboard.fill",
-                                inactiveIcon: "doc.on.clipboard",
-                                isOn: viewModel.clipboardSyncTargetAVD == instance.name
-                            ) {
-                                viewModel.toggleClipboardSync(for: instance)
-                            }
-
-                            NexusActionButton(s.actionRestart, systemImage: "arrow.triangle.2.circlepath", variant: .secondary, size: .compact) {
-                                Task { await viewModel.restartInstance(instance, coldBoot: false) }
-                            }
-                            .disabled(isBusy)
-
-                            NexusActionButton(s.actionStop, systemImage: "stop.fill", variant: .subtleWarning, size: .compact) {
-                                Task { await viewModel.stopInstance(instance) }
-                            }
-                            .disabled(isBusy)
-                        } else {
-                            NexusActionButton(s.actionStart, systemImage: "play.fill", variant: .primary, size: .compact) {
-                                Task { await viewModel.startInstance(instance, coldBoot: false) }
-                            }
-                            .disabled(isBusy)
-
-                            NexusActionButton(localization.tr("冷启动", "Cold Boot"), systemImage: "snowflake", variant: .secondary, size: .compact) {
-                                Task { await viewModel.startInstance(instance, coldBoot: true) }
-                            }
-                            .disabled(isBusy)
-                        }
-
-                        Menu {
-                            Button(s.toolkitADBTerminal) {
-                                viewModel.openADBTerminal(for: instance)
-                            }
-                            Button(s.actionClone) {
-                                cloneName = "\(instance.name)_Copy"
-                                showCloneAlert = true
-                            }
-                            Button(s.actionRevealInFinder) {
-                                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: instance.avdDirectoryPath)
-                            }
-                            Divider()
-                            if instance.isProtected {
-                                Button(localization.tr("管理保护（解锁…）", "Manage Protection (Unlock…)")) {
-                                    showUnlockProtectionConfirm = true
+                        HStack(spacing: 6) {
+                            if isRunning {
+                                NexusChipToggle(
+                                    title: localization.tr("剪贴板同步", "Clip Sync"),
+                                    activeIcon: "doc.on.clipboard.fill",
+                                    inactiveIcon: "doc.on.clipboard",
+                                    isOn: viewModel.clipboardSyncTargetAVD == instance.name
+                                ) {
+                                    viewModel.toggleClipboardSync(for: instance)
                                 }
+
+                                NexusActionButton(s.actionRestart, systemImage: "arrow.triangle.2.circlepath", variant: .secondary, size: .compact) {
+                                    Task { await viewModel.restartInstance(instance, coldBoot: false) }
+                                }
+                                .disabled(isBusy)
+
+                                NexusActionButton(s.actionStop, systemImage: "stop.fill", variant: .subtleWarning, size: .compact) {
+                                    Task { await viewModel.stopInstance(instance) }
+                                }
+                                .disabled(isBusy)
                             } else {
-                                Button(localization.tr("锁定只读保护", "Lock Protection")) {
-                                    Task { await viewModel.setProtection(avdName: instance.name, protected: true) }
+                                NexusActionButton(s.actionStart, systemImage: "play.fill", variant: .primary, size: .compact) {
+                                    Task { await viewModel.startInstance(instance, coldBoot: false) }
                                 }
+                                .disabled(isBusy)
+
+                                NexusActionButton(localization.tr("冷启动", "Cold Boot"), systemImage: "snowflake", variant: .secondary, size: .compact) {
+                                    Task { await viewModel.startInstance(instance, coldBoot: true) }
+                                }
+                                .disabled(isBusy)
                             }
-                            Divider()
-                            Button(s.actionDelete, role: .destructive) {
-                                showDeleteConfirm = true
+
+                            Menu {
+                                Button(s.toolkitADBTerminal) {
+                                    viewModel.openADBTerminal(for: instance)
+                                }
+                                .disabled(instance.isProtected)
+                                Button(s.actionClone) {
+                                    cloneName = "\(instance.name)_Copy"
+                                    showCloneAlert = true
+                                }
+                                .disabled(instance.isProtected)
+                                Button(s.actionRevealInFinder) {
+                                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: instance.avdDirectoryPath)
+                                }
+                                Divider()
+                                if instance.isProtected {
+                                    Button(localization.tr("管理保护（解锁…）", "Manage Protection (Unlock…)")) {
+                                        showUnlockProtectionConfirm = true
+                                    }
+                                } else {
+                                    Button(localization.tr("锁定只读保护", "Lock Protection")) {
+                                        Task { await viewModel.setProtection(avdName: instance.name, protected: true) }
+                                    }
+                                }
+                                Divider()
+                                Button(s.actionDelete, role: .destructive) {
+                                    showDeleteConfirm = true
+                                }
+                                .disabled(instance.isProtected)
+                            } label: {
+                                NexusIconButton(systemImage: "ellipsis", dimension: 26, iconSize: 12) {}
+                                    .allowsHitTesting(false)
                             }
-                            .disabled(instance.isProtected)
-                        } label: {
-                            NexusIconButton(systemImage: "ellipsis", dimension: 26, iconSize: 12) {}
-                                .allowsHitTesting(false)
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .focusEffectDisabled()
+                            .fixedSize()
                         }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .focusEffectDisabled()
                         .fixedSize()
                     }
-                    .fixedSize()
                 }
 
                 // Protected AVD Notice with confirmation-gated Manage Protection (RELEASE-P2-02)
@@ -339,6 +371,25 @@ struct InstanceDetailView: View {
                     .background(
                         RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
                             .fill(NexusTokens.danger.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                    )
+                }
+
+                // Runtime Error Summary Banner when .error or lastErrorSummary present
+                if let err = instance.lastErrorSummary, !err.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.octagon.fill")
+                            .foregroundStyle(NexusTokens.dangerForeground(for: colorScheme))
+                        Text(err)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(NexusTokens.dangerForeground(for: colorScheme))
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
+                            .fill(NexusTokens.danger.opacity(colorScheme == .dark ? 0.20 : 0.12))
                     )
                 }
 
@@ -427,11 +478,20 @@ private struct InstanceOverviewTab: View {
 
     private var egressCard: some View {
         let egress = viewModel.resolvedEgress(for: instance)
+        let proxySubtitle: String = {
+            if let node = instance.metadata.boundProxyNode, !node.isEmpty {
+                return node
+            }
+            if let manual = instance.metadata.manualProxySummary {
+                return "\(manual.scheme.rawValue.uppercased()) \(manual.host):\(manual.port)"
+            }
+            return s.networkNoNode
+        }()
         return LiquidGlassCard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 NexusSectionHeader(
                     s.networkLiveEgress,
-                    subtitle: instance.metadata.boundProxyNode ?? s.networkNoNode,
+                    subtitle: proxySubtitle,
                     systemImage: "globe.americas.fill"
                 ) {
                     NexusActionButton(
@@ -489,6 +549,7 @@ private struct InstanceOverviewTab: View {
                     NexusActionButton(s.toolkitADBTerminal, systemImage: "terminal", variant: .secondary, size: .compact, fullWidth: true) {
                         viewModel.openADBTerminal(for: instance)
                     }
+                    .disabled(instance.isProtected)
 
                     NexusActionButton(s.toolkitScreenshot, systemImage: "camera", variant: .secondary, size: .compact, fullWidth: true) {
                         Task { await viewModel.captureScreenshot(for: instance) }
@@ -529,37 +590,40 @@ private struct InstanceOverviewTab: View {
                 )
 
                 // Primary 3 cities highlighted + other presets
-                HStack(spacing: 6) {
-                    ForEach([CityGPSPreset.seoul, .bristol, .austin]) { city in
-                        let isBound = instance.metadata.boundCityPreset == city
-                        NexusActionButton(
-                            s.cityTitle(city),
-                            variant: isBound ? .subtleLive : .secondary,
-                            size: .mini
-                        ) {
-                            customLat = String(format: "%.4f", city.latitude)
-                            customLon = String(format: "%.4f", city.longitude)
-                            Task { await viewModel.setGPS(for: instance, city: city) }
-                        }
-                        .disabled(!isRunning)
-                    }
-
-                    Menu {
-                        ForEach([CityGPSPreset.tokyo, .singapore, .london, .newYork]) { city in
-                            Button(s.cityTitle(city)) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach([CityGPSPreset.seoul, .bristol, .austin]) { city in
+                            let isBound = instance.metadata.boundCityPreset == city
+                            NexusActionButton(
+                                s.cityTitle(city),
+                                variant: isBound ? .subtleLive : .secondary,
+                                size: .mini
+                            ) {
                                 customLat = String(format: "%.4f", city.latitude)
                                 customLon = String(format: "%.4f", city.longitude)
                                 Task { await viewModel.setGPS(for: instance, city: city) }
                             }
+                            .fixedSize()
+                            .disabled(!isRunning)
                         }
-                    } label: {
-                        NexusMenuLabel(title: localization.tr("更多", "More"), size: .mini)
+
+                        Menu {
+                            ForEach([CityGPSPreset.tokyo, .singapore, .london, .newYork]) { city in
+                                Button(s.cityTitle(city)) {
+                                    customLat = String(format: "%.4f", city.latitude)
+                                    customLon = String(format: "%.4f", city.longitude)
+                                    Task { await viewModel.setGPS(for: instance, city: city) }
+                                }
+                            }
+                        } label: {
+                            NexusMenuLabel(title: localization.tr("更多", "More"), size: .mini)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .focusEffectDisabled()
+                        .fixedSize()
+                        .disabled(!isRunning)
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .focusEffectDisabled()
-                    .fixedSize()
-                    .disabled(!isRunning)
                 }
 
                 HStack(spacing: 6) {
@@ -710,15 +774,16 @@ private struct InstanceOverviewTab: View {
                     systemImage: "camera.metering.matrix"
                 ) {
                     HStack(spacing: 6) {
-                        TextField(localization.tr("快照标签 (如 clean_v1)", "Tag (e.g. clean_v1)"), text: $newSnapshotTag)
+                        TextField(localization.tr("快照标签", "Tag"), text: $newSnapshotTag)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5))
-                            .frame(width: 150)
+                            .frame(width: 112)
                         NexusActionButton(s.toolkitCreateSnapshot, systemImage: "plus.circle", variant: .primary, size: .mini) {
                             let tag = newSnapshotTag
                             newSnapshotTag = ""
                             Task { await viewModel.saveSnapshot(for: instance, tag: tag) }
                         }
+                        .fixedSize()
                         .disabled(!isRunning || newSnapshotTag.trimmingCharacters(in: .whitespaces).isEmpty)
 
                         NexusIconButton(systemImage: "arrow.clockwise", dimension: 22, iconSize: 10.5) {
@@ -960,7 +1025,10 @@ private struct InstanceHardwareTab: View {
                         }
                     }
 
-                    HStack(spacing: 24) {
+                    LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 10) {
+                        Toggle(s.hardwareKeyboard, isOn: $draft.hardwareKeyboard)
+                            .toggleStyle(NexusSwitchStyle())
+                            .font(.system(size: 12, weight: .medium))
                         Toggle(s.wizardDisableCameras, isOn: $draft.disableCameras)
                             .toggleStyle(NexusSwitchStyle())
                             .font(.system(size: 12))
@@ -971,6 +1039,10 @@ private struct InstanceHardwareTab: View {
                             .toggleStyle(NexusSwitchStyle())
                             .font(.system(size: 12))
                     }
+
+                    Text(s.hardwareKeyboardHint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
 
                     Text(s.hardwareEditHint)
                         .font(.system(size: 11))

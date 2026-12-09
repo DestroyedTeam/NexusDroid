@@ -67,10 +67,12 @@ public enum ProtectedAVDGuard {
         customProtected: Set<String> = [],
         unlockedNames: Set<String> = []
     ) -> Bool {
-        if unlockedNames.contains(avdName) {
+        let key = avdName.lowercased()
+        if unlockedNames.contains(where: { $0.lowercased() == key }) {
             return false
         }
-        return defaultProtectedNames.contains(avdName) || customProtected.contains(avdName)
+        return defaultProtectedNames.contains(where: { $0.lowercased() == key })
+            || customProtected.contains(where: { $0.lowercased() == key })
     }
 
     /// Enforces strict AVD name validation (`^[A-Za-z0-9._-]{1,64}$`, blocking `.`, `..`, path separators).
@@ -352,6 +354,7 @@ public struct HardwareSpec: Codable, Equatable, Sendable {
     public var disableAnimations: Bool
     public var disableCameras: Bool
     public var headless: Bool
+    public var hardwareKeyboard: Bool
 
     public init(
         apiLevel: Int = 33,
@@ -367,7 +370,8 @@ public struct HardwareSpec: Codable, Equatable, Sendable {
         gpuMode: GPUMode = .host,
         disableAnimations: Bool = true,
         disableCameras: Bool = true,
-        headless: Bool = false
+        headless: Bool = false,
+        hardwareKeyboard: Bool = true
     ) {
         self.apiLevel = apiLevel
         self.imageTag = imageTag
@@ -383,6 +387,33 @@ public struct HardwareSpec: Codable, Equatable, Sendable {
         self.disableAnimations = disableAnimations
         self.disableCameras = disableCameras
         self.headless = headless
+        self.hardwareKeyboard = hardwareKeyboard
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case apiLevel, imageTag, abi, cpuCores, ramMB, diskSizeGB, screenWidth, screenHeight, screenDPI, fpsCap
+        case gpuMode, disableAnimations, disableCameras, headless, hardwareKeyboard
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            apiLevel: try c.decodeIfPresent(Int.self, forKey: .apiLevel) ?? 33,
+            imageTag: try c.decodeIfPresent(SystemImageTag.self, forKey: .imageTag) ?? .googleApisPlaystore,
+            abi: try c.decodeIfPresent(String.self, forKey: .abi) ?? "arm64-v8a",
+            cpuCores: try c.decodeIfPresent(Int.self, forKey: .cpuCores) ?? 2,
+            ramMB: try c.decodeIfPresent(Int.self, forKey: .ramMB) ?? 3072,
+            diskSizeGB: try c.decodeIfPresent(Int.self, forKey: .diskSizeGB) ?? 12,
+            screenWidth: try c.decodeIfPresent(Int.self, forKey: .screenWidth) ?? 720,
+            screenHeight: try c.decodeIfPresent(Int.self, forKey: .screenHeight) ?? 1600,
+            screenDPI: try c.decodeIfPresent(Int.self, forKey: .screenDPI) ?? 320,
+            fpsCap: try c.decodeIfPresent(Int.self, forKey: .fpsCap) ?? 60,
+            gpuMode: try c.decodeIfPresent(GPUMode.self, forKey: .gpuMode) ?? .host,
+            disableAnimations: try c.decodeIfPresent(Bool.self, forKey: .disableAnimations) ?? true,
+            disableCameras: try c.decodeIfPresent(Bool.self, forKey: .disableCameras) ?? true,
+            headless: try c.decodeIfPresent(Bool.self, forKey: .headless) ?? false,
+            hardwareKeyboard: try c.decodeIfPresent(Bool.self, forKey: .hardwareKeyboard) ?? true
+        )
     }
 
     public var sdkPackageID: String {
@@ -425,6 +456,19 @@ public struct HardwareSpec: Codable, Equatable, Sendable {
 
 // MARK: - Device Identity & Spoofing
 
+public enum PreferredDisplayLocale: String, Codable, CaseIterable, Identifiable, Sendable {
+    case englishUS = "en-US"
+    case chineseCN = "zh-CN"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .englishUS: return "English (United States)"
+        case .chineseCN: return "简体中文（中国）"
+        }
+    }
+}
+
 public struct DeviceIdentity: Codable, Equatable, Sendable {
     public var presetID: String?
     public var brand: String
@@ -445,6 +489,7 @@ public struct DeviceIdentity: Codable, Equatable, Sendable {
     public var region: String
     public var locale: String
     public var timezone: String
+    public var allowNonDefaultLocale: Bool
     /// Optional: keep false by default on Play Store images unless user explicitly opts in
     public var spoofBuildFingerprint: Bool
 
@@ -468,7 +513,8 @@ public struct DeviceIdentity: Codable, Equatable, Sendable {
         region: String = "Global",
         locale: String = "en-US",
         timezone: String = "UTC",
-        spoofBuildFingerprint: Bool = false
+        spoofBuildFingerprint: Bool = false,
+        allowNonDefaultLocale: Bool = false
     ) {
         self.presetID = presetID
         self.brand = brand
@@ -490,12 +536,13 @@ public struct DeviceIdentity: Codable, Equatable, Sendable {
         self.locale = locale
         self.timezone = timezone
         self.spoofBuildFingerprint = spoofBuildFingerprint
+        self.allowNonDefaultLocale = allowNonDefaultLocale
     }
 
     private enum CodingKeys: String, CodingKey {
         case presetID, brand, manufacturer, model, device, product, miitModel
         case imei, imsi, iccid, phoneNumber, serialNo, androidID, wifiMAC, bluetoothMAC
-        case buildFingerprint, region, locale, timezone, spoofBuildFingerprint
+        case buildFingerprint, region, locale, timezone, spoofBuildFingerprint, allowNonDefaultLocale
     }
 
     public init(from decoder: Decoder) throws {
@@ -520,6 +567,19 @@ public struct DeviceIdentity: Codable, Equatable, Sendable {
         self.locale = try c.decodeIfPresent(String.self, forKey: .locale) ?? "en-US"
         self.timezone = try c.decodeIfPresent(String.self, forKey: .timezone) ?? "UTC"
         self.spoofBuildFingerprint = try c.decodeIfPresent(Bool.self, forKey: .spoofBuildFingerprint) ?? false
+        self.allowNonDefaultLocale = try c.decodeIfPresent(Bool.self, forKey: .allowNonDefaultLocale) ?? false
+    }
+
+    public static func normalizedDisplayLocale(_ raw: String?, allowNonDefault: Bool = false) -> String {
+        let value = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard allowNonDefault else {
+            switch value.lowercased().replacingOccurrences(of: "_", with: "-") {
+            case "en", "en-us", "en-gb": return "en-US"
+            case "zh", "zh-cn", "zh-hans": return "zh-CN"
+            default: return "en-US"
+            }
+        }
+        return value.isEmpty ? "en-US" : value
     }
 
     public var displayTitle: String {
@@ -651,6 +711,72 @@ public struct ClashProxyNode: Codable, Identifiable, Equatable, Sendable {
             return .singapore
         }
         return nil
+    }
+}
+
+public enum ManualProxyScheme: String, Codable, CaseIterable, Identifiable, Sendable {
+    case socks5
+    case http
+
+    public var id: String { rawValue }
+}
+
+/// Credentials are intentionally not Codable: passwords belong in macOS Keychain, never instance metadata.
+public struct ManualProxyConfig: Equatable, Sendable {
+    public var scheme: ManualProxyScheme
+    public var host: String
+    public var port: Int
+    public var username: String?
+    public var password: String?
+    public var label: String?
+
+    public init(
+        scheme: ManualProxyScheme = .socks5,
+        host: String,
+        port: Int,
+        username: String? = nil,
+        password: String? = nil,
+        label: String? = nil
+    ) {
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.username = username
+        self.password = password
+        self.label = label
+    }
+
+    public var displayName: String {
+        let name = label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? scheme.rawValue.uppercased() + " " + host + ":" + String(port) : name
+    }
+
+    public func validated() throws {
+        guard !host.isEmpty,
+              !host.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 || $0.value == 0x7F }) else {
+            throw NexusDroidError.invalidConfig("Manual proxy host must be non-empty and contain no whitespace, newlines, or control characters")
+        }
+        guard (1...65535).contains(port) else {
+            throw NexusDroidError.invalidConfig("Manual proxy port must be between 1 and 65535")
+        }
+    }
+}
+
+public struct ManualProxySummary: Codable, Equatable, Sendable {
+    public let scheme: ManualProxyScheme
+    public let host: String
+    public let port: Int
+    public let hasAuth: Bool
+    public let username: String?
+    public let updatedAt: Date
+
+    public init(scheme: ManualProxyScheme, host: String, port: Int, hasAuth: Bool, username: String? = nil, updatedAt: Date = Date()) {
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.hasAuth = hasAuth
+        self.username = username
+        self.updatedAt = updatedAt
     }
 }
 
@@ -895,7 +1021,11 @@ public enum InstanceState: String, Codable, Equatable, Sendable {
     case stopped
     case booting
     case running
+    case stopping
+    case error
 }
+
+public typealias AVDState = InstanceState
 
 public struct HostProcessTelemetry: Codable, Equatable, Sendable {
     public let pid: Int32
@@ -989,6 +1119,7 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
     public var notes: String
     public var createdAt: Date
     public var updatedAt: Date
+    public var manualProxySummary: ManualProxySummary?
 
     public init(
         avdName: String,
@@ -1004,7 +1135,8 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
         managedByNexusDroid: Bool = false,
         notes: String = "",
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        manualProxySummary: ManualProxySummary? = nil
     ) {
         self.avdName = avdName
         self.scenario = scenario
@@ -1020,11 +1152,12 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
         self.notes = notes
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.manualProxySummary = manualProxySummary
     }
 
     private enum CodingKeys: String, CodingKey {
         case avdName, scenario, deviceIdentity, boundProxyNode, fallbackProxyNode, boundCityPreset
-        case packetCapture, clipboardSyncEnabled, networkProfile, rootEnabled, managedByNexusDroid, notes, createdAt, updatedAt
+        case packetCapture, clipboardSyncEnabled, networkProfile, rootEnabled, managedByNexusDroid, notes, createdAt, updatedAt, manualProxySummary
     }
 
     public init(from decoder: Decoder) throws {
@@ -1043,6 +1176,7 @@ public struct InstanceMetadata: Codable, Equatable, Sendable {
         self.notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        self.manualProxySummary = try c.decodeIfPresent(ManualProxySummary.self, forKey: .manualProxySummary)
     }
 }
 
@@ -1060,6 +1194,7 @@ public struct AVDInstance: Codable, Identifiable, Equatable, Sendable {
     public var telemetry: HostProcessTelemetry?
     public var rootStatus: RootStatus
     public var egress: EgressStatus?
+    public var lastErrorSummary: String?
 
     public init(
         name: String,
@@ -1073,7 +1208,8 @@ public struct AVDInstance: Codable, Identifiable, Equatable, Sendable {
         metadata: InstanceMetadata,
         telemetry: HostProcessTelemetry? = nil,
         rootStatus: RootStatus = RootStatus(),
-        egress: EgressStatus? = nil
+        egress: EgressStatus? = nil,
+        lastErrorSummary: String? = nil
     ) {
         self.name = name
         self.avdDirectoryPath = avdDirectoryPath
@@ -1087,6 +1223,7 @@ public struct AVDInstance: Codable, Identifiable, Equatable, Sendable {
         self.telemetry = telemetry
         self.rootStatus = rootStatus
         self.egress = egress
+        self.lastErrorSummary = lastErrorSummary
     }
 }
 

@@ -5,7 +5,7 @@ import XCTest
 final class R6RegressionTests: XCTestCase {
     private func temp(_ label: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("r6-(label)-(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("r6-\(label)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }
@@ -192,17 +192,22 @@ final class R6RegressionTests: XCTestCase {
         try FileManager.default.createDirectory(at: p.avdHome, withIntermediateDirectories: true)
         let protectedDir = p.avdHome.appendingPathComponent("Pixel_9_API_36_Daily.avd", isDirectory: true)
         try FileManager.default.createDirectory(at: protectedDir, withIntermediateDirectories: true)
-        try Data("baseline-config".utf8).write(to: protectedDir.appendingPathComponent("config.ini"))
-        try Data("path=(protectedDir.path)\n".utf8).write(to: p.avdHome.appendingPathComponent("AliasPath.ini"))
+        let baselineData = Data("baseline-config".utf8)
+        try baselineData.write(to: protectedDir.appendingPathComponent("config.ini"))
+        try Data("path=\(protectedDir.path)\n".utf8).write(to: p.avdHome.appendingPathComponent("AliasPath.ini"))
         let symlink = p.avdHome.appendingPathComponent("AliasSymlink.avd", isDirectory: true)
         try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: protectedDir)
-        try Data("path=(symlink.path)\n".utf8).write(to: p.avdHome.appendingPathComponent("AliasSymlink.ini"))
+        try Data("path=\(symlink.path)\n".utf8).write(to: p.avdHome.appendingPathComponent("AliasSymlink.ini"))
 
         let manager = AVDManager(paths: p, runner: MockProcessRunner())
         XCTAssertThrowsError(try manager.updateHardware(avdName: "AliasPath", hardware: HardwareSpec()))
         XCTAssertThrowsError(try manager.updateHardware(avdName: "AliasSymlink", hardware: HardwareSpec()))
+        // R7-P0-02: APFS case-insensitive alias targeting Pixel_9_API_36_Daily must be rejected!
+        await assertProtected { try manager.updateHardware(avdName: "pixel_9_api_36_daily", hardware: HardwareSpec()) }
+        await assertProtected { try await manager.deleteInstance(avdName: "pixel_9_api_36_daily") }
         await assertProtected { try await manager.deleteInstance(avdName: "AliasPath") }
         await assertProtected { try await manager.deleteInstance(avdName: "AliasSymlink") }
+        XCTAssertEqual(try Data(contentsOf: protectedDir.appendingPathComponent("config.ini")), baselineData)
 
         let baseline = ProtectedAVDGuard.captureProtectedBaseline(paths: p)
         try Data("mutated-config".utf8).write(to: protectedDir.appendingPathComponent("config.ini"))
@@ -287,7 +292,7 @@ final class R6RegressionTests: XCTestCase {
         XCTAssertTrue(journal.hasUnresolvedFailures)
         XCTAssertTrue(journal.unresolvedFailures.contains { $0.contains("corrupt") })
 
-        let outside = root.deletingLastPathComponent().appendingPathComponent("r6-outside-(UUID().uuidString)")
+        let outside = root.deletingLastPathComponent().appendingPathComponent("r6-outside-\(UUID().uuidString)")
         let backup = support.appendingPathComponent("backup")
         try Data("backup".utf8).write(to: backup)
         let entry = RollbackJournalEntry(

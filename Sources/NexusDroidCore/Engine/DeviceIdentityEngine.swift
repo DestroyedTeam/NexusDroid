@@ -263,7 +263,12 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         return matches.randomElement() ?? presetLibrary[0]
     }
 
-    public static func generateRandomIdentity(from preset: DeviceModelPreset, city: CityGPSPreset? = nil) -> DeviceIdentity {
+    public static func generateRandomIdentity(
+        from preset: DeviceModelPreset,
+        city: CityGPSPreset? = nil,
+        preferredLocale: String = "en-US",
+        allowNonDefaultLocale: Bool = false
+    ) -> DeviceIdentity {
         let serialAlphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
         let serial = String((0..<12).map { _ in serialAlphabet[Int.random(in: 0..<serialAlphabet.count)] })
         let hexAlphabet = Array("0123456789abcdef")
@@ -286,14 +291,20 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
             bluetoothMAC: Self.randomMAC(),
             buildFingerprint: preset.buildFingerprint,
             region: city?.expectedCountryCode ?? preset.region,
-            locale: city?.defaultLocale ?? "en-US",
+            locale: DeviceIdentity.normalizedDisplayLocale(preferredLocale, allowNonDefault: allowNonDefaultLocale),
             timezone: city?.timezone ?? "UTC",
-            spoofBuildFingerprint: false
+            spoofBuildFingerprint: false,
+            allowNonDefaultLocale: allowNonDefaultLocale
         )
     }
 
-    public func generateRandomIdentity(from preset: DeviceModelPreset, city: CityGPSPreset? = nil) -> DeviceIdentity {
-        Self.generateRandomIdentity(from: preset, city: city)
+    public func generateRandomIdentity(
+        from preset: DeviceModelPreset,
+        city: CityGPSPreset? = nil,
+        preferredLocale: String = "en-US",
+        allowNonDefaultLocale: Bool = false
+    ) -> DeviceIdentity {
+        Self.generateRandomIdentity(from: preset, city: city, preferredLocale: preferredLocale, allowNonDefaultLocale: allowNonDefaultLocale)
     }
 
     public static func generateValidIMEI(tacPrefix: String = "35678911") -> String {
@@ -326,16 +337,28 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
     }
 
     /// Cleanly aligns `timezone`, `locale`, and `region` of an existing or imported `DeviceIdentity` to a target `CityGPSPreset` (R6-P1-08).
-    public static func alignIdentity(_ identity: DeviceIdentity, to city: CityGPSPreset) -> DeviceIdentity {
+    public static func alignIdentity(
+        _ identity: DeviceIdentity,
+        to city: CityGPSPreset,
+        preferredLocale: String? = nil,
+        allowNonDefaultLocale: Bool? = nil
+    ) -> DeviceIdentity {
         var aligned = identity
         aligned.timezone = city.timezone
-        aligned.locale = city.defaultLocale
         aligned.region = city.expectedCountryCode
+        let allow = allowNonDefaultLocale ?? identity.allowNonDefaultLocale
+        aligned.allowNonDefaultLocale = allow
+        aligned.locale = DeviceIdentity.normalizedDisplayLocale(preferredLocale ?? identity.locale, allowNonDefault: allow)
         return aligned
     }
 
-    public func alignIdentity(_ identity: DeviceIdentity, to city: CityGPSPreset) -> DeviceIdentity {
-        Self.alignIdentity(identity, to: city)
+    public func alignIdentity(
+        _ identity: DeviceIdentity,
+        to city: CityGPSPreset,
+        preferredLocale: String? = nil,
+        allowNonDefaultLocale: Bool? = nil
+    ) -> DeviceIdentity {
+        Self.alignIdentity(identity, to: city, preferredLocale: preferredLocale, allowNonDefaultLocale: allowNonDefaultLocale)
     }
 
     public func importMuMuBackup(
@@ -375,11 +398,11 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
             let resolvedTimezone: String
             if let city {
                 resolvedRegion = city.expectedCountryCode
-                resolvedLocale = city.defaultLocale
+                resolvedLocale = DeviceIdentity.normalizedDisplayLocale(rawLocale, allowNonDefault: false)
                 resolvedTimezone = city.timezone
             } else {
                 resolvedRegion = !rawRegion.isEmpty ? rawRegion : (preset?.region ?? "Global")
-                resolvedLocale = !rawLocale.isEmpty ? rawLocale : fallbackRandom.locale
+                resolvedLocale = DeviceIdentity.normalizedDisplayLocale(rawLocale.isEmpty ? fallbackRandom.locale : rawLocale, allowNonDefault: false)
                 resolvedTimezone = rawTimezone // Empty if unspecified in MuMu backup so emulator `-timezone` is preserved unless aligned to a city
             }
 
@@ -425,6 +448,10 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
 
     /// Generates `post-fs-data.d` script that FAILS HARD (exit 1) if neither `resetprop` nor `magisk` is available (RUNTIME-F-04).
     public func generateResetpropScript(for identity: DeviceIdentity) -> String {
+        let effectiveLocale = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: identity.allowNonDefaultLocale)
+        let localeParts = effectiveLocale.split(separator: "-", maxSplits: 1).map(String.init)
+        let language = localeParts.first ?? "en"
+        let country = localeParts.count > 1 ? localeParts[1] : "US"
         var lines = [
             "#!/system/bin/sh",
             "# Generated by Nexus Droid — persistent device identity resetprop script",
@@ -457,7 +484,9 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
             ("persist.radio.meid", identity.imei),
             ("persist.radio.iccid", identity.iccid),
             ("persist.nexus.miit_model", identity.miitModel),
-            ("persist.sys.locale", identity.locale),
+            ("persist.sys.locale", effectiveLocale),
+            ("persist.sys.language", language),
+            ("persist.sys.country", country),
             ("persist.sys.timezone", identity.timezone)
         ]
         for (key, value) in properties where !value.isEmpty {
@@ -472,6 +501,7 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
 
     /// Generates `/data/adb/service.d/99-nexus-droid-identity-late.sh` applying `android_id`, `timezone`, and `locale` after boot completes (RUNTIME-F-04 / R6-P1-08).
     public func generateLateServiceScript(for identity: DeviceIdentity) -> String {
+        let effectiveLocale = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: identity.allowNonDefaultLocale)
         var lines = [
             "#!/system/bin/sh",
             "# Generated by Nexus Droid — late boot identity service script (atomic service.d guard)",
@@ -487,11 +517,18 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         if !identity.timezone.isEmpty {
             lines.append("setprop persist.sys.timezone \(shellQuote(identity.timezone))")
         }
-        if !identity.locale.isEmpty {
-            lines.append("setprop persist.sys.locale \(shellQuote(identity.locale))")
-        }
+        let localeParts = effectiveLocale.split(separator: "-", maxSplits: 1).map(String.init)
+        let language = localeParts.first ?? "en"
+        let country = localeParts.count > 1 ? localeParts[1] : "US"
+        lines.append("setprop persist.sys.locale \(shellQuote(effectiveLocale))")
+        lines.append("setprop persist.sys.language \(shellQuote(language))")
+        lines.append("setprop persist.sys.country \(shellQuote(country))")
         lines.append("exit 0")
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    public func buildResetpropLateScript(for identity: DeviceIdentity) -> String {
+        generateLateServiceScript(for: identity)
     }
 
     @discardableResult
@@ -503,11 +540,17 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
     /// immediately verifies non-empty byte count (`> 100`) and SHA-256 on device, executes them, and verifies full read-back (R6-P1-08).
     @discardableResult
     public func applyIdentity(serial: String, identity: DeviceIdentity) async throws -> IdentityVerificationResult {
+        let effectiveLocale = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: identity.allowNonDefaultLocale)
+        let localeParts = effectiveLocale.split(separator: "-", maxSplits: 1).map(String.init)
+        let language = localeParts.first ?? "en"
+        let country = localeParts.count > 1 ? localeParts[1] : "US"
+        var persistedIdentity = identity
+        persistedIdentity.locale = effectiveLocale
         let earlyData = Data(generateResetpropScript(for: identity).utf8)
         let lateData = Data(generateLateServiceScript(for: identity).utf8)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let jsonData = try encoder.encode(identity)
+        let jsonData = try encoder.encode(persistedIdentity)
 
         let expectedLateBytes = lateData.count
         let expectedLateSHA256 = SHA256.hash(data: lateData).map { String(format: "%02x", $0) }.joined()
@@ -549,9 +592,9 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         if !identity.timezone.isEmpty {
             rootLines.append("setprop persist.sys.timezone \(shellQuote(identity.timezone))")
         }
-        if !identity.locale.isEmpty {
-            rootLines.append("setprop persist.sys.locale \(shellQuote(identity.locale))")
-        }
+        rootLines.append("setprop persist.sys.locale \(shellQuote(effectiveLocale))")
+        rootLines.append("setprop persist.sys.language \(shellQuote(language))")
+        rootLines.append("setprop persist.sys.country \(shellQuote(country))")
 
         let deployRes = try await adb.runRootScript(serial: serial, script: rootLines.joined(separator: "\n"), timeout: 60)
         var deployMap: [String: String] = [:]
@@ -668,7 +711,8 @@ public final class DeviceIdentityEngine: @unchecked Sendable {
         if !expected.timezone.isEmpty && tz != expected.timezone {
             mismatches.append("persist.sys.timezone")
         }
-        if !expected.locale.isEmpty && locale != expected.locale {
+        let expectedEffectiveLocale = DeviceIdentity.normalizedDisplayLocale(expected.locale, allowNonDefault: expected.allowNonDefaultLocale)
+        if locale != expectedEffectiveLocale {
             mismatches.append("persist.sys.locale")
         }
         if !serviceScriptValid {

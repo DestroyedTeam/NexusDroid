@@ -335,7 +335,10 @@ struct CreationWizardView: View {
                         }
                     }
 
-                    HStack(spacing: 20) {
+                    LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 8) {
+                        Toggle(s.hardwareKeyboard, isOn: $hardware.hardwareKeyboard)
+                            .toggleStyle(NexusSwitchStyle())
+                            .font(.system(size: 11.5, weight: .medium))
                         Toggle(s.wizardDisableAnimations, isOn: $hardware.disableAnimations)
                             .toggleStyle(NexusSwitchStyle())
                             .font(.system(size: 11.5))
@@ -363,7 +366,12 @@ struct CreationWizardView: View {
                         localization: localization,
                         listHeight: 185
                     ) { preset in
-                        identity = DeviceIdentityEngine.generateRandomIdentity(from: preset)
+                        let prevLocale = identity.locale
+                        let prevOverride = identity.allowNonDefaultLocale
+                        var generated = DeviceIdentityEngine.generateRandomIdentity(from: preset)
+                        generated.allowNonDefaultLocale = prevOverride
+                        generated.locale = DeviceIdentity.normalizedDisplayLocale(prevLocale, allowNonDefault: prevOverride)
+                        identity = generated
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -394,6 +402,62 @@ struct CreationWizardView: View {
                         }
                         NexusBadgePill(text: "SN: \(identity.serialNo)", tint: .secondary)
                         NexusBadgePill(text: "MAC: \(identity.wifiMAC)", tint: .secondary)
+                    }
+
+                    Divider().opacity(0.5)
+
+                    // Req 1: System Display Language Selector (Default strictly en-US / zh-CN)
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(s.identityDisplayLanguage)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text(s.identityDisplayLanguageNote)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            NexusSegmentedControl(
+                                options: PreferredDisplayLocale.allCases,
+                                selection: Binding(
+                                    get: {
+                                        let normalized = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: false)
+                                        return PreferredDisplayLocale(rawValue: normalized) ?? .englishUS
+                                    },
+                                    set: { picked in
+                                        identity.allowNonDefaultLocale = false
+                                        identity.locale = picked.rawValue
+                                    }
+                                ),
+                                title: { loc in
+                                    switch loc {
+                                    case .englishUS: return "English (en-US)"
+                                    case .chineseCN: return "简体中文 (zh-CN)"
+                                    }
+                                }
+                            )
+                            .disabled(identity.allowNonDefaultLocale)
+                            .opacity(identity.allowNonDefaultLocale ? 0.55 : 1.0)
+                        }
+
+                        HStack(spacing: 10) {
+                            Toggle(s.identityOverrideLocale, isOn: $identity.allowNonDefaultLocale)
+                                .toggleStyle(NexusSwitchStyle())
+                                .font(.system(size: 11))
+                                .onChange(of: identity.allowNonDefaultLocale) { _, allowCustom in
+                                    if !allowCustom {
+                                        identity.locale = DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: false)
+                                    }
+                                }
+
+                            if identity.allowNonDefaultLocale {
+                                TextField(s.identityCustomLocalePlaceholder, text: $identity.locale)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(NexusTokens.monoCaption)
+                                    .frame(maxWidth: 200)
+                            }
+                            Spacer()
+                        }
                     }
                 }
             }
@@ -615,8 +679,8 @@ struct CreationWizardView: View {
                         summaryItem(s.hardwareAPI, "API \(hardware.apiLevel) (\(hardware.imageTag.displayName))")
                     }
                     HStack(spacing: 16) {
-                        summaryItem(s.hardwareTitle, "\(hardware.cpuCores) vCPU · \(hardware.ramMB) MB · \(hardware.resolutionSummary)")
-                        summaryItem(s.identityTitle, "\(identity.displayTitle) · \(identity.imei)")
+                        summaryItem(s.hardwareTitle, "\(hardware.cpuCores) vCPU · \(hardware.ramMB) MB · \(hardware.resolutionSummary) · KB:\(hardware.hardwareKeyboard ? "yes" : "no")")
+                        summaryItem(s.identityTitle, "\(identity.displayTitle) · \(DeviceIdentity.normalizedDisplayLocale(identity.locale, allowNonDefault: identity.allowNonDefaultLocale))")
                     }
                     if let node = selectedProxyNode {
                         summaryItem(s.networkBoundNode, node.name)
@@ -774,11 +838,16 @@ struct CreationWizardView: View {
         completedStages = []
         stageDetails = [:]
 
+        var normalizedIdentity = identity
+        normalizedIdentity.locale = DeviceIdentity.normalizedDisplayLocale(
+            identity.locale,
+            allowNonDefault: identity.allowNonDefaultLocale
+        )
         let request = AVDCreationRequest(
             name: avdName.trimmingCharacters(in: .whitespacesAndNewlines),
             scenario: scenario,
             hardware: hardware,
-            deviceIdentity: identity,
+            deviceIdentity: normalizedIdentity,
             boundProxyNode: selectedProxyNode?.name,
             boundCityPreset: selectedCityPreset,
             packetCapture: PacketCaptureConfig(enabled: scenario == .packetCapture)

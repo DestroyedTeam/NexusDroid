@@ -73,6 +73,9 @@ public struct AVDConfigINI: Sendable, Equatable {
         result.values["hw.gpu.mode"] = hardware.gpuMode.rawValue
         result.values["hw.camera.back"] = hardware.disableCameras ? "none" : "emulated"
         result.values["hw.camera.front"] = hardware.disableCameras ? "none" : "emulated"
+        result.values["hw.keyboard"] = hardware.hardwareKeyboard ? "yes" : "no"
+        result.values["hw.keyboard.charmap"] = "qwerty2"
+        result.values["hw.keyboard.lid"] = hardware.hardwareKeyboard ? "no" : "yes"
         result.values["PlayStore.enabled"] = hardware.imageTag.playStoreEnabled ? "yes" : "no"
         result.values["tag.id"] = hardware.imageTag.rawValue
         result.values["tag.display"] = hardware.imageTag.displayName
@@ -106,7 +109,8 @@ public struct AVDConfigINI: Sendable, Equatable {
             gpuMode: GPUMode(rawValue: values["hw.gpu.mode"] ?? "host") ?? .host,
             disableAnimations: true,
             disableCameras: (values["hw.camera.back"] ?? "none") == "none" && (values["hw.camera.front"] ?? "none") == "none",
-            headless: false
+            headless: false,
+            hardwareKeyboard: (values["hw.keyboard"] ?? "yes").lowercased() != "no"
         )
     }
 

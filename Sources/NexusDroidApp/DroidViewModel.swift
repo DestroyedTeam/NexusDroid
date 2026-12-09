@@ -90,19 +90,33 @@ final class DroidViewModel {
     var installedImages: [SystemImageInfo] = []
     var hostClashNodes: [ClashProxyNode] = []
 
-    // Per-instance live caches (preserved across 4s background polls)
+    // Per-instance live caches (preserved across 1.5s background polls while running)
     var egressByAVD: [String: EgressStatus] = [:]
     var rootStatusByAVD: [String: RootStatus] = [:]
     var snapshotsByAVD: [String: [SnapshotInfo]] = [:]
     var installedAppsByAVD: [String: [InstalledAppInfo]] = [:]
     var logcatByAVD: [String: String] = [:]
 
-    // Clipboard Single-Target Sync
+    // Optimistic transition & live device control state
+    var bootingAVDs: Set<String> = []
+    var stoppingAVDs: Set<String> = []
+    var recordingAVDs: Set<String> = []
+    var recordingRemotePathsByAVD: [String: String] = [:]
+
+    // Clipboard Single-Target Sync & Mac Shortcut Bridge
     var clipboardSyncTargetAVD: String? = nil
+    var macShortcutBridgeEnabled: Bool = false
+    var accessibilityNotice: String? = nil
+    var quickInputFocusTrigger: UUID = UUID()
 
     // Sheets & UI State
     var showCreationWizard: Bool = false
     var showSettingsDoctor: Bool = false
+    var showRightControlRail: Bool = true {
+        didSet {
+            UserDefaults.standard.set(showRightControlRail, forKey: Self.rightRailStorageKey)
+        }
+    }
     var isLoading: Bool = false
     var isRefreshingDoctor: Bool = false
     var busyAVDs: Set<String> = []
@@ -110,6 +124,15 @@ final class DroidViewModel {
     var provisioningStageText: String? = nil
     var errorBanner: String? = nil
     var toast: DroidToast? = nil
+
+    @ObservationIgnored
+    private static let rightRailStorageKey = "nexusDroid.showRightControlRail"
+
+    @ObservationIgnored
+    let shortcutBridge = MacShortcutBridge()
+
+    @ObservationIgnored
+    private var refreshInFlight: Bool = false
 
     var appVersion: String {
         NexusDroidVersion.current
@@ -137,6 +160,31 @@ final class DroidViewModel {
         self.service = service
         let storedAppearance = UserDefaults.standard.string(forKey: AppAppearance.storageKey)
         self.appearance = storedAppearance.flatMap(AppAppearance.init(rawValue:)) ?? .system
+        if UserDefaults.standard.object(forKey: Self.rightRailStorageKey) != nil {
+            self.showRightControlRail = UserDefaults.standard.bool(forKey: Self.rightRailStorageKey)
+        } else {
+            self.showRightControlRail = true
+        }
+        self.shortcutBridge.onShortcut = { [weak self] avdName, shortcut in
+            guard let self else { return }
+            guard let inst = self.instances.first(where: { $0.name == avdName && $0.state == .running && !$0.isProtected }) else {
+                return
+            }
+            Task { @MainActor in
+                switch shortcut {
+                case .copy:
+                    await self.copyFromAndroidToMac(for: inst)
+                case .paste:
+                    await self.pasteFromMacClipboard(for: inst)
+                case .cut:
+                    await self.cutFromAndroidToMac(for: inst)
+                case .selectAll:
+                    await self.selectAllOnAndroid(for: inst)
+                case .undo:
+                    await self.undoOnAndroid(for: inst)
+                }
+            }
+        }
     }
 
     // MARK: - Computed Properties
@@ -150,8 +198,16 @@ final class DroidViewModel {
         instances.filter { $0.state == .running }
     }
 
+    var activeInstances: [AVDInstance] {
+        instances.filter { $0.state == .running || $0.state == .booting || $0.state == .stopping }
+    }
+
     var stoppedInstances: [AVDInstance] {
-        instances.filter { $0.state != .running }
+        instances.filter { $0.state == .stopped || $0.state == .error }
+    }
+
+    func isRecording(_ avdName: String) -> Bool {
+        recordingAVDs.contains(avdName)
     }
 
     var totalRunningRSSMB: Double {
@@ -215,7 +271,7 @@ final class DroidViewModel {
             guard let self else { return }
             await self.refreshAll()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .milliseconds(1500))
                 if Task.isCancelled { break }
                 await self.refreshInstances(silent: true)
             }
@@ -236,14 +292,46 @@ final class DroidViewModel {
     }
 
     func refreshInstances(silent: Bool = false) async {
+        if silent && refreshInFlight { return }
+        refreshInFlight = true
+        defer { refreshInFlight = false }
         do {
             let fetched = try await service.listInstances()
             let merged: [AVDInstance] = fetched.map { item in
                 var copy = item
-                if let cachedEgress = egressByAVD[item.name], item.state == .running {
+
+                // Reconcile optimistic booting / stopping states against live QEMU/ADB truth
+                switch item.state {
+                case .running:
+                    bootingAVDs.remove(item.name)
+                    if stoppingAVDs.contains(item.name) {
+                        copy.state = .stopping
+                    }
+                case .booting:
+                    if stoppingAVDs.contains(item.name) {
+                        copy.state = .stopping
+                    }
+                case .stopping:
+                    break
+                case .stopped, .error:
+                    stoppingAVDs.remove(item.name)
+                    if bootingAVDs.contains(item.name), item.state == .stopped {
+                        copy.state = .booting
+                    } else {
+                        // Process exited (clean stop, window closed, emu kill, or crash): purge stale runtime caches
+                        egressByAVD.removeValue(forKey: item.name)
+                        snapshotsByAVD.removeValue(forKey: item.name)
+                        installedAppsByAVD.removeValue(forKey: item.name)
+                        recordingAVDs.remove(item.name)
+                        recordingRemotePathsByAVD.removeValue(forKey: item.name)
+                        if item.lastErrorSummary != nil {
+                            copy.state = .error
+                        }
+                    }
+                }
+
+                if copy.state == .running, let cachedEgress = egressByAVD[item.name] {
                     copy.egress = cachedEgress
-                } else if item.state != .running {
-                    egressByAVD.removeValue(forKey: item.name)
                 }
                 if let cachedRoot = rootStatusByAVD[item.name] {
                     copy.rootStatus = cachedRoot
@@ -252,13 +340,24 @@ final class DroidViewModel {
             }
             self.instances = merged
 
+            // Synchronize running emulator PIDs with MacShortcutBridge
+            var pidMap: [pid_t: String] = [:]
+            var runningManaged: [String] = []
+            for inst in merged where inst.state == .running && !inst.isProtected {
+                runningManaged.append(inst.name)
+                if let pid = inst.telemetry?.pid {
+                    pidMap[pid] = inst.name
+                }
+            }
+            shortcutBridge.updateRunningEmulators(pidToAVD: pidMap, runningManagedAVDs: runningManaged)
+
             if let selected = selectedInstanceName, !merged.contains(where: { $0.name == selected }) {
                 self.selectedInstanceName = merged.first?.name
             } else if selectedInstanceName == nil {
                 self.selectedInstanceName = merged.first(where: { $0.state == .running })?.name ?? merged.first?.name
             }
 
-            // Ensure clipboard sync stops if target AVD is no longer running
+            // Immediately stop clipboard sync if target AVD is no longer running
             if let target = clipboardSyncTargetAVD {
                 if let targetInst = merged.first(where: { $0.name == target }), targetInst.state == .running {
                     // still active
@@ -339,9 +438,20 @@ final class DroidViewModel {
 
     // MARK: - Lifecycle Actions
 
+    private func setOptimisticState(_ state: AVDState, for avdName: String) {
+        if let idx = instances.firstIndex(where: { $0.name == avdName }) {
+            instances[idx].state = state
+        }
+    }
+
     func startInstance(_ instance: AVDInstance, coldBoot: Bool = false, headless: Bool? = nil) async {
         let useHeadless = headless ?? instance.hardware.headless
         let label = L10n.tr("正在启动 \(instance.name)…", "Starting \(instance.name)…")
+        bootingAVDs.insert(instance.name)
+        stoppingAVDs.remove(instance.name)
+        setOptimisticState(.booting, for: instance.name)
+        defer { bootingAVDs.remove(instance.name) }
+
         let started = await withBusy(avdName: instance.name, message: label) {
             try await service.startInstance(
                 avdName: instance.name,
@@ -351,6 +461,7 @@ final class DroidViewModel {
                 useIsolatedRamdisk: true
             )
         }
+        bootingAVDs.remove(instance.name)
         await refreshInstances(silent: true)
         if started != nil {
             showToast(L10n.tr("\(instance.name) 已启动", "\(instance.name) is running"), kind: .success)
@@ -360,14 +471,25 @@ final class DroidViewModel {
 
     func stopInstance(_ instance: AVDInstance) async {
         let label = L10n.tr("正在停止 \(instance.name)…", "Stopping \(instance.name)…")
-        let ok = await withBusy(avdName: instance.name, message: label) {
-            try await service.stopInstance(avdName: instance.name)
-            return true
-        }
+        stoppingAVDs.insert(instance.name)
+        bootingAVDs.remove(instance.name)
+        setOptimisticState(.stopping, for: instance.name)
         if clipboardSyncTargetAVD == instance.name {
             service.clipboard.stopSync()
             clipboardSyncTargetAVD = nil
         }
+        defer { stoppingAVDs.remove(instance.name) }
+
+        let ok = await withBusy(avdName: instance.name, message: label) {
+            try await service.stopInstance(avdName: instance.name)
+            return true
+        }
+        stoppingAVDs.remove(instance.name)
+        egressByAVD.removeValue(forKey: instance.name)
+        snapshotsByAVD.removeValue(forKey: instance.name)
+        installedAppsByAVD.removeValue(forKey: instance.name)
+        recordingAVDs.remove(instance.name)
+        recordingRemotePathsByAVD.removeValue(forKey: instance.name)
         await refreshInstances(silent: true)
         if ok == true {
             showToast(L10n.tr("\(instance.name) 已停止", "\(instance.name) stopped"), kind: .info)
@@ -447,12 +569,20 @@ final class DroidViewModel {
         defer { busyMessage = nil }
         for inst in targets {
             busyAVDs.insert(inst.name)
+            stoppingAVDs.insert(inst.name)
+            setOptimisticState(.stopping, for: inst.name)
             do {
                 try await service.stopInstance(avdName: inst.name)
             } catch {
                 reportError(error)
             }
+            stoppingAVDs.remove(inst.name)
             busyAVDs.remove(inst.name)
+            egressByAVD.removeValue(forKey: inst.name)
+            snapshotsByAVD.removeValue(forKey: inst.name)
+            installedAppsByAVD.removeValue(forKey: inst.name)
+            recordingAVDs.remove(inst.name)
+            recordingRemotePathsByAVD.removeValue(forKey: inst.name)
         }
         service.clipboard.stopSync()
         clipboardSyncTargetAVD = nil
@@ -1050,6 +1180,10 @@ final class DroidViewModel {
     }
 
     func openADBTerminal(for instance: AVDInstance) {
+        guard !instance.isProtected && !isProtectedAVD(instance.name) else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
         let adbPath = service.paths.adbURL.path.replacingOccurrences(of: "\"", with: "\\\"")
         let command: String
         if let serial = instance.adbSerial, instance.state == .running {
@@ -1090,5 +1224,304 @@ final class DroidViewModel {
         if ok == true {
             showToast(L10n.tr("系统镜像安装完成：\(packageID)", "Installed system image: \(packageID)"), kind: .success)
         }
+    }
+
+    // MARK: - Right Control Rail, Hardware Keys, UTF-8 Input & Mac Shortcut Bridge
+
+    func setMacShortcutBridgeEnabled(_ enabled: Bool, promptForAccessibility: Bool = false) {
+        if enabled {
+            let started = shortcutBridge.start(promptForAccessibility: promptForAccessibility)
+            macShortcutBridgeEnabled = started
+            accessibilityNotice = shortcutBridge.accessibilityWarning
+            if started {
+                showToast(
+                    L10n.tr(
+                        "已开启 Cmd→Android 快捷键直通（模拟器前台生效）",
+                        "Cmd→Android shortcut bridge active when Emulator is frontmost"
+                    ),
+                    kind: .success
+                )
+            } else if let notice = accessibilityNotice {
+                showToast(notice, kind: .warning)
+            }
+        } else {
+            shortcutBridge.stop()
+            macShortcutBridgeEnabled = false
+            accessibilityNotice = nil
+            showToast(L10n.tr("已关闭 Cmd→Android 快捷键直通", "Cmd→Android shortcut bridge off"), kind: .info)
+        }
+    }
+
+    func focusQuickInputBar() {
+        showRightControlRail = true
+        quickInputFocusTrigger = UUID()
+    }
+
+    func sendHardwareAction(for instance: AVDInstance, action: DeviceHardwareAction) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return
+        }
+        do {
+            try await service.sendHardwareAction(avdName: instance.name, action: action)
+        } catch {
+            reportError(error)
+        }
+    }
+
+    @discardableResult
+    func inputHostText(for instance: AVDInstance, text: String) async -> Bool {
+        guard !text.isEmpty else { return false }
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return false
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return false
+        }
+        do {
+            try await service.inputHostText(avdName: instance.name, text: text)
+            showToast(
+                L10n.tr("已输入 \(text.count) 个字符到 \(instance.name)", "Sent \(text.count) chars to \(instance.name)"),
+                kind: .success
+            )
+            return true
+        } catch {
+            reportError(error)
+            return false
+        }
+    }
+
+    func pasteFromMacClipboard(for instance: AVDInstance) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return
+        }
+        do {
+            let pasted = try await service.pasteFromMacClipboard(avdName: instance.name)
+            showToast(
+                L10n.tr("⌘V 已粘贴 \(pasted.count) 字至 \(instance.name)", "⌘V pasted \(pasted.count) chars into \(instance.name)"),
+                kind: .success
+            )
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func copyFromAndroidToMac(for instance: AVDInstance) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return
+        }
+        do {
+            let copied = try await service.copyFromAndroidToMac(avdName: instance.name)
+            showToast(
+                L10n.tr("⌘C 已复制到 Mac（\(copied.count) 字）", "⌘C copied \(copied.count) chars to Mac"),
+                kind: .success
+            )
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func cutFromAndroidToMac(for instance: AVDInstance) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return
+        }
+        do {
+            let cut = try await service.cutFromAndroidToMac(avdName: instance.name)
+            showToast(
+                L10n.tr("⌘X 已剪切到 Mac（\(cut.count) 字）", "⌘X cut \(cut.count) chars to Mac"),
+                kind: .success
+            )
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func selectAllOnAndroid(for instance: AVDInstance) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return
+        }
+        do {
+            try await service.selectAllOnAndroid(avdName: instance.name)
+            showToast(L10n.tr("⌘A 已全选", "⌘A Select All sent"), kind: .info)
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func undoOnAndroid(for instance: AVDInstance) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return
+        }
+        do {
+            try await service.undoOnAndroid(avdName: instance.name)
+            showToast(L10n.tr("⌘Z 已撤销", "⌘Z Undo sent"), kind: .info)
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func toggleScreenRecording(for instance: AVDInstance) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return
+        }
+
+        if recordingAVDs.contains(instance.name) {
+            let remotePath = recordingRemotePathsByAVD[instance.name] ?? "/sdcard/Download/nexus_droid_rec.mp4"
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let filename = "\(instance.name)-\(formatter.string(from: Date())).mp4"
+            let desktop = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+            let targetURL = desktop.appendingPathComponent(filename)
+
+            let savedURL = await withBusy(avdName: instance.name, message: L10n.tr("正在停止录屏并导出 MP4…", "Stopping screen recording & saving MP4…")) {
+                try await service.stopScreenRecording(avdName: instance.name, remotePath: remotePath, saveTo: targetURL)
+            }
+            recordingAVDs.remove(instance.name)
+            recordingRemotePathsByAVD.removeValue(forKey: instance.name)
+            if let savedURL {
+                showToast(
+                    L10n.tr("录屏已保存到桌面：\(savedURL.lastPathComponent)", "Recording saved to Desktop: \(savedURL.lastPathComponent)"),
+                    kind: .success
+                )
+                NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+            }
+        } else {
+            let remotePath = "/sdcard/Download/nexus_droid_\(Int(Date().timeIntervalSince1970)).mp4"
+            do {
+                _ = try await service.startScreenRecording(avdName: instance.name, remotePath: remotePath, timeLimitSeconds: 180)
+                recordingAVDs.insert(instance.name)
+                recordingRemotePathsByAVD[instance.name] = remotePath
+                showToast(
+                    L10n.tr("开始录制 \(instance.name) 屏幕（最长 180 秒，再次点击停止保存）", "Recording \(instance.name) (up to 180s — click again to stop & save)"),
+                    kind: .warning
+                )
+            } catch {
+                reportError(error)
+            }
+        }
+    }
+
+    func quickSnapshot(for instance: AVDInstance) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let tag = "quick_\(formatter.string(from: Date()))"
+        await saveSnapshot(for: instance, tag: tag)
+    }
+
+    func setHardwareKeyboard(for instance: AVDInstance, enabled: Bool) async {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return
+        }
+        let label = L10n.tr("正在更新物理键盘配置…", "Updating hardware keyboard setting…")
+        let ok = await withBusy(avdName: instance.name, message: label) {
+            try service.enableHardwareKeyboard(avdName: instance.name, enabled: enabled)
+            return true
+        }
+        await refreshInstances(silent: true)
+        if ok == true {
+            let msg = enabled
+                ? L10n.tr("已开启 hw.keyboard=yes（重启实例后完全生效）", "Enabled hw.keyboard=yes (restarts apply to running AVD)")
+                : L10n.tr("已关闭 hw.keyboard", "Disabled hw.keyboard")
+            showToast(msg, kind: .success)
+        }
+    }
+
+    func parseManualProxyURI(_ raw: String) -> ManualProxyConfig? {
+        do {
+            let parsed = try NexusDroidService.parseManualProxyURI(raw)
+            showToast(
+                L10n.tr("已解析 \(parsed.scheme.rawValue.uppercased()) \(parsed.host):\(parsed.port)", "Parsed \(parsed.scheme.rawValue.uppercased()) \(parsed.host):\(parsed.port)"),
+                kind: .info
+            )
+            return parsed
+        } catch {
+            reportError(error)
+            return nil
+        }
+    }
+
+    @discardableResult
+    func bindManualProxy(
+        for instance: AVDInstance,
+        config: ManualProxyConfig,
+        cityPreset: CityGPSPreset? = nil,
+        lockdown: Bool = true
+    ) async -> Bool {
+        guard !instance.isProtected else {
+            reportError(NexusDroidError.protectedAVD(instance.name))
+            return false
+        }
+        guard instance.state == .running else {
+            reportError(NexusDroidError.avdNotRunning(instance.name))
+            return false
+        }
+        let label = L10n.tr(
+            "正在下发手动代理 \(config.scheme.rawValue.uppercased()) \(config.host):\(config.port) 并验证出口 IP…",
+            "Binding manual \(config.scheme.rawValue.uppercased()) \(config.host):\(config.port) & verifying egress…"
+        )
+        let egress = await withBusy(avdName: instance.name, message: label) {
+            try await service.provisionManualProxy(
+                avdName: instance.name,
+                config: config,
+                cityPreset: cityPreset,
+                lockdown: lockdown
+            )
+        }
+        if let egress {
+            egressByAVD[instance.name] = egress
+            await refreshInstances(silent: true)
+            showToast(
+                L10n.tr("手动代理已生效 · 出口：\(egress.summary)", "Manual proxy active · Egress: \(egress.summary)"),
+                kind: .success
+            )
+            return true
+        }
+        await refreshInstances(silent: true)
+        return false
     }
 }

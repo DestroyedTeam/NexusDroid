@@ -192,8 +192,22 @@ public final class SystemProcessRunner: ProcessRunning, @unchecked Sendable {
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFileURL.path)
             let handle = try FileHandle(forWritingTo: logFileURL)
             try handle.seekToEnd()
-            process.standardOutput = handle
-            process.standardError = handle
+            let logPipe = Pipe()
+            process.standardOutput = logPipe
+            process.standardError = logPipe
+            logPipe.fileHandleForReading.readabilityHandler = { reader in
+                let chunk = reader.availableData
+                if chunk.isEmpty {
+                    reader.readabilityHandler = nil
+                    try? handle.close()
+                    return
+                }
+                let text = String(decoding: chunk, as: UTF8.self)
+                let redacted = SecretRedactor.redact(text)
+                if let safeData = redacted.data(using: .utf8) {
+                    try? handle.write(contentsOf: safeData)
+                }
+            }
         } else {
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice

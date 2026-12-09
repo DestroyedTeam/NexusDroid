@@ -1,6 +1,6 @@
 # Nexus Droid — 产品需求文档 (PRD)
 
-> **文档状态**: v1.0 Baseline（供主程开发与独立冷峻终审官直接使用）  
+> **文档状态**: v1.1 / v2.0（含 v1.0 MVP 基线 + Section 9 中控台与核心交互升级增量规格）  
 > **产品家族**: Nexus 原生 macOS 工具家族（`Nexus.app` · `Nexus Menu Bar.app` · `Nexus Memory System.app` · `Nexus Memory Migrate.app` · **`Nexus Droid.app`**）  
 > **目标平台**: macOS 15+ SDK / Apple Silicon (`arm64`) 原生 Swift 6 + SwiftUI 桌面工作站 + Companion CLI (`nexus-droid`) + MCP Server  
 > **核心定位**: 以 **Google 官方 Android Studio ARM64 AVD 引擎** 为唯一底层虚拟化基座，提供超越 **MuMuPlayer Pro** 与 **Genymotion Desktop** 的零臃肿、高稳定、高隔离、可编排原生安卓模拟器工作站。
@@ -337,3 +337,175 @@ Nexus Droid 完整继承 [`nexus-menu-bar`](file:///Users/vincentadamnemessis/.t
 - **独立冷峻终审官（`Nexus Droid 独立冷峻终审官`）**：
   - 建议将项目专属评分量表与历轮 `audit-report.v1` 产物存放在 `~/.config/nexus-droid-audit/`；
   - 将「不修改 `Pixel_9_API_36_Daily`」、「零凭据/大二进制入库」、「`hw.ramSize` 整数内存实测」、「防 Fake-IP DoH 与实机出口验证」、「中英文剪贴板与密码管理器防泄露」列为 **P0 一票否决红线**。
+
+---
+
+## 9. v1.1 / v2.0 中控台与核心交互升级专项规格（FR-11 ~ FR-17）
+
+> **增量修订背景**：在 `v0.1.0` MVP 达成双机真实 Dogfooding 基线后，基于实机体验反馈与源码/运行时深度取证（覆盖 `Sources/NexusDroidApp/`、`Sources/NexusDroidCore/`、Android Emulator `36.6.11.0` `emulator_controller.proto` 及真实 `AVD_*.avd/config.ini`），制定以下 6 项中控台与交互体验升级规格，作为 `v1.1 → v2.0` 主程开发与终审官验收的权威依据。
+
+---
+
+### FR-11：Parallels Desktop Control Center 对标与 Nexus Droid 中控台 v2 蓝图 (`P1`)
+
+#### 1. Parallels Desktop Control Center (macOS) 核心交互范式提炼
+对标 macOS 虚拟化标杆 **Parallels Desktop Control Center**，其专业与高效源于五个可迁移范式：
+1. **高扫视密度控制中枢（List / Card 双视图）**：每台虚拟机呈现实时状态微缩略图（运行中显示最新画面微缩图与绿色脉动点，停止时显示居中半透明 `▶` 启动浮层，挂起/暂停显示琥珀色 `⏸`，异常/僵死显示红色告警），一眼掌握全部设备状态。
+2. **悬停即达的一键操作条 (Hover Quick Actions)**：鼠标悬停实例行即平滑浮现高频动作，无需点进详情页即可完成 **启动 / 暂停(Freeze) / 停止 / 快照 / 聚焦窗口 / 配置齿轮 (`⚙`)**。
+3. **全量右键上下文菜单 (Context Menu)**：覆盖完整生命周期与运维入口（`启动` / `冷启动` / `无头启动` / `暂停/恢复` / `重启` / `优雅关机` / `强制结束` / `聚焦窗口` / `显示停靠控制栏` / `剪贴板同步` / `截屏` / `打开 ADB 终端` / `快照管理…` / `克隆并重塑身份…` / `配置…` / `在 Finder 中显示` / `锁定/解锁保护` / `删除…`）。
+4. **“中控列表”与“深度配置”适度解耦**：中控台聚焦运行态监控、窗口调度与高频快捷操作；重度硬件/改机/Root/抓包参数收纳在清晰的上下文配置抽屉或配置标签中，避免窄窗（`920×620`）下 6 标签栏与头部按钮拥挤裁切。
+5. **窗口双向协同**：双击或点击运行中实例行立即前置对应模拟器窗口，并自动将独立设备控制栏绑定到该活跃实例。
+
+#### 2. Nexus Droid Control Center v2 信息架构与体验升级要求
+- **左侧实例列表升级为 Parallels 级中控列表**：
+  - 支持 **实时状态微指示灯**（7 态区分：`已停止` 灰、`启动中/引导中` 青色旋转、`运行正常` 绿、`已暂停` 蓝、`疑似僵死` 琥珀脉冲、`异常崩溃` 红、`装配中` 进度环）；
+  - 可选开启 **低频微缩略图**（可见时 `0.25 Hz` 拉取轻量缩略图，窗口最小化或遮挡时自动暂停，零多余电量消耗）；
+  - 悬停行浮现精简动作组：停止态 `[▶ 启动] [⚙]`，运行态 `[▣ 聚焦] [■ 停止] [📸 快照] [⚙]`；
+  - 补全标准 macOS 右键上下文菜单，所有高危项（强制结束、解锁保护、删除）分组置于菜单底部并以分隔线隔离。
+- **修复现存右侧主工作区 6 项实勘缺陷（P0/P1 必改）**：
+  1. 修复窄窗（`920pt` 宽、左侧栏 `348pt` 时右侧仅 `572pt`）下 6 标签 `NexusSegmentedControl`、`instanceHeaderCard` 与 `snapshotBarCard` 水平拥挤裁切：6 标签改用自适应可滚动/紧凑胶囊条，头部动作区支持自动折叠至溢出菜单 `⋯`；
+  2. 修复 `InstanceOverviewTab`、`NetworkTabView`、`IdentityTabView` 切换实例时 `@State` 残留串台，并消除切换运行中实例时 `selectedThrottle` 的 `.onChange` 误触发 `setNetworkProfile` ADB 调用；
+  3. 修复 `InstanceDetailView` / `ToolkitTabView` 仅以 `.task(id: instance.name)` 触发刷新的缺陷：改为按复合状态键 `(instance.name, instance.state)` 触发，确保选中的停止实例启动后自动加载快照、应用列表与 Logcat；
+  4. 修复 `RootModulesTabView` 中 7 个 `checkedRecommendations` 复选框无绑定执行逻辑的“死控件”缺陷，接入真实模块批量安装/状态同步流程；
+  5. 修复 `ToolkitTabView` 缓存应用列表中 `Launch`/`Stop`/`Uninstall` 按钮缺少 `!isRunning` 禁用守卫导致停机态仍可误点的问题，并补齐概览/网络/抓包动作的 `isBusy` 并发锁；
+  6. 移除 `Menu` 内 `NexusIconButton` 上的 `.allowsHitTesting(false)` 悬停吞噬问题，恢复一致的 Tahoe Liquid Glass 悬停反馈。
+
+---
+
+### FR-12：右侧工具栏/面板不可用根因与原生停靠式设备控制侧栏 (`P0/P1`)
+
+#### 1. 双重失效面实勘根因结论
+1. **Android Emulator (QEMU/Qt) 内置右侧悬浮工具条失效根因**：
+   - 官方模拟器自带右侧竖条是独立无边框 `Qt::Tool` 悬浮窗；在本机实勘的 `AVD_*.avd/emulator-user.ini`（`window.scale = -1.000000` + `showDeviceFrame=no`）与 Apple Silicon macOS (Tahoe/Sequoia) Retina 缩放、Stage Manager/Spaces 切换、触控板滚轮事件及 MoltenVK 帧竞争下，极易出现点击穿透、坐标错位或按钮无响应；
+   - 点击 `...` 扩展控制会拉起多个重型 `QtWebEngineProcess` Chromium 渲染子进程（本机实勘单实例即伴生 3 个 `QtWebEngineProcess`）加载地图，在代理环境下频繁卡死 Qt 主事件循环；后台失焦时 macOS App Nap 进一步节流 QEMU UI 线程。
+2. **Nexus Droid App 原有右侧详情面板缺陷根因**：
+   - 完全缺失手机基础硬件控制键（返回、主页、多任务、电源、音量、旋转、录屏）；
+   - 状态同步滞后（见 `FR-16`）与 `.task(id: instance.name)` 刷新缺失导致大量按钮错误处于禁用态或无响应态。
+
+#### 2. 原生停靠/悬浮式设备控制侧栏 (`DockedControlRail`) 产品规格
+彻底替代不稳定的 QEMU Qt 右侧工具条，由 Nexus Droid 原生提供一块 `44pt` 宽 Tahoe Liquid Glass 竖向控制栏（AppKit `.nonactivatingPanel`，点击操作**不抢夺模拟器键盘焦点**）：
+- **双模式自适应定位（零强依赖辅助功能）**：
+  - **磁吸停靠模式（已授辅助功能权限时默认启用）**：自动吸附在当前活跃/聚焦的模拟器窗口右边缘（间距 `8pt`），随模拟器移动、缩放、切换聚焦自动跟随，当模拟器与 Nexus Droid 均退居后台时自动隐身；
+  - **独立悬浮 HUD 模式（未授辅助功能权限时的零 TCC 降级）**：支持用户自由拖拽并记忆屏幕坐标，同时在 Control Center 详情页顶栏内嵌同源精简控制条，确保 100% 随时可用。
+- **14 项全量设备操作清单**（底层全部走持久 HTTP/2 gRPC `EmulatorController` + ADB 降级，彻底摆脱 Qt UI）：
+
+| 分组 | 控制项 | 交互与行为规格 |
+|---|---|---|
+| **物理导航** | 返回 (`Back`) / 主页 (`Home`) / 多任务 (`Recents`) | 单击即时响应（延迟目标 `< 30 ms`），支持快捷键与 Tooltip 提示 |
+| **硬件按键** | 电源 (`Power`) | 单击锁屏/亮屏；长按（≥ 600ms）或右键菜单触发 Android 电源菜单 |
+| **音频与显示** | 音量 `+` / 音量 `-` | 即时调节媒体/系统音量 |
+| **屏幕方向** | 向左/向右旋转 `90°` | 同步驱动物理旋转传感器 + 系统 `user_rotation`，保证竖屏锁定应用也能即时旋转 |
+| **捕获与媒体** | 截屏 (`Screenshot`) | 一键抓图并同时写入剪贴板 + 保存 PNG，右下角弹出可点击的缩略图 Toast |
+| **捕获与媒体** | 录屏 (`Screen Record`) | 点击开始录制（红色脉动计时点），再次点击优雅发送 `SIGINT` 无损封装 MP4 并自动拉取到 Mac 访达 |
+| **工具弹层** | 虚拟定位 (`GPS`) | 弹出轻量化 Popover：一键切换城市预设 / 与出口 IP 城市对齐 / 手输经纬度 |
+| **安装与传输** | 安装 APK / XAPK | 点击打开文件选择器，且**整条控制栏本身支持直接拖放 `.apk`/`.xapk`/`.apkm` 触发安装** |
+| **开发调试** | ADB 终端 (`Terminal`) | 一键在首选终端（Terminal / Ghostty / iTerm2）打开预注入 `ANDROID_SERIAL` 的 Shell |
+| **状态回滚** | 快照 (`Snapshots`) | 弹出 Popover 一键快速保存命名快照或秒级回滚 |
+| **输入互通** | 剪贴板与中文直输 (`Clipboard & CJK`) | 一键切换自动同步、即时推/拉剪贴板，及呼出 `CJK Quick Input Bar` (`Cmd+Shift+I`) |
+| **快捷扩展** | 更多工具 (`⋯`) | 切换 Android 深浅色模式、模拟指纹验证、摇一摇传感器、切换实体键盘时是否显示软键盘、一键呼出中控台 |
+
+---
+
+### FR-13：宿主机物理键盘互通与 macOS 原生快捷键映射 (`P0` 基线修复 / `P1` 快捷键与中文直输)
+
+#### 1. 根因实勘
+- 经实勘当前磁盘配置，`AVD_KR_Seoul.avd/config.ini` 与 `AVD_UK_Bristol.avd/config.ini` 均为 **`hw.keyboard=no`**（`AVDConfigINI.swift` 未写入该键，继承了 `avdmanager` 默认值），导致 Mac 实体键盘根本无法向模拟器打字；
+- Android 系统期待 `Ctrl+C/V/X/A/Z`，而 macOS 习惯 `Cmd+C/V/X/A/Z`；
+- 经实勘 `emulator_controller.proto:134-160`，gRPC `sendKey(key/text)` 仅支持可打印 ASCII (`32..126`)，任意 UTF-8 中文符号会被 QEMU 忽略，且 macOS 中文输入法组合态直接打字无法经 `evdev` 键码透传。
+
+#### 2. 三层无冲突键盘与输入法互通规格
+1. **Layer A — 实体键盘默认全通（零 TCC，P0 必做）**：
+   - 新建与更新受管 AVD 时强制写入 `hw.keyboard = yes`、`hw.keyboard.charmap = qwerty2`、`hw.keyboard.lid = yes`；
+   - 对已存在的受管旧 AVD（若检测到 `hw.keyboard=no`），在概览卡片提示并支持一键修复启用（下次启动生效）；
+   - 提供「连接物理键盘时仍显示屏幕软键盘」开关（写入 `settings put secure show_ime_with_hard_keyboard 1/0`），兼顾习惯直接在机内用 Gboard 拼音输入的用户。
+2. **Layer B — macOS `Cmd+C/V/X/A/Z` 智能映射（显式授权可选，P1）**：
+   - **应用内无权限依赖**：在 Nexus Droid 中控台与控制栏内部，完全沿用 macOS 原生响应链处理 `Cmd+C/V/X/A/Z`；
+   - **模拟器窗口聚焦时（需辅助功能权限，默认关闭并可一键开启）**：
+     - 严格仅当前台进程 PID 命中 Nexus Droid 纳管的活跃模拟器进程时才生效，**绝不干预任何其他 macOS 应用**；
+     - 严格仅重映射 **5 组编辑快捷键**：`Cmd+C`→`Ctrl+C`、`Cmd+X`→`Ctrl+X`、`Cmd+A`→`Ctrl+A`、`Cmd+Z` / `Cmd+Shift+Z`→`Ctrl+Z` / `Ctrl+Shift+Z`、以及 **`Cmd+V` 混合 UTF-8 安全粘贴**（先经 `ClipboardPrivacyFilter` 过滤并原子推送 Mac UTF-8 剪贴板至 Guest，确认成功后注入 `Ctrl+V`，解决中文粘贴失效且阻断密码管理器敏感内容泄露）；
+     - **零误触防线**：严禁拦截任何 macOS 系统/窗口级快捷键（`Cmd+Q/W/H/M/Tab/Space/\`/,`、系统截屏 `Cmd+Shift+3/4/5` 等）；
+     - **优雅降级**：若用户未授予辅助功能权限，给出清晰状态说明与直达「系统设置 → 隐私与安全性 → 辅助功能」入口，同时 `hw.keyboard=yes` + `Ctrl+V` + 剪贴板自动同步 + 控制栏一键粘贴均 100% 可用。
+3. **Layer C — 宿主机中文输入法直输条 (`CJK Quick Input Bar`, 零 TCC, P1)**：
+   - 点击控制栏 `文/A` 或快捷键 `Cmd+Shift+I` 呼出极简悬浮输入框（完整支持 macOS 原生拼音 / 搜狗 / 鼠须管 Rime / 微信输入法选词），按 `Enter` 自动以 UTF-8 剪贴板 + `Ctrl+V`（或 `ADBKeyboard` `ADB_INPUT_B64` 兜底）将完整中文句子注入当前 Android 焦点输入框并立即归还焦点给模拟器窗口。
+
+---
+
+### FR-14：系统显示语言默认仅中/英文策略（与地区伪装彻底解耦）(`P0`)
+
+#### 1. 问题根因
+当前实现中 `DroidModels.swift:725-733`（`CityGPSPreset.defaultLocale` 将首尔设为 `ko-KR`、东京设为 `ja-JP`）与 `DeviceIdentityEngine.swift:289,332,378` 在生成身份、城市对齐与导入 MuMu 备份时强制用 `city.defaultLocale` 覆盖系统语言，导致绑定韩国/日本节点后 Android 界面自动变成韩文/日文，严重阻碍日常操作；同时 `IdentityTabView` 与创建向导均缺失系统语言选择器。
+
+#### 2. 解耦规则与产品规格
+- **严格双轴解耦**：
+  - **地理/网络环境轴（随绑定家宽节点/城市联动）**：仅同步 `egressCountry`、`timezone`（如 `Asia/Seoul`）、`GPS` 坐标与可选地区元数据；**绝对不得修改系统显示语言 (`displayLocale`)**。
+  - **系统显示语言轴（独立显式控制）**：
+    - 顶层提供二选一默认控件：**`English (en-US)`（默认推荐）** 与 **`简体中文 (zh-CN)`**；
+    - 折叠收纳「高级：强制覆盖为其他地区语言」子项（默认关闭），仅当用户显式展开并确认提示（*“切换为韩语/日语等本地语言会使系统设置与弹窗难以阅读，仅建议在目标 App 强校验系统语言时使用”*）后，才允许手动指定 `ko-KR` / `ja-JP` / `en-GB` 等自定义 BCP-47 标签。
+- **风控与可用性权衡（向用户透明呈现）**：
+  - **`en-US` + 目标地区时区/GPS/家宽 IP（默认推荐）**：国际通用度最高，Google Play / Gmail / YouTube 及绝大多数海外应用对 `en-US` 容忍度极高（符合大量跨国居民、开发者与双语用户习惯），兼顾零阅读障碍与低风控摩擦；
+  - **`zh-CN` + 目标地区时区/GPS/家宽 IP**：日常中文阅读最友好，适用于常规社媒与内容消费；仅在极严苛本土金融/KYC App 下略增语言-地区熵值；
+  - **显式本地语言覆盖 (`ko-KR` 等)**：最低地区-语言差异，仅在明确遭遇 App 强校验系统语言时按需启用。
+- **Android 13–16 真实生效保障**：同时写入 `persist.sys.locale` 与 `settings put system system_locales`（并支持 `am update-config --locale` 即时刷新），杜绝 `LocaleService` 覆盖回退。
+
+---
+
+### FR-15：手动输入自定义出口 IP / 代理方案 (`P1`)
+
+#### 1. 产品入口与安全警示设计
+在「网络与家宽」标签页及创建向导中，将出站代理来源升级为清晰双模式：
+1. **Clash Party 固定家宽节点（默认推荐）**：只读解析宿主机 Clash Party 配置、自动追踪 `dialer-proxy` 中转链与健康选优。
+2. **手动自定义代理（高级 · 不建议日常使用）**：
+   - 选择该模式时展示常驻琥珀色提示条：**“不建议日常手输代理：裸代理缺少多节点中转优选与自动容灾；若填写 HTTP 代理则无法转发 UDP/QUIC 流量。仅建议在自建单 IP 住宅 SOCKS5、临时调试节点或无 Clash Party 场景下使用。”**
+   - **支持协议与表单**：
+     - 协议选择：`SOCKS5`（推荐，支持 `UDP` 开关与可选 `TLS`）、`HTTP`、`HTTPS`（选 HTTP/HTTPS 时明确提示“仅支持 TCP，已自动阻断直连 UDP 防止 DNS/WebRTC 泄露”）；
+     - 支持快捷粘贴单行代理 URI（`socks5://user:pass@host:port`、`http://user:pass@host:port`、`host:port:user:pass`），解析填充后立即清空粘贴框；密码框强制使用 `SecureField` 掩码输入；
+     - 表单字段：显示标签、服务器地址、端口、可选用户名/密码、预期出口国家/城市预设（用于核验与定位/时区对齐）、可选防漏锁 (`always_on_vpn_lockdown`)；
+     - 提供「测试宿主机连通性」预检按钮（验证 TCP/SOCKS5 可达后再写入 AVD）。
+- **核心架构原则**：手动代理**同样强制经由机内 Clash Meta (`cmfa`) Always-on TUN VPN 落地**（复用全部 `ipv6: false`、`allow-lan: false`、`dns.enhanced-mode: redir-host`、IP DoH `proxy-server-nameserver` 与 `tun0` 出口核验红线），绝不退化为不防漏的裸 `-http-proxy`；且完整地址/账号/密码**仅存 macOS Keychain，零明文落盘**。
+
+---
+
+### FR-16：高可靠实时状态机与混合同步体验规格 (`P0`)
+
+#### 1. 痛点根除目标
+彻底解决“用户在模拟器窗口点红色 `✕` 关闭或进程异常退出后，Dashboard 仍长达数秒显示运行中、残留旧 Root/App/日志状态，或因外部启动/ADB 瞬断导致实例无法管理/误停剪贴板”的漂移问题。
+
+#### 2. 体验验收指标
+- **外部退出秒级收敛**：点击模拟器窗口关闭或外部 `kill` 进程后，中控台状态在 **`≤ 500 ms`** 内切换为 `已停止`（或 `异常退出`），并自动清空瞬态缓存（出口状态、运行态 Root 探测、在线应用按钮、实时日志与剪贴板同步目标）；
+- **瞬断免疫**：`adb` 守护进程瞬时重连或单次查询抖动期间，只要内核级确认模拟器 PID 仍存活，UI **绝不闪回 `已停止`**，也**绝不误杀已开启的出口状态与剪贴板同步**；
+- **全态可见与幂等操作**：启动过程清晰展示 `启动中 → 引导中 → 运行中`，区分 `运行中` 与 `疑似僵死 (Unresponsive)`；点击 `停止` 对任意状态（含 ADB 失联但 QEMU 存活的僵尸进程）均能可靠优雅关机并在超时后升级清理，绝不抛误导性 `avdNotRunning` 阻塞管理；
+- **App 重启自动接管**：关闭并重新打开 `Nexus Droid.app` 时，自动重新绑定所有仍在运行的纳管/外部 AVD 的 PID、端口与控制面，即开即控。
+
+---
+
+### FR-17：Nexus 家族跨产品剪贴板深度互通（NemessixPaste → Nexus Paste 0.3.x 协同规格）(`P1/P2`)
+
+#### 1. 跨产品实勘根因（基于 `/Volumes/NexusHub/NemessixPaste` 源码取证）
+经实地核查同家族剪贴板应用 **NemessixPaste**（`com.destroyedteam.nemessixpaste`，后续更名 **`Nexus Paste`**）源码，精准定位其在 Android Emulator (`qemu-system-aarch64`) 窗口下「粘贴后不自动消失 / 交互异常 / 图片与文件无法互通」的 4 项根因：
+1. **无 Bundle ID 进程被焦点捕获硬拒绝**：`MacosApi.swift:550`（`!(application.bundleIdentifier ?? "").isEmpty`）、`MacosApi.swift:1533`（`getCurrentActiveAppInfo`）及 `MacAppUtils.kt:232`（`require(bundleIdentifier.isNotBlank())`）均强制要求前台目标拥有非空 `bundleIdentifier`；而官方 `qemu-system-aarch64` 为独立 Mach-O 二进制（`bundleIdentifier == nil`），导致 NemessixPaste 无法捕获模拟器焦点（甚至回退粘贴到模拟器背后的前一个 App），引发面板无法正常自动关闭或焦点错乱；
+2. **`Cmd+V` 与 `Ctrl+V` 键位语义冲突**：即使成功归还焦点，NemessixPaste `simulatePasteCommand` 注入的是 macOS `Cmd+V`，而非 Android 模拟器期待的 `Ctrl+V` / gRPC UTF-8 注入；
+3. **来源标记与隐私过滤潜在碰撞**：NemessixPaste 使用 `com.destroyedteam.nemessixpaste` 标记与 `LazyFilePasteboardProvider`（延迟文件提供器），而 Nexus Droid 当前仅读取 `NSPasteboard.string(forType: .string)` 且未区分家族来源标记，导致双向同步易丢失图片/文件、或无法在历史中标注 `Android · AVD` 来源；
+4. **纯文本 gRPC 限制**：官方 `EmulatorController.ClipData` 仅支持 `string text`，图片、文件（APK/XAPK/PDF/视频）及富文本复合内容无法仅靠模拟器原生剪贴板直传。
+
+#### 2. 双向深度兼容产品规格（Nexus Paste 0.3.x ↔ Nexus Droid）
+- **无痛聚焦与自动收起（P0 兼容）**：
+  - Nexus Paste 侧支持为无 `bundleIdentifier` 进程（如 `qemu-system-aarch64`）生成稳定合成标识，在模拟器窗口呼出并选中条目粘贴后，**面板必须 100% 立即自动收起并将焦点准确归还给原模拟器 PID 窗口**，严禁误贴到背后窗口或滞留屏幕；
+- **全模态内容打通（文本 / CJK / 图片 / 文件 / APK / 富文本）**：
+  - **纯文本 / URL / 代码 / 中文 UTF-8**：经共享本地互通桥直达目标 AVD（gRPC `setClipboard` + `Ctrl+V`，含 `ADBKeyboard` 兜底），零乱码、零延迟；
+  - **图片（PNG / JPEG / WEBP / TIFF / 截图）**：自动转码/落盘推送至 `/sdcard/Pictures/NexusPaste/` 并触发 `MEDIA_SCANNER_SCAN_FILE`（立即出现在相册/微信/Telegram/Gmail/Chrome 选图首位），同步支持 `content://` 剪贴板粘贴与 macOS 轻提示；反向（Android 截屏/复制图片到 Mac）写入 `NSPasteboard` 并附带 `dev.nexus.droid.origin` 来源标记，供 Nexus Paste 自动归档并显示设备来源徽章；
+  - **文件（PDF / 视频 / 压缩包 / 文档 / APK·XAPK）**：普通文件自动推送至 `/sdcard/Download/NexusPaste/<safeName>` 并刷新媒体库；`.apk`/`.xapk`/`.apkm` 文件支持智能弹出「直接安装到当前模拟器 / 仅传至下载目录」；
+  - **富文本图文混排（Composite）**：复用 Nexus Paste 既有 `composite` 拆分能力，将内嵌图推送至相册、正文文本无损粘贴，彻底杜绝 HTML 乱码或裂图；
+- **安全与隐私零妥协**：
+  - 后台自动同步继续严格拦截 `ConcealedType` / 密码管理器与正则敏感凭据；
+  - 仅当用户在 Nexus Paste 面板中 **显式主动点击/回车** 将某条目单次直投到当前聚焦的特定 AVD 时，才允许按用户明确意图定向投递（绝不广播到其他多开实例，且支持投递后可选 30 秒自动清空机内剪贴板）；
+- **品牌更名平滑兼容**：双方在 0.3.x 及后续版本同时兼容 `com.destroyedteam.nemessixpaste` 与 `dev.nexus.paste` 双命名空间标记，确保改名 `Nexus Paste` 期间零断层。
+
+---
+
+### 9.7 v1.1 / v2.0 分期落地与可测试验收门禁
+
+| 里程碑 | 聚焦范围 | 对应需求 | 量化验收标准（供主开发自测与终审官核验） |
+|---|---|---|---|
+| **v1.1-A（P0 稳定性与核心纠偏）** | 4 信号事件驱动状态机 + `hw.keyboard=yes` + 中/英文系统语言解耦 + 右侧面板 6 项缺陷修复 | `FR-16`, `FR-13 (Layer A)`, `FR-14`, `FR-11 (缺陷修复)` | ① 外部关闭模拟器 ≤ 500ms 收敛至 `stopped` 且零残留缓存；② ADB 重启测试下在线实例不闪断；③ 新建及迁移后 `AVD_KR_Seoul` 满足 `hw.keyboard=yes` 且系统界面保持 `en-US`（时区仍 `Asia/Seoul`、GPS 仍首尔）；④ 窄窗 `920×620` 无裁切、无切换 AVD `@State` 串台、无死复选框 |
+| **v1.1-B（控制侧栏与手动代理）** | 原生 `DockedControlRail`（14 项全量动作 + 持久 `libcurl` HTTP/2 gRPC）+ 手动自定义代理（Clash TUN + Keychain）+ 零 TCC `CJK Quick Input Bar` | `FR-12`, `FR-13 (Layer C)`, `FR-15` | ① 14 项侧栏动作在实机 `AVD_KR_Seoul` 逐项验证通过（含录屏 MP4 可正常播放、旋转实时生效、拖拽 APK 安装成功）；② `sendKey` 单次延迟 < 25ms 且 0 个 `/usr/bin/curl` 子进程派发；③ 手动 SOCKS5 代理经 CMFA 生效、出口核验通过、`workspace.json`/日志零明文 IP/密码、Keychain 删实例同步清理；④ 零 TCC 下 `CJK Quick Input Bar` 可向 Android 输入复杂中英混排文本 |
+| **v1.2 / v2.0（Parallels 级中控台、快捷键与 Nexus Paste 互通）** | Parallels 风格中控台（悬停快捷条、右键全量菜单、微缩略图、磁吸停靠追踪）+ 显式授权 `Cmd+C/V/X/A/Z` 智能映射 + **Nexus Paste (0.3.x) 跨产品多模态剪贴板互通桥** | `FR-11`, `FR-13 (Layer B)`, `FR-17` | ① 悬停与右键菜单覆盖全部生命周期与快照动作；② 开启辅助功能权限后，在模拟器聚焦下 `Cmd+C/V/X/A/Z` 全通（含中文 UTF-8 `Cmd+V` 粘贴与密码管理器 `ConcealedType` 阻断），同时 `Cmd+Q/W/Tab/Space` 零误拦截；③ 关闭辅助功能权限时优雅降级零崩溃；④ 经 UIOS Light/Dark/High Contrast 双语截图复核与终审官 `PASS` |

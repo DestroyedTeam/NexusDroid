@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 public struct EndToEndVerificationReport: Codable, Equatable, Sendable {
@@ -95,6 +96,7 @@ public final class NexusDroidService: @unchecked Sendable {
     // MARK: - Unified Protection & Integrity Gates (F-P0-001 / RUNTIME-F-03)
 
     public func assertMutable(_ avdName: String) throws {
+        try assertJournalHealthy()
         try ProtectedAVDGuard.validateAVDName(avdName)
         guard !metadataStore.isProtected(avdName, avdHome: paths.avdHome) else {
             throw NexusDroidError.protectedAVD(avdName)
@@ -531,6 +533,219 @@ public final class NexusDroidService: @unchecked Sendable {
         try assertMutable(avdName)
         let serial = try await runningSerial(for: avdName)
         return try await clipboard.pullAndroidClipboard(serial: serial)
+    }
+
+    // MARK: - UX Control Center: Hardware, Keyboard, Recording & Clipboard
+
+    public func sendHardwareAction(avdName: String, action: DeviceHardwareAction) async throws {
+        try assertMutable(avdName)
+        return try await withProtectedBaselineGate {
+            let serial = try await runningSerial(for: avdName)
+            try await adb.sendHardwareAction(serial: serial, action: action)
+        }
+    }
+
+    public func inputHostText(avdName: String, text: String) async throws {
+        try assertMutable(avdName)
+        try await withProtectedBaselineGate {
+            let serial = try await runningSerial(for: avdName)
+            if ADBController.isPurePrintableASCII(text) {
+                try await adb.inputHostText(serial: serial, text: text)
+            } else {
+                guard ClipboardPrivacyFilter.isAllowed(
+                    types: ["public.utf8-plain-text"],
+                    text: text,
+                    allowEmpty: false
+                ) else {
+                    throw NexusDroidError.invalidConfig("Clipboard content blocked by privacy filter or empty")
+                }
+                try await clipboard.pushMacTextToAndroid(serial: serial, text: text)
+                try await Task.sleep(for: .milliseconds(120))
+                try await adb.sendHardwareAction(serial: serial, action: .paste)
+            }
+        }
+    }
+
+    @discardableResult
+    public func pasteFromMacClipboard(avdName: String) async throws -> String {
+        try assertMutable(avdName)
+        return try await withProtectedBaselineGate {
+            let serial = try await runningSerial(for: avdName)
+            let (text, types) = await MainActor.run {
+                let pasteboard = NSPasteboard.general
+                return (
+                    pasteboard.string(forType: .string) ?? "",
+                    pasteboard.types?.map(\.rawValue) ?? []
+                )
+            }
+            guard ClipboardPrivacyFilter.isAllowed(types: types, text: text, allowEmpty: false) else {
+                throw NexusDroidError.invalidConfig("Clipboard content blocked by privacy filter or empty")
+            }
+            try await clipboard.pushMacTextToAndroid(serial: serial, text: text)
+            try await Task.sleep(for: .milliseconds(120))
+            try await adb.sendHardwareAction(serial: serial, action: .paste)
+            return text
+        }
+    }
+
+    @discardableResult
+    public func copyFromAndroidToMac(avdName: String) async throws -> String {
+        try assertMutable(avdName)
+        return try await withProtectedBaselineGate {
+            let serial = try await runningSerial(for: avdName)
+            try await adb.sendHardwareAction(serial: serial, action: .copy)
+            try await Task.sleep(for: .milliseconds(220))
+            let text = try await clipboard.pullAndroidClipboard(serial: serial)
+            if !text.isEmpty {
+                await MainActor.run {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(text, forType: .string)
+                }
+            }
+            return text
+        }
+    }
+
+    @discardableResult
+    public func cutFromAndroidToMac(avdName: String) async throws -> String {
+        try assertMutable(avdName)
+        return try await withProtectedBaselineGate {
+            let serial = try await runningSerial(for: avdName)
+            try await adb.sendHardwareAction(serial: serial, action: .cut)
+            try await Task.sleep(for: .milliseconds(220))
+            let text = try await clipboard.pullAndroidClipboard(serial: serial)
+            if !text.isEmpty {
+                await MainActor.run {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(text, forType: .string)
+                }
+            }
+            return text
+        }
+    }
+
+    public func selectAllOnAndroid(avdName: String) async throws {
+        try await sendHardwareAction(avdName: avdName, action: .selectAll)
+    }
+
+    public func undoOnAndroid(avdName: String) async throws {
+        try await sendHardwareAction(avdName: avdName, action: .undo)
+    }
+
+    public func startScreenRecording(
+        avdName: String,
+        remotePath: String = "/sdcard/Download/nexus_droid_rec.mp4",
+        timeLimitSeconds: Int = 180
+    ) async throws -> Int32 {
+        try assertMutable(avdName)
+        return try await withProtectedBaselineGate {
+            let serial = try await runningSerial(for: avdName)
+            return try await adb.startScreenRecording(
+                serial: serial,
+                remotePath: remotePath,
+                timeLimitSeconds: timeLimitSeconds
+            )
+        }
+    }
+
+    public func stopScreenRecording(
+        avdName: String,
+        remotePath: String = "/sdcard/Download/nexus_droid_rec.mp4",
+        saveTo localURL: URL
+    ) async throws -> URL {
+        try assertMutable(avdName)
+        return try await withProtectedBaselineGate {
+            let serial = try await runningSerial(for: avdName)
+            return try await adb.stopScreenRecording(serial: serial, remotePath: remotePath, saveTo: localURL)
+        }
+    }
+
+    public func enableHardwareKeyboard(avdName: String, enabled: Bool = true) throws {
+        try assertMutable(avdName)
+        try withProtectedBaselineGateSync {
+            let configURL = paths.avdHome
+                .appendingPathComponent("\(avdName).avd", isDirectory: true)
+                .appendingPathComponent("config.ini")
+            var hardware = try AVDConfigINI(url: configURL).hardware
+            hardware.hardwareKeyboard = enabled
+            try avdManager.updateHardware(avdName: avdName, hardware: hardware)
+        }
+    }
+
+    // MARK: - UX Control Center: Manual Proxy & URI Parsing
+
+    @discardableResult
+    public func provisionManualProxy(
+        avdName: String,
+        config: ManualProxyConfig,
+        cityPreset: CityGPSPreset? = nil,
+        lockdown: Bool = true
+    ) async throws -> EgressStatus {
+        try assertMutable(avdName)
+        try config.validated()
+        let serial = try await runningSerial(for: avdName)
+        return try await withProtectedBaselineGate {
+            let egress = try await clash.provisionManualProxyVPN(serial: serial, config: config, lockdown: lockdown)
+            if let password = config.password, !password.isEmpty {
+                try ProxyCredentialKeychain.save(password: password, avdName: avdName)
+            } else {
+                try ProxyCredentialKeychain.delete(avdName: avdName)
+            }
+
+            var meta = metadataStore.load(avdName: avdName)
+            meta.boundProxyNode = config.displayName
+            meta.manualProxySummary = ManualProxySummary(
+                scheme: config.scheme,
+                host: config.host,
+                port: config.port,
+                hasAuth: !(config.password ?? "").isEmpty || !(config.username ?? "").isEmpty,
+                username: config.username
+            )
+            if let cityPreset {
+                try await adb.setGPS(
+                    serial: serial,
+                    latitude: cityPreset.latitude,
+                    longitude: cityPreset.longitude
+                )
+                meta.boundCityPreset = cityPreset
+            }
+            try metadataStore.save(meta)
+            return egress
+        }
+    }
+
+    public static func parseManualProxyURI(_ raw: String) throws -> ManualProxyConfig {
+        guard !raw.isEmpty,
+              !raw.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 || $0.value == 0x7F }) else {
+            throw NexusDroidError.invalidConfig("Manual proxy URI must not contain whitespace or control characters")
+        }
+        guard let components = URLComponents(string: raw),
+              let scheme = components.scheme,
+              let parsedScheme = ManualProxyScheme(rawValue: scheme.lowercased()),
+              let host = components.host,
+              let port = components.port,
+              components.path.isEmpty,
+              components.query == nil,
+              components.fragment == nil else {
+            throw NexusDroidError.invalidConfig("Manual proxy URI must be socks5:// or http://host:port without a path or query")
+        }
+
+        let username = components.user
+        let password = components.password
+        if let username, username.isEmpty {
+            throw NexusDroidError.invalidConfig("Manual proxy URI username must not be empty")
+        }
+        let config = ManualProxyConfig(
+            scheme: parsedScheme,
+            host: host,
+            port: port,
+            username: username,
+            password: password
+        )
+        try config.validated()
+        return config
     }
 
     @discardableResult

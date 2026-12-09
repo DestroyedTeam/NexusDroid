@@ -161,21 +161,42 @@ public final class MetadataStore: @unchecked Sendable {
     }
 
     public func isExplicitlyUnlocked(_ avdName: String) -> Bool {
+        let key = avdName.lowercased()
         let policy = loadProtectionPolicy()
-        return policy.unlockedDefaults.contains(avdName) || policy.explicitlyUnlocked.contains(avdName)
+        return policy.unlockedDefaults.contains(where: { $0.lowercased() == key })
+            || policy.explicitlyUnlocked.contains(where: { $0.lowercased() == key })
     }
 
     public func isProtected(_ avdName: String, avdHome: URL? = nil) -> Bool {
+        let key = avdName.lowercased()
         let policy = loadProtectionPolicy()
-        if policy.explicitlyUnlocked.contains(avdName) || policy.unlockedDefaults.contains(avdName) { return false }
-        if policy.customProtected.contains(avdName) || ProtectedAVDGuard.defaultProtectedNames.contains(avdName) { return true }
+        if policy.explicitlyUnlocked.contains(where: { $0.lowercased() == key })
+            || policy.unlockedDefaults.contains(where: { $0.lowercased() == key }) {
+            return false
+        }
+        if policy.customProtected.contains(where: { $0.lowercased() == key })
+            || ProtectedAVDGuard.defaultProtectedNames.contains(where: { $0.lowercased() == key }) {
+            return true
+        }
         if hasSidecarMetadata(for: avdName) {
             return !load(avdName: avdName).managedByNexusDroid
         }
         let home = avdHome ?? self.avdHome
         let fm = FileManager.default
-        return fm.fileExists(atPath: home.appendingPathComponent("\(avdName).ini").path)
-            || fm.fileExists(atPath: home.appendingPathComponent("\(avdName).avd").path)
+        if fm.fileExists(atPath: home.appendingPathComponent("\(avdName).ini").path)
+            || fm.fileExists(atPath: home.appendingPathComponent("\(avdName).avd").path) {
+            return true
+        }
+        // APFS case-insensitive check: if any existing .ini/.avd matches case-insensitively without sidecar, protect it!
+        if let entries = try? fm.contentsOfDirectory(at: home, includingPropertiesForKeys: nil) {
+            for entry in entries where entry.pathExtension.lowercased() == "ini" || entry.pathExtension.lowercased() == "avd" {
+                let stem = entry.deletingPathExtension().lastPathComponent
+                if stem.lowercased() == key {
+                    return !hasSidecarMetadata(for: stem) || !load(avdName: stem).managedByNexusDroid
+                }
+            }
+        }
+        return false
     }
 
     public func allProtectedAVDNames(in avdHome: URL? = nil) -> Set<String> {
@@ -183,29 +204,32 @@ public final class MetadataStore: @unchecked Sendable {
         var names = ProtectedAVDGuard.defaultProtectedNames
         if let files = try? FileManager.default.contentsOfDirectory(at: home, includingPropertiesForKeys: nil) {
             let discovered = files.compactMap { url -> String? in
-                guard url.pathExtension == "ini" || url.pathExtension == "avd" else { return nil }
+                guard url.pathExtension.lowercased() == "ini" || url.pathExtension.lowercased() == "avd" else { return nil }
                 return url.deletingPathExtension().lastPathComponent
             }
             names.formUnion(discovered.filter { isProtected($0, avdHome: home) })
         }
         let policy = loadProtectionPolicy()
         names.formUnion(policy.customProtected)
-        return names.subtracting(policy.explicitlyUnlocked).subtracting(policy.unlockedDefaults)
+        let unlockedLower = Set((policy.explicitlyUnlocked + policy.unlockedDefaults).map { $0.lowercased() })
+        return Set(names.filter { !unlockedLower.contains($0.lowercased()) })
     }
 
     public func setProtection(avdName: String, protected isProtected: Bool) throws {
         try ProtectedAVDGuard.validateAVDName(avdName)
+        let key = avdName.lowercased()
         var policy = loadProtectionPolicy()
         var custom = Set(policy.customProtected)
         var unlocked = Set(policy.unlockedDefaults)
         var explicitlyUnlocked = Set(policy.explicitlyUnlocked)
-        if ProtectedAVDGuard.defaultProtectedNames.contains(avdName) {
+        if ProtectedAVDGuard.defaultProtectedNames.contains(where: { $0.lowercased() == key }) {
+            let canonical = ProtectedAVDGuard.defaultProtectedNames.first(where: { $0.lowercased() == key }) ?? avdName
             if isProtected {
-                unlocked.remove(avdName)
-                explicitlyUnlocked.remove(avdName)
+                unlocked = Set(unlocked.filter { $0.lowercased() != key })
+                explicitlyUnlocked = Set(explicitlyUnlocked.filter { $0.lowercased() != key })
             } else {
-                unlocked.insert(avdName)
-                explicitlyUnlocked.insert(avdName)
+                unlocked.insert(canonical)
+                explicitlyUnlocked.insert(canonical)
             }
         } else {
             if isProtected {

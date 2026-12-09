@@ -292,6 +292,13 @@ struct DroidStrings: Sendable {
     var hardwareHeadless: String { t("无头运行", "Headless") }
     var hardwareAnimations: String { t("系统动画", "System Animations") }
     var hardwareCameras: String { t("虚拟摄像头", "Virtual Cameras") }
+    var hardwareKeyboard: String { t("模拟外接物理键盘 (hw.keyboard=yes)", "Hardware Keyboard (hw.keyboard=yes)") }
+    var hardwareKeyboardHint: String {
+        t(
+            "开启后可直接使用 Mac 键盘在模拟器中输入，无需点击虚拟软键盘。",
+            "Type directly into Android text fields using your Mac keyboard."
+        )
+    }
     var hardwareEnabled: String { t("开启", "On") }
     var hardwareDisabled: String { t("关闭", "Off") }
     var hardwareEditHint: String {
@@ -338,6 +345,19 @@ struct DroidStrings: Sendable {
             "通过 Magisk post-fs-data.d 持久化；重启后依然保持。",
             "Persisted through Magisk post-fs-data.d and survives reboots."
         )
+    }
+    var identityDisplayLanguage: String { t("系统显示语言 (System Display Language)", "System Display Language") }
+    var identityDisplayLanguageNote: String {
+        t(
+            "时区与 GPS 自动跟随所选地区节点；为确保可操作性，系统显示语言默认仅限英文或中文。",
+            "Timezone & GPS follow the selected region node; display language defaults strictly to English or Chinese for usability."
+        )
+    }
+    var identityOverrideLocale: String {
+        t("高级：强制指定其他语言 (Override with custom locale)", "Advanced: Override with custom locale")
+    }
+    var identityCustomLocalePlaceholder: String {
+        t("自定义区域代码，例如 ko-KR / ja-JP / en-GB", "Custom BCP-47 locale, e.g. ko-KR / ja-JP / en-GB")
     }
 
     // MARK: Root & Modules
@@ -447,6 +467,18 @@ struct DroidStrings: Sendable {
     }
     var networkApplyNode: String { t("绑定并应用", "Bind & Apply") }
     var networkOpenClash: String { t("打开 Clash Party", "Open Clash Party") }
+    var networkManualProxyTitle: String { t("手动输入自定义代理 (HTTP / SOCKS5)", "Manual Custom Proxy (HTTP / SOCKS5)") }
+    var networkManualProxySubtitle: String {
+        t("直连独立 HTTP 或 SOCKS5 代理并启用 Always-on VPN", "Bind a standalone HTTP or SOCKS5 proxy via Always-on VPN")
+    }
+    var networkManualProxyWarning: String {
+        t(
+            "⚠️ 不建议日常手动输入未知代理：请自行确认代理来源可信、出口 IP 纯净度与传输加密安全；密码仅写入本机 macOS Keychain，绝不存入 Git 或明文日志。",
+            "⚠️ Manual entry of unknown proxies is not recommended for daily use: verify provider trust, IP cleanliness, and transport security. Passwords are stored strictly in macOS Keychain — never in Git or plaintext logs."
+        )
+    }
+    var networkManualProxyApply: String { t("应用手动代理并验证出口 IP", "Apply Manual Proxy & Verify Egress IP") }
+    var networkManualProxyParseURI: String { t("解析 URI", "Parse URI") }
 
     func networkProfileTitle(_ profile: NetworkThrottleProfile) -> String {
         switch profile {
@@ -690,11 +722,13 @@ struct DroidStrings: Sendable {
 
     // MARK: Instance States / Core Enums
 
-    func stateTitle(_ state: InstanceState) -> String {
+    func stateTitle(_ state: AVDState) -> String {
         switch state {
         case .stopped: return t("已停止", "Stopped")
         case .booting: return t("启动中", "Booting")
         case .running: return t("运行中", "Running")
+        case .stopping: return t("正在停止", "Stopping")
+        case .error: return t("异常", "Error")
         }
     }
 
@@ -824,7 +858,7 @@ extension L10n {
     }
 
     @MainActor
-    static func stateTitle(_ state: InstanceState) -> String {
+    static func stateTitle(_ state: AVDState) -> String {
         strings.stateTitle(state)
     }
 

@@ -54,8 +54,8 @@ public enum ClipboardPrivacyFilter {
         try? NSRegularExpression(pattern: ["-----BEGIN ", "[^\\r\\n]*PRIVATE KEY-----"].joined()),
         // Password / passwd / pwd key-value assignments (query, env, YAML, JSON, headers)
         try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:password|passwd|pwd)\s*["'`]?\s*[:=]"#),
-        // Client secrets, API keys, OAuth access/refresh tokens, secret keys
-        try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:client_secret|api_key|apikey|access_token|refresh_token|secret_key)\s*["'`]?\s*[:=]"#),
+        // Client secrets, API keys, OAuth access/refresh tokens, generic tokens, private keys
+        try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:client[-_]?secret|api[-_]?key|apikey|x-api-key|x-auth-token|access[-_]?token|refresh[-_]?token|secret[-_]?key|private[-_]?key|token)\s*["'`]?\s*[:=]"#),
         // HTTP Cookie / Set-Cookie headers, session IDs, XSRF / CSRF tokens
         try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:cookie|set-cookie)\s*["'`]?\s*:"#),
         try? NSRegularExpression(pattern: #"(?i)(?:^|[\s"'`,{(&?;])(?:session_id|sessionid)\s*["'`]?\s*[:=]"#),
@@ -107,7 +107,7 @@ public enum ClipboardPrivacyFilter {
 
     /// Runs a comprehensive self-test verifying symmetric blocking across all required credential classes (R6-P1-05).
     public static func verifySymmetricRulesSelfCheck() -> Bool {
-        let forbiddenSamples = [
+        let forbiddenSamples: [String] = [
             "password=letmein123",
             "password: \"my secret phrase\"",
             "passwd=admin",
@@ -127,13 +127,18 @@ public enum ClipboardPrivacyFilter {
             "csrf-token=token123",
             "Authorization: Bearer secret-jwt-or-token",
             "Authorization: Basic dXNlcjpwYXNz",
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRvZSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ["token", "aaaaaaaa"].joined(separator: "="),
+            ["X-API-Key", " aaaaaaaa"].joined(separator: ":"),
+            ["client-secret", "aaaaaaaa"].joined(separator: "="),
+            ["X-Auth-Token", " aaaaaaaa"].joined(separator: ":"),
+            ["private_key", "aaaaaaaa"].joined(separator: "="),
+            ["eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRvZSJ9", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"].joined(separator: "."),
             ["-----BEGIN ", "RSA PRIVATE KEY-----\nabc"].joined(),
             ["sk-", "abcdefghijklmnopqrstuvwxyz123456"].joined(),
             ["ghp_", "123456789012345678901234567890"].joined(),
             ["gho_", "123456789012345678901234567890"].joined(),
             ["AKIA", "IOSFODNN7EXAMPLE"].joined(),
-            "xoxb-123456789012-abcdef",
+            ["xoxb-", "123456789012-abcdef"].joined(),
             String(repeating: "A", count: maxPayloadBytes + 1)
         ]
         for sample in forbiddenSamples {

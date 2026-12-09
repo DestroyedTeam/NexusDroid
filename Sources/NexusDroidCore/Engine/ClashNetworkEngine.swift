@@ -1,5 +1,57 @@
 import Foundation
 import SQLite3
+import Security
+
+public enum ProxyCredentialKeychain {
+    public static let service = "dev.nexus.droid.manual-proxy"
+
+    public static func save(password: String, avdName: String) throws {
+        let account = avdName as CFString
+        let serviceValue = service as CFString
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: serviceValue,
+            kSecAttrAccount: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData] = Data(password.utf8)
+        let status = SecItemAdd(item as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NexusDroidError.invalidConfig("Unable to store manual proxy credential in Keychain (status " + String(status) + ")")
+        }
+    }
+
+    public static func load(avdName: String) throws -> String? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service as CFString,
+            kSecAttrAccount: avdName as CFString,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else {
+            throw NexusDroidError.invalidConfig("Unable to read manual proxy credential from Keychain (status " + String(status) + ")")
+        }
+        guard let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public static func delete(avdName: String) throws {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service as CFString,
+            kSecAttrAccount: avdName as CFString
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw NexusDroidError.invalidConfig("Unable to delete manual proxy credential from Keychain (status " + String(status) + ")")
+        }
+    }
+}
 
 public final class ClashNetworkEngine: @unchecked Sendable {
     public let paths: SDKPaths
@@ -10,6 +62,70 @@ public final class ClashNetworkEngine: @unchecked Sendable {
         self.paths = paths
         self.runner = runner
         self.adb = adb ?? ADBController(paths: paths, runner: runner)
+    }
+
+    public static func buildManualProxyNode(from config: ManualProxyConfig) throws -> ClashProxyNode {
+        try config.validated()
+        let validated = config
+        let name = validated.displayName
+        var fields: [String: String] = [
+            "name": name,
+            "type": validated.scheme.rawValue,
+            "server": validated.host,
+            "port": String(validated.port),
+            "skip-cert-verify": "false"
+        ]
+        if let username = validated.username, !username.isEmpty { fields["username"] = username }
+        if let password = validated.password, !password.isEmpty { fields["password"] = password }
+        if validated.scheme == .socks5 { fields["udp"] = "true" }
+        return ClashProxyNode(
+            name: name,
+            type: validated.scheme.rawValue,
+            server: validated.host,
+            port: validated.port,
+            rawFields: fields
+        )
+    }
+
+    @discardableResult
+    public func provisionManualProxyVPN(serial: String, config: ManualProxyConfig, lockdown: Bool = true) async throws -> EgressStatus {
+        do {
+            try config.validated()
+            let validated = config
+            let node = try Self.buildManualProxyNode(from: validated)
+            let credentialAccount = validated.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? validated.label!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : serial
+            if let password = validated.password, !password.isEmpty {
+                try ProxyCredentialKeychain.save(password: password, avdName: credentialAccount)
+            } else {
+                try ProxyCredentialKeychain.delete(avdName: credentialAccount)
+            }
+
+            let yaml = try generateFixedIPConfigYAML(boundNodeName: node.name, nodes: [node])
+            try Self.validateFixedIPConfigYAML(yaml, expectedBoundNode: node.name)
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nexus-manual-proxy-" + UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let configURL = tempDir.appendingPathComponent("config.yaml")
+            try Data(yaml.utf8).write(to: configURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+
+            let safeAVDName = ("manual-proxy-" + serial).replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "-", options: .regularExpression)
+            guard let egress = try await provisionClashMetaVPN(
+                serial: serial,
+                avdName: safeAVDName,
+                boundNodeName: node.name,
+                prebuiltConfigURL: configURL,
+                lockdown: lockdown,
+                verifyEgress: true
+            ) else {
+                throw NexusDroidError.verificationFailed("Manual proxy VPN did not return live egress status")
+            }
+            return egress
+        } catch {
+            throw NexusDroidError.verificationFailed(SecretRedactor.redact(error.localizedDescription))
+        }
     }
 
     public func parseHostClashProxies(from url: URL) throws -> [ClashProxyNode] {
@@ -172,6 +288,10 @@ public final class ClashNetworkEngine: @unchecked Sendable {
                         throw NexusDroidError.invalidConfig("Duplicate top-level key '\(normKey)' in Clash config")
                     }
                     seenTopLevelKeys.insert(normKey)
+                    let trimmedVal = rawVal.trimmingCharacters(in: .whitespaces)
+                    if trimmedVal.hasPrefix("|") || trimmedVal.hasPrefix(">") {
+                        throw NexusDroidError.invalidConfig("Block scalar ('\(trimmedVal)') is forbidden on guarded Clash key '\(normKey)'")
+                    }
                 }
                 currentSection = normKey
                 dnsSubKey = nil
@@ -272,7 +392,11 @@ public final class ClashNetworkEngine: @unchecked Sendable {
         guard !parsedProxies.isEmpty else {
             throw NexusDroidError.invalidConfig("Clash config `proxies:` section contains no valid non-comment proxy definitions")
         }
-        if let expected = expectedBoundNode?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+        if let expectedRaw = expectedBoundNode {
+            let expected = expectedRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !expected.isEmpty else {
+                throw NexusDroidError.invalidConfig("Clash config expectedBoundNode must be non-empty")
+            }
             guard parsedProxies.contains(where: { $0.name == expected }) else {
                 throw NexusDroidError.proxyNodeNotFound(expected)
             }

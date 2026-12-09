@@ -66,6 +66,35 @@ public struct VPNLeakCheckResult: Codable, Equatable, Sendable {
     }
 }
 
+public enum DeviceHardwareAction: String, Codable, CaseIterable, Identifiable, Sendable {
+    // Navigation
+    case back
+    case home
+    case recents
+    // Hardware
+    case power
+    case volumeUp
+    case volumeDown
+    case rotate
+    // Keyboard nav
+    case enter
+    case backspace
+    case tab
+    case escape
+    case dpadUp
+    case dpadDown
+    case dpadLeft
+    case dpadRight
+    // macOS Edit Shortcuts
+    case copy
+    case paste
+    case cut
+    case selectAll
+    case undo
+
+    public var id: String { rawValue }
+}
+
 public final class ADBController: @unchecked Sendable {
     public let paths: SDKPaths
     public let runner: any ProcessRunning
@@ -92,21 +121,31 @@ public final class ADBController: @unchecked Sendable {
         return result
     }
 
-    public func listOnlineDevices() async throws -> [String] {
-        let result = try await runADB(["devices"])
-        return result.stdout.split(whereSeparator: \.isNewline).compactMap { line in
-            let fields = line.split(whereSeparator: \.isWhitespace)
+    public static func parseOnlineDeviceSerials(from adbDevicesOutput: String) -> [String] {
+        adbDevicesOutput.split(whereSeparator: \.isNewline).compactMap { rawLine in
+            let trimmed = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("*"),
+                  !trimmed.lowercased().hasPrefix("list of devices") else {
+                return nil
+            }
+            let fields = trimmed.split(whereSeparator: \.isWhitespace)
             guard fields.count >= 2, fields[1] == "device" else { return nil }
             return String(fields[0])
         }
     }
 
+    public func listOnlineDevices() async throws -> [String] {
+        let result = try await runADB(["devices"], timeout: 10)
+        return Self.parseOnlineDeviceSerials(from: result.stdout)
+    }
+
     public func avdName(forSerial serial: String) async throws -> String? {
-        let result = try await runADB(["-s", serial, "emu", "avd", "name"])
+        let result = try await runADB(["-s", serial, "emu", "avd", "name"], timeout: 5)
         let lines = result.stdout
             .split(whereSeparator: \.isNewline)
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-        return lines.first(where: { !$0.isEmpty && $0 != "OK" && !$0.hasPrefix("ERROR") })
+        return lines.first(where: { !$0.isEmpty && $0 != "OK" && !$0.hasPrefix("ERROR") && !$0.hasPrefix("KO:") })
     }
 
     public func mapRunningAVDs() async throws -> [String: (serial: String, port: Int)] {
@@ -114,10 +153,19 @@ public final class ADBController: @unchecked Sendable {
         for serial in try await listOnlineDevices() {
             guard serial.hasPrefix("emulator-"),
                   let port = Int(serial.dropFirst("emulator-".count)),
-                  let name = try await avdName(forSerial: serial) else { continue }
+                  let name = try? await avdName(forSerial: serial) else { continue }
             result[name] = (serial, port)
         }
         return result
+    }
+
+    public func isBootCompleted(serial: String) async -> Bool {
+        let trimmedSerial = serial.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSerial.isEmpty,
+              let result = try? await runADB(["-s", trimmedSerial, "shell", "getprop", "sys.boot_completed"], timeout: 3) else {
+            return false
+        }
+        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     }
 
     public func waitForBootCompleted(serial: String, timeout: TimeInterval = 180) async throws {
@@ -251,6 +299,200 @@ public final class ADBController: @unchecked Sendable {
     public func captureScreenshot(serial: String, to url: URL) async throws {
         let result = try await runADB(["-s", serial, "exec-out", "screencap", "-p"], timeout: 30)
         try result.stdoutData.write(to: url, options: .atomic)
+    }
+
+    // MARK: - Hardware Control Rail, Host Keyboard Input & Screen Recording
+
+    public func sendHardwareAction(serial: String, action: DeviceHardwareAction) async throws {
+        switch action {
+        case .back:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "4"], timeout: 10)
+        case .home:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "3"], timeout: 10)
+        case .recents:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "187"], timeout: 10)
+        case .power:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "26"], timeout: 10)
+        case .volumeUp:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "24"], timeout: 10)
+        case .volumeDown:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "25"], timeout: 10)
+        case .rotate:
+            let curRaw = (try? await runADB(
+                ["-s", serial, "shell", "settings", "get", "system", "user_rotation"],
+                timeout: 10
+            ).stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? "0"
+            let cur = max(0, Int(curRaw) ?? 0)
+            let next = (cur + 1) % 2
+            _ = try await runADB(
+                ["-s", serial, "shell", "settings", "put", "system", "accelerometer_rotation", "0"],
+                timeout: 10
+            )
+            _ = try await runADB(
+                ["-s", serial, "shell", "settings", "put", "system", "user_rotation", String(next)],
+                timeout: 10
+            )
+        case .enter:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "66"], timeout: 10)
+        case .backspace:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "67"], timeout: 10)
+        case .tab:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "61"], timeout: 10)
+        case .escape:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "111"], timeout: 10)
+        case .dpadUp:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "19"], timeout: 10)
+        case .dpadDown:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "20"], timeout: 10)
+        case .dpadLeft:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "21"], timeout: 10)
+        case .dpadRight:
+            _ = try await runADB(["-s", serial, "shell", "input", "keyevent", "22"], timeout: 10)
+        case .copy:
+            try await sendKeyeventWithCombinationFallback(
+                serial: serial,
+                primaryKeyCode: 278,
+                fallbackCombination: [113, 31]
+            )
+        case .paste:
+            try await sendKeyeventWithCombinationFallback(
+                serial: serial,
+                primaryKeyCode: 279,
+                fallbackCombination: [113, 50]
+            )
+        case .cut:
+            try await sendKeyeventWithCombinationFallback(
+                serial: serial,
+                primaryKeyCode: 277,
+                fallbackCombination: [113, 52]
+            )
+        case .selectAll:
+            _ = try await runADB(["-s", serial, "shell", "input", "keycombination", "113", "29"], timeout: 10)
+        case .undo:
+            _ = try await runADB(["-s", serial, "shell", "input", "keycombination", "113", "54"], timeout: 10)
+        }
+    }
+
+    private func sendKeyeventWithCombinationFallback(
+        serial: String,
+        primaryKeyCode: Int,
+        fallbackCombination: [Int]
+    ) async throws {
+        if let res = try? await runADB(
+            ["-s", serial, "shell", "input", "keyevent", String(primaryKeyCode)],
+            timeout: 10
+        ) {
+            let combined = (res.stdout + "\n" + res.stderr).lowercased()
+            if !combined.contains("error") && !combined.contains("unknown") && !combined.contains("invalid") {
+                return
+            }
+        }
+        _ = try await runADB(
+            ["-s", serial, "shell", "input", "keycombination"] + fallbackCombination.map(String.init),
+            timeout: 10
+        )
+    }
+
+    public static func isPurePrintableASCII(_ text: String) -> Bool {
+        !text.isEmpty && text.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E }
+    }
+
+    public func inputHostText(serial: String, text: String) async throws {
+        guard !text.isEmpty else {
+            throw NexusDroidError.invalidConfig("Input text must not be empty.")
+        }
+        guard text.count <= 4096 else {
+            throw NexusDroidError.invalidConfig("Input text exceeds maximum direct typing length of 4096 characters (\(text.count)).")
+        }
+        guard Self.isPurePrintableASCII(text) else {
+            throw NexusDroidError.invalidConfig("Direct ADB input text requires printable ASCII without newlines (0x20...0x7E); push via clipboard + paste for UTF-8 or multiline text.")
+        }
+        let spaceEscaped = text.replacingOccurrences(of: " ", with: "%s")
+        let quotedPayload = Self.shellSingleQuoted(spaceEscaped)
+        _ = try await runADB(["-s", serial, "shell", "input", "text", quotedPayload], timeout: 30)
+    }
+
+    public func startScreenRecording(
+        serial: String,
+        remotePath: String = "/sdcard/Download/nexus_droid_rec.mp4",
+        timeLimitSeconds: Int = 180
+    ) async throws -> Int32 {
+        let validatedPath = try Self.validatedRemoteRecordingPath(remotePath)
+        let clampedLimit = max(1, min(180, timeLimitSeconds))
+        let safePath = Self.isSafeUnquotedPOSIXPath(validatedPath) ? validatedPath : Self.shellSingleQuoted(validatedPath)
+        let innerScript = "rm -f \(safePath); nohup screenrecord --time-limit \(clampedLimit) \(safePath) </dev/null >/dev/null 2>&1 & echo $!"
+        let res = try await runADB(["-s", serial, "shell", "sh -c \(Self.shellSingleQuoted(innerScript))"], timeout: 15)
+        let pidToken = res.stdout
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last(where: { Int32($0) != nil })
+        guard let pidToken, let pid = Int32(pidToken), pid > 0 else {
+            throw NexusDroidError.verificationFailed(
+                "Failed to obtain remote screenrecord PID on \(serial): '\(SecretRedactor.redact(res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)))'"
+            )
+        }
+        return pid
+    }
+
+    public func stopScreenRecording(
+        serial: String,
+        remotePath: String = "/sdcard/Download/nexus_droid_rec.mp4",
+        saveTo localURL: URL
+    ) async throws -> URL {
+        let validatedPath = try Self.validatedRemoteRecordingPath(remotePath)
+        let safePath = Self.isSafeUnquotedPOSIXPath(validatedPath) ? validatedPath : Self.shellSingleQuoted(validatedPath)
+
+        _ = try await runADB(["-s", serial, "shell", "pkill -2 screenrecord || true"], timeout: 10)
+        try await Task.sleep(for: .milliseconds(1500))
+
+        let sizeCheck: ProcessResult
+        do {
+            sizeCheck = try await runADB(
+                ["-s", serial, "shell", "test -s \(safePath) && wc -c < \(safePath)"],
+                timeout: 10
+            )
+        } catch {
+            throw NexusDroidError.verificationFailed(
+                "Remote screen recording at '\(validatedPath)' on \(serial) is missing or empty."
+            )
+        }
+        let sizeText = sizeCheck.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sizeText.isEmpty, let byteCount = Int64(sizeText), byteCount <= 0 {
+            throw NexusDroidError.verificationFailed(
+                "Remote screen recording at '\(validatedPath)' on \(serial) finalized with 0 bytes."
+            )
+        }
+
+        let parentDir = localURL.deletingLastPathComponent()
+        if !parentDir.path.isEmpty {
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        }
+        try await pullFile(serial: serial, remotePath: validatedPath, localURL: localURL)
+        _ = try await runADB(["-s", serial, "shell", "rm", "-f", safePath], timeout: 10)
+        return localURL
+    }
+
+    private static func shellSingleQuoted(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
+    }
+
+    private static func isSafeUnquotedPOSIXPath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("-") else { return false }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-")
+        return path.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private static func validatedRemoteRecordingPath(_ remotePath: String) throws -> String {
+        let trimmed = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.hasPrefix("/"),
+              !trimmed.contains("\0"),
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r"),
+              !trimmed.split(separator: "/").contains("..") else {
+            throw NexusDroidError.invalidConfig("Invalid remote screen recording path: '\(remotePath)'")
+        }
+        return trimmed
     }
 
     public func setGPS(serial: String, latitude: Double, longitude: Double, altitude: Double? = nil) async throws {

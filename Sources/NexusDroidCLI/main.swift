@@ -233,6 +233,35 @@ struct ClipboardReport: Codable {
     var text: String
 }
 
+struct HardwareActionReport: Codable {
+    var ok: Bool = true
+    var action: String
+    var avd: String
+}
+
+struct RecordingStartReport: Codable {
+    var ok: Bool = true
+    var avd: String
+    var pid: Int32
+}
+
+struct RecordingStopReport: Codable {
+    var ok: Bool = true
+    var avd: String
+    var path: String
+}
+
+struct ManualProxyBindReport: Codable {
+    var ok: Bool = true
+    var avd: String
+    var scheme: String
+    var host: String
+    var port: Int
+    var username: String?
+    var city: String?
+    var egress: EgressStatus
+}
+
 struct LogcatReport: Codable {
     var avd: String
     var lines: Int
@@ -290,6 +319,14 @@ enum CLI {
             return try await clone(args: args, json: json)
         case "delete":
             return try await delete(args: args, json: json)
+        case "key":
+            return try await key(args: args, json: json)
+        case "input-text":
+            return try await inputText(args: args, json: json)
+        case "record":
+            return try await record(args: args, json: json)
+        case "hardware", "keyboard":
+            return try await hardware(args: args, json: json)
         case "identity":
             return try await identity(args: args, json: json)
         case "root":
@@ -637,6 +674,107 @@ enum CLI {
         return 0
     }
 
+    // MARK: UX Control Center
+
+    private static func key(args: Args, json: Bool) async throws -> Int32 {
+        let name = try args.requireNext("AVD name")
+        let rawAction = try args.requireNext("hardware action")
+        let aliases: [String: DeviceHardwareAction] = [
+            "vol-up": .volumeUp,
+            "vol-down": .volumeDown,
+            "select-all": .selectAll,
+            "dpad-up": .dpadUp,
+            "dpad-down": .dpadDown,
+            "dpad-left": .dpadLeft,
+            "dpad-right": .dpadRight
+        ]
+        guard let action = aliases[rawAction] ?? DeviceHardwareAction(rawValue: rawAction) else {
+            throw CLIError.usage(
+                "Unknown hardware action '\(rawAction)'. Choose from: "
+                    + DeviceHardwareAction.allCases.map(\.rawValue).joined(separator: ", ")
+            )
+        }
+        try args.ensureEmpty("key")
+        let service = NexusDroidService()
+        try await service.sendHardwareAction(avdName: name, action: action)
+        if json {
+            try Output.json(HardwareActionReport(action: action.rawValue, avd: name))
+        } else {
+            print("Sent \(action.rawValue) to '\(name)'.")
+        }
+        return 0
+    }
+
+    private static func inputText(args: Args, json: Bool) async throws -> Int32 {
+        let name = try args.requireNext("AVD name")
+        let text = try args.requireNext("input text")
+        try args.ensureEmpty("input-text")
+        let service = NexusDroidService()
+        try await service.inputHostText(avdName: name, text: text)
+        if json {
+            try Output.json(ActionResult(action: "input-text", avd: name, message: "\(text.count) characters"))
+        } else {
+            print("Input \(text.count) characters on '\(name)'.")
+        }
+        return 0
+    }
+
+    private static func record(args: Args, json: Bool) async throws -> Int32 {
+        let subcommand = try args.requireNext("record subcommand (start|stop)")
+        let name = try args.requireNext("AVD name")
+        let service = NexusDroidService()
+        switch subcommand {
+        case "start":
+            let limit = try intOption(args, ["--limit"], label: "recording time limit") ?? 180
+            try args.ensureEmpty("record start")
+            let pid = try await service.startScreenRecording(avdName: name, timeLimitSeconds: limit)
+            if json {
+                try Output.json(RecordingStartReport(avd: name, pid: pid))
+            } else {
+                print("Started screen recording on '\(name)' (pid \(pid)).")
+            }
+            return 0
+
+        case "stop":
+            let output = args.option(["--output"]) ?? "~/Movies/nexus_droid_rec.mp4"
+            try args.ensureEmpty("record stop")
+            let url = try await service.stopScreenRecording(avdName: name, saveTo: expandPath(output))
+            if json {
+                try Output.json(RecordingStopReport(avd: name, path: url.path))
+            } else {
+                print(url.path)
+            }
+            return 0
+
+        default:
+            throw CLIError.usage("Unknown record subcommand '\(subcommand)'. Choose from: start, stop.")
+        }
+    }
+
+    private static func hardware(args: Args, json: Bool) async throws -> Int32 {
+        let name = try args.requireNext("AVD name")
+        let raw: String
+        if let option = args.option(["--keyboard"]) {
+            raw = option
+        } else if args.tokens.first == "on" || args.tokens.first == "off" {
+            raw = args.next() ?? ""
+        } else {
+            throw CLIError.usage("Provide --keyboard on|off (or keyboard <avd> on|off).")
+        }
+        guard let enabled = ["on": true, "off": false][raw.lowercased()] else {
+            throw CLIError.usage("Keyboard state must be on or off.")
+        }
+        try args.ensureEmpty("hardware")
+        let service = NexusDroidService()
+        try service.enableHardwareKeyboard(avdName: name, enabled: enabled)
+        if json {
+            try Output.json(ActionResult(action: "hardware-keyboard", avd: name, message: enabled ? "on" : "off"))
+        } else {
+            print("Hardware keyboard \(enabled ? "enabled" : "disabled") for '\(name)'.")
+        }
+        return 0
+    }
+
     // MARK: Identity
 
     private static func identity(args: Args, json: Bool) async throws -> Int32 {
@@ -715,6 +853,12 @@ enum CLI {
             let presetID = args.option(["--preset"])
             let muMuKey = args.option(["--import-mumu"])
             let imei = args.option(["--imei"])
+            let localeRaw = args.option(["--locale"])
+            let allowCustomLocale = args.flag("--allow-custom-locale")
+
+            if let localeRaw, !["en-US", "zh-CN"].contains(localeRaw), !allowCustomLocale {
+                throw CLIError.usage("Non-default locale '\(localeRaw)' requires --allow-custom-locale.")
+            }
 
             try args.ensureEmpty("identity apply")
 
@@ -761,12 +905,19 @@ enum CLI {
                 )
             }
 
-            try await service.applyIdentity(avdName: name, identity: final)
+            var effective = final
+            effective.allowNonDefaultLocale = allowCustomLocale
+            effective.locale = DeviceIdentity.normalizedDisplayLocale(
+                localeRaw ?? effective.locale,
+                allowNonDefault: allowCustomLocale
+            )
+
+            try await service.applyIdentity(avdName: name, identity: effective)
             if json {
-                try Output.json(IdentityApplyReport(avd: name, identity: final))
+                try Output.json(IdentityApplyReport(avd: name, identity: effective))
             } else {
                 print("Applied identity to '\(name)'.")
-                printIdentity(final)
+                printIdentity(effective)
             }
             return 0
 
@@ -858,7 +1009,7 @@ enum CLI {
     // MARK: Proxy
 
     private static func proxy(args: Args, json: Bool) async throws -> Int32 {
-        let subcommand = try args.requireNext("proxy subcommand (nodes|bind|verify-egress|capture-on|capture-off|install-ca)")
+        let subcommand = try args.requireNext("proxy subcommand (nodes|bind|bind-manual|verify-egress|capture-on|capture-off|install-ca)")
         let service = NexusDroidService()
 
         switch subcommand {
@@ -944,6 +1095,75 @@ enum CLI {
                 print("Bound '\(name)' to proxy node '\(node)'\(fallback.map { " (fallback: \($0))" } ?? "").")
                 if let egress { print("Egress: \(egress.summary)") }
                 if let alignedCity { print("Aligned GPS to \(alignedCity).") }
+            }
+            return 0
+
+        case "bind-manual":
+            let name = try args.requireNext("AVD name")
+            let uri = args.option(["--uri"])
+            let schemeRaw = args.option(["--scheme"])
+            let host = args.option(["--host"])
+            let portRaw = args.option(["--port"])
+            let username = args.option(["--user"])
+            let passwordEnv = args.option(["--password-env"])
+            let cityRaw = args.option(["--city"])
+            try args.ensureEmpty("proxy bind-manual")
+
+            let config: ManualProxyConfig
+            if let uri {
+                guard schemeRaw == nil, host == nil, portRaw == nil, username == nil, passwordEnv == nil else {
+                    throw CLIError.usage("Use --uri by itself, or use --scheme/--host/--port structured proxy options.")
+                }
+                config = try NexusDroidService.parseManualProxyURI(uri)
+            } else {
+                guard let schemeRaw,
+                      let scheme = ManualProxyScheme(rawValue: schemeRaw.lowercased()),
+                      let host, let portRaw, let port = Int(portRaw) else {
+                    throw CLIError.usage("Provide --uri <socks5://...> or --scheme socks5|http --host <host> --port <port>.")
+                }
+                let password: String?
+                if let passwordEnv {
+                    guard !passwordEnv.isEmpty else { throw CLIError.usage("--password-env must name an environment variable.") }
+                    password = ProcessInfo.processInfo.environment[passwordEnv]
+                    guard password != nil else {
+                        throw CLIError.usage("Environment variable '\(passwordEnv)' is not set.")
+                    }
+                } else {
+                    password = nil
+                }
+                config = ManualProxyConfig(
+                    scheme: scheme,
+                    host: host,
+                    port: port,
+                    username: username,
+                    password: password
+                )
+                try config.validated()
+            }
+
+            let city = try cityRaw.map(parseCity)
+            let egress = try await service.provisionManualProxy(
+                avdName: name,
+                config: config,
+                cityPreset: city,
+                lockdown: true
+            )
+            if json {
+                try Output.json(
+                    ManualProxyBindReport(
+                        avd: name,
+                        scheme: config.scheme.rawValue,
+                        host: config.host,
+                        port: config.port,
+                        username: config.username,
+                        city: city?.rawValue,
+                        egress: egress
+                    )
+                )
+            } else {
+                print("Bound '\(name)' to manual \(config.scheme.rawValue) proxy \(config.host):\(config.port).")
+                if let city { print("Aligned GPS to \(city.rawValue).") }
+                print("Egress: \(egress.summary)")
             }
             return 0
 
@@ -1578,10 +1798,19 @@ enum CLI {
               delete <name>          Delete an AVD (protected AVDs are always blocked)
                   --confirm-dangerous  Required explicit confirmation (--yes is an alias)
 
+              key <name> <action>     Send a hardware/key action (aliases: vol-up, vol-down,
+                                     select-all, dpad-up/down/left/right)
+              input-text <name> <text>
+              record start <name> [--limit <sec>]
+              record stop <name> [--output <path>]
+              hardware <name> --keyboard on|off
+              keyboard <name> on|off  Alias for hardware keyboard control
+
               identity show <name>
               identity generate-imei [--tac <prefix>]
               identity import-mumu [--file <path>]
               identity apply <name> [--preset <id>] [--import-mumu <vmKey>] [--imei <imei>]
+                  [--locale en-US|zh-CN|<custom>] [--allow-custom-locale]
 
               root <name>            Patch the AVD ramdisk with Magisk (default action)
                   --confirm-dangerous   Required for patching, --grant-shell, --zygisk,
@@ -1593,6 +1822,9 @@ enum CLI {
               proxy nodes [--residential-only]
               proxy bind <name> --node <nodeName> [--fallback <nodeName>]
                   [--prebuilt <yamlPath>] [--lockdown] [--align-gps]
+              proxy bind-manual <name> (--uri <socks5://...> |
+                  --scheme socks5|http --host <host> --port <port> [--user <u>]
+                  [--password-env <ENV_VAR>]) [--city <city>]
               proxy verify-egress <name>
               proxy capture-on <name> [--host <ip>] [--port <n>]
               proxy capture-off <name>
