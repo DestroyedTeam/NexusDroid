@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Synchronization
 import SystemConfiguration
@@ -38,40 +39,42 @@ public enum BootstrapError: LocalizedError, Sendable, Equatable {
     case alreadyRunning
 
     public var errorDescription: String? {
+        let raw: String
         switch self {
         case .invalidProxy(let msg):
-            return "Invalid proxy: \(msg)"
+            raw = "Invalid proxy: \(msg)"
         case .invalidOption(let msg):
-            return "Invalid bootstrap option: \(msg)"
+            raw = "Invalid bootstrap option: \(msg)"
         case .insecureURL(let msg):
-            return "Refusing non-HTTPS URL: \(msg)"
+            raw = "Refusing non-HTTPS URL: \(msg)"
         case .disallowedHost(let msg):
-            return "Refusing download host outside the allow-list: \(msg)"
+            raw = "Refusing download host outside the allow-list: \(msg)"
         case .invalidMetadata(let msg):
-            return "Invalid upstream metadata: \(msg)"
+            raw = "Invalid upstream metadata: \(msg)"
         case .integrityMismatch(let msg):
-            return "Integrity verification failed: \(msg)"
+            raw = "Integrity verification failed: \(msg)"
         case .unsafeArchive(let msg):
-            return "Unsafe archive rejected: \(msg)"
+            raw = "Unsafe archive rejected: \(msg)"
         case .extractionFailed(let msg):
-            return "Archive extraction failed: \(msg)"
+            raw = "Archive extraction failed: \(msg)"
         case .downloadFailed(let msg):
-            return "Download failed: \(msg)"
+            raw = "Download failed: \(msg)"
         case .insufficientDiskSpace(let required, let available):
             let fmt = ByteCountFormatter()
             let availableText = available < 0 ? "unknown" : fmt.string(fromByteCount: available)
-            return "Insufficient disk space: \(fmt.string(fromByteCount: required)) required, \(availableText) available."
+            raw = "Insufficient disk space: \(fmt.string(fromByteCount: required)) required, \(availableText) available."
         case .toolMissing(let msg):
-            return "Required tool missing: \(msg)"
+            raw = "Required tool missing: \(msg)"
         case .processFailed(let command, let exitCode, let output):
-            return SecretRedactor.redact("Command failed (exit \(exitCode)): \(command)\n\(output)")
+            raw = "Command failed (exit \(exitCode)): \(command)\n\(output)"
         case .processTimedOut(let command, let seconds):
-            return SecretRedactor.redact("Command timed out after \(seconds)s: \(command)")
+            raw = "Command timed out after \(seconds)s: \(command)"
         case .javaVerificationFailed(let msg):
-            return "Java runtime verification failed: \(msg)"
+            raw = "Java runtime verification failed: \(msg)"
         case .alreadyRunning:
-            return "A bootstrap run is already in progress."
+            raw = "A bootstrap run is already in progress."
         }
+        return SecretRedactor.redact(raw)
     }
 }
 
@@ -509,14 +512,20 @@ public enum BootstrapEngineHelpers {
 
     /// `allowedHostsOrAny == nil` accepts any host (still HTTPS-only, no credentials).
     static func validateHTTPSURL(_ url: URL, allowedHostsOrAny: Set<String>?) throws {
+        // R12-P1-03: Check embedded userinfo BEFORE scheme and never interpolate raw URLs into errors.
+        let safeDisplay = SecretRedactor.sanitizeURLForDisplay(url)
+        if url.user != nil || url.password != nil {
+            throw BootstrapError.insecureURL("credentials are not allowed in download URLs (\(safeDisplay))")
+        }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           comps.user != nil || comps.password != nil {
+            throw BootstrapError.insecureURL("credentials are not allowed in download URLs (\(safeDisplay))")
+        }
         guard url.scheme?.lowercased() == "https" else {
-            throw BootstrapError.insecureURL(url.absoluteString)
+            throw BootstrapError.insecureURL(safeDisplay)
         }
         guard let host = url.host?.lowercased(), !host.isEmpty else {
-            throw BootstrapError.insecureURL("missing host in \(url.absoluteString)")
-        }
-        guard url.user == nil, url.password == nil else {
-            throw BootstrapError.insecureURL("credentials are not allowed in download URLs")
+            throw BootstrapError.insecureURL("missing host in \(safeDisplay)")
         }
         if let allowedHostsOrAny {
             let normalized = Set(allowedHostsOrAny.map { $0.lowercased() })
@@ -821,11 +830,19 @@ public enum BootstrapEngineHelpers {
         }
     }
 
-    /// Lists entries via `/usr/bin/tar -tzf` first (rejecting absolute / `..` entries), then extracts with
-    /// `/usr/bin/tar -xzf` into `destinationDir` (created `0700` if missing) and rejects any symlink escaping it.
-    /// `destinationDir` must be a dedicated staging directory: it is removed if post-extraction checks fail.
+    /// Lists entries via `/usr/bin/tar -tvzf` and `-tzf` (rejecting hardlinks, devices, FIFOs, absolute / `..` entries),
+    /// extracts with `--no-same-owner --no-same-permissions` into `destinationDir` (created `0700` if missing),
+    /// and verifies iterative `lstat` symlink containment (including multi-hop relative and dangling symlinks).
     public static func extractTarballSafely(archiveURL: URL, destinationDir: URL) throws {
-        let listing = try runTool("/usr/bin/tar", ["-tzf", archiveURL.path], timeout: 600)
+        let verbose = try runTool("/usr/bin/tar", ["-tvzf", archiveURL.path], timeout: 300)
+        for rawLine in verbose.stdoutString.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let modeChar = line.first else { continue }
+            guard modeChar == "-" || modeChar == "d" || modeChar == "l" else {
+                throw BootstrapError.unsafeArchive("tar archive contains forbidden entry type '\(modeChar)'")
+            }
+        }
+        let listing = try runTool("/usr/bin/tar", ["-tzf", archiveURL.path], timeout: 300)
         let entries = listing.stdoutString.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         guard !entries.isEmpty else { throw BootstrapError.unsafeArchive("archive is empty") }
         for entry in entries { try validateArchiveEntryPath(entry) }
@@ -834,7 +851,7 @@ public enum BootstrapEngineHelpers {
         do {
             _ = try runTool(
                 "/usr/bin/tar",
-                ["-xzf", archiveURL.path, "-C", destinationDir.path, "--no-same-owner"],
+                ["--no-same-owner", "--no-same-permissions", "-xzf", archiveURL.path, "-C", destinationDir.path],
                 timeout: 1200
             )
             try verifyNoEscapingSymlinks(root: destinationDir)
@@ -844,17 +861,31 @@ public enum BootstrapEngineHelpers {
         }
     }
 
-    /// Lists entries via `/usr/bin/zipinfo -1` (rejecting absolute / `..` entries), extracts with
-    /// `/usr/bin/ditto -x -k`, then rejects any symlink escaping `destinationDir` (removed on failure).
+    /// Inspects zip entries via `/usr/bin/bsdtar -tvf` & `-tf` (hard-rejecting symlinks, hardlinks, devices, FIFOs,
+    /// and absolute/`..` entries), extracts via `/usr/bin/bsdtar -xf --no-same-owner --no-same-permissions`
+    /// (avoiding `ditto -x -k` symlink write-through — R12-P1-01), then runs iterative `lstat` containment check.
     public static func extractZipSafely(archiveURL: URL, destinationDir: URL) throws {
-        let listing = try runTool("/usr/bin/zipinfo", ["-1", archiveURL.path], timeout: 600)
+        let bsdtar = "/usr/bin/bsdtar"
+        let verbose = try runTool(bsdtar, ["-tvf", archiveURL.path], timeout: 300)
+        for rawLine in verbose.stdoutString.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let modeChar = line.first else { continue }
+            guard modeChar == "-" || modeChar == "d" else {
+                throw BootstrapError.unsafeArchive("zip archive contains forbidden entry type '\(modeChar)'")
+            }
+        }
+        let listing = try runTool(bsdtar, ["-tf", archiveURL.path], timeout: 300)
         let entries = listing.stdoutString.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         guard !entries.isEmpty else { throw BootstrapError.unsafeArchive("archive is empty") }
         for entry in entries { try validateArchiveEntryPath(entry) }
 
         try createPrivateDirectory(destinationDir)
         do {
-            _ = try runTool("/usr/bin/ditto", ["-x", "-k", archiveURL.path, destinationDir.path], timeout: 1200)
+            _ = try runTool(
+                bsdtar,
+                ["--no-same-owner", "--no-same-permissions", "-xf", archiveURL.path, "-C", destinationDir.path],
+                timeout: 1200
+            )
             try verifyNoEscapingSymlinks(root: destinationDir)
         } catch {
             try? FileManager.default.removeItem(at: destinationDir)
@@ -934,31 +965,87 @@ public enum BootstrapEngineHelpers {
         )
     }
 
+    private static func realPOSIXPath(_ url: URL) -> String {
+        if let ptr = realpath(url.path, nil) {
+            defer { free(ptr) }
+            return String(cString: ptr)
+        }
+        return url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Iteratively resolves every symlink hop using `lstat` + `destinationOfSymbolicLink` (max 40 hops, cycle detection)
+    /// so multi-hop relative symlinks and dangling symlinks cannot escape `root` (R12-P1-01).
     static func verifyNoEscapingSymlinks(root: URL) throws {
         let fm = FileManager.default
-        guard let enumerator = fm.enumerator(atPath: root.path) else { return }
-        while let relative = enumerator.nextObject() as? String {
-            let full = root.appendingPathComponent(relative).path
-            guard let attrs = try? fm.attributesOfItem(atPath: full),
-                  (attrs[.type] as? FileAttributeType) == .typeSymbolicLink else {
-                continue
-            }
-            let target = try fm.destinationOfSymbolicLink(atPath: full)
-            if target.hasPrefix("/") {
-                throw BootstrapError.unsafeArchive("absolute symlink '\(relative)' → '\(target)'")
-            }
-            var stack = relative.split(separator: "/").dropLast().map(String.init)
-            for component in target.split(separator: "/", omittingEmptySubsequences: true) {
-                switch component {
-                case ".":
-                    continue
-                case "..":
-                    guard !stack.isEmpty else {
-                        throw BootstrapError.unsafeArchive("symlink '\(relative)' escapes extraction root")
+        let canonicalRoot = realPOSIXPath(root)
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
+
+        func isContained(_ path: String) -> Bool {
+            path == canonicalRoot || path.hasPrefix(rootPrefix)
+        }
+
+        func verifySymlinkChain(startingAt symlinkPath: String) throws {
+            var currentPath = symlinkPath
+            var visited: Set<String> = []
+            for _ in 0..<40 {
+                var st = stat()
+                if lstat(currentPath, &st) != 0 {
+                    // Dangling target: lexical standardized path must still remain within canonicalRoot.
+                    let normalized = URL(fileURLWithPath: currentPath).standardizedFileURL.path
+                    guard isContained(normalized) else {
+                        throw BootstrapError.unsafeArchive("dangling symlink '\(symlinkPath)' escapes extraction root")
                     }
-                    stack.removeLast()
-                default:
-                    stack.append(String(component))
+                    return
+                }
+                let fileType = st.st_mode & S_IFMT
+                if fileType == S_IFLNK {
+                    guard visited.insert(currentPath).inserted else {
+                        throw BootstrapError.unsafeArchive("symlink cycle detected at '\(currentPath)'")
+                    }
+                    let target = try fm.destinationOfSymbolicLink(atPath: currentPath)
+                    if target.hasPrefix("/") {
+                        throw BootstrapError.unsafeArchive("absolute symlink '\(currentPath)' → '\(target)'")
+                    }
+                    let parent = URL(fileURLWithPath: currentPath).deletingLastPathComponent()
+                    let nextPath = parent.appendingPathComponent(target).standardizedFileURL.path
+                    guard isContained(nextPath) else {
+                        throw BootstrapError.unsafeArchive("symlink '\(symlinkPath)' escapes extraction root via '\(target)'")
+                    }
+                    currentPath = nextPath
+                    continue
+                }
+                let resolved = realPOSIXPath(URL(fileURLWithPath: currentPath))
+                guard isContained(resolved) else {
+                    throw BootstrapError.unsafeArchive("symlink '\(symlinkPath)' resolves outside extraction root")
+                }
+                return
+            }
+            throw BootstrapError.unsafeArchive("symlink chain exceeded max depth at '\(symlinkPath)'")
+        }
+
+        var stack: [URL] = [URL(fileURLWithPath: canonicalRoot, isDirectory: true)]
+        while let dir = stack.popLast() {
+            let children = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])
+            for child in children {
+                let path = child.path
+                var st = stat()
+                guard lstat(path, &st) == 0 else {
+                    throw BootstrapError.unsafeArchive("failed to lstat '\(path)'")
+                }
+                let fileType = st.st_mode & S_IFMT
+                if fileType == S_IFLNK {
+                    try verifySymlinkChain(startingAt: path)
+                } else if fileType == S_IFDIR {
+                    guard isContained(path) else {
+                        throw BootstrapError.unsafeArchive("directory '\(path)' outside extraction root")
+                    }
+                    stack.append(child)
+                } else if fileType == S_IFREG {
+                    guard isContained(path) else {
+                        throw BootstrapError.unsafeArchive("file '\(path)' outside extraction root")
+                    }
+                } else {
+                    throw BootstrapError.unsafeArchive("forbidden special file at '\(path)'")
                 }
             }
         }
@@ -1143,13 +1230,64 @@ final class ChildProcessControl: Sendable {
             return nil
         }
         guard let pid else { return }
-        kill(pid, SIGTERM)
+        _ = kill(-pid, SIGTERM)
+        _ = kill(pid, SIGTERM)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [self] in
             let stillRunning: Bool = state.withLock { s in
                 if case .running(let p) = s.run, p == pid { return true }
                 return false
             }
-            if stillRunning { kill(pid, SIGKILL) }
+            if stillRunning {
+                _ = kill(-pid, SIGKILL)
+                _ = kill(pid, SIGKILL)
+            }
+        }
+    }
+}
+
+/// Validates every HTTP redirect hop against HTTPS + host allowlist + no-userinfo (R12-P1-02).
+final class BootstrapRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let allowedHosts: Set<String>?
+    private let lock = NSLock()
+    private var recordedError: Error?
+
+    init(allowedHosts: Set<String>?) {
+        self.allowedHosts = allowedHosts
+        super.init()
+    }
+
+    var redirectError: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedError
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let redirectURL = request.url else {
+            lock.lock()
+            if recordedError == nil {
+                recordedError = BootstrapError.insecureURL("redirect missing target URL")
+            }
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+        do {
+            try BootstrapEngineHelpers.validateHTTPSURL(redirectURL, allowedHostsOrAny: allowedHosts)
+            completionHandler(request)
+        } catch {
+            lock.lock()
+            if recordedError == nil {
+                recordedError = error
+            }
+            lock.unlock()
+            completionHandler(nil)
         }
     }
 }
@@ -1190,7 +1328,10 @@ final class BootstrapProgressThrottle: Sendable {
 // MARK: - Network & process plumbing (internal, nonisolated)
 
 enum BootstrapIO {
-    static func makeSession(proxy: BootstrapProxyConfig?) -> URLSession {
+    static func makeSession(
+        proxy: BootstrapProxyConfig?,
+        allowedHosts: Set<String>? = nil
+    ) -> (session: URLSession, redirectGuard: BootstrapRedirectGuardDelegate) {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 6 * 60 * 60
@@ -1200,7 +1341,9 @@ enum BootstrapIO {
         if let proxy {
             config.connectionProxyDictionary = proxy.urlSessionProxyDictionary
         }
-        return URLSession(configuration: config)
+        let redirectGuard = BootstrapRedirectGuardDelegate(allowedHosts: allowedHosts)
+        let session = URLSession(configuration: config, delegate: redirectGuard, delegateQueue: nil)
+        return (session, redirectGuard)
     }
 
     static func fetchData(
@@ -1210,24 +1353,47 @@ enum BootstrapIO {
         proxy: BootstrapProxyConfig?
     ) async throws -> Data {
         try BootstrapEngineHelpers.validateHTTPSURL(url, allowedHosts: allowedHosts)
-        let session = makeSession(proxy: proxy)
+        let (session, redirectGuard) = makeSession(proxy: proxy, allowedHosts: allowedHosts)
         defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw BootstrapError.downloadFailed("HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1) from \(url.host ?? "?")")
+        do {
+            // R12-P1-02: Stream response incrementally enforcing maxBytes to prevent OOM.
+            let (bytes, response) = try await session.bytes(for: request)
+            if let redirectErr = redirectGuard.redirectError { throw redirectErr }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw BootstrapError.downloadFailed("HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1) from \(url.host ?? "?")")
+            }
+            if let finalURL = http.url {
+                try BootstrapEngineHelpers.validateHTTPSURL(finalURL, allowedHosts: allowedHosts)
+            }
+            if http.expectedContentLength > Int64(maxBytes) {
+                throw BootstrapError.downloadFailed("metadata from \(url.host ?? "?") exceeds \(maxBytes) bytes")
+            }
+            var data = Data()
+            if http.expectedContentLength > 0 {
+                data.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
+            }
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > maxBytes {
+                    throw BootstrapError.downloadFailed("metadata from \(url.host ?? "?") exceeds \(maxBytes) bytes")
+                }
+                if data.count % 65_536 == 0 {
+                    try Task.checkCancellation()
+                }
+            }
+            return data
+        } catch {
+            if let redirectErr = redirectGuard.redirectError { throw redirectErr }
+            if Task.isCancelled { throw CancellationError() }
+            if let urlError = error as? URLError, urlError.code == .cancelled { throw CancellationError() }
+            if error is BootstrapError || error is CancellationError { throw error }
+            throw BootstrapError.downloadFailed("\(url.host ?? "?"): \(SecretRedactor.redact(error.localizedDescription))")
         }
-        if let finalURL = http.url {
-            try BootstrapEngineHelpers.validateHTTPSURL(finalURL, allowedHosts: allowedHosts)
-        }
-        guard data.count <= maxBytes else {
-            throw BootstrapError.downloadFailed("metadata from \(url.host ?? "?") exceeds \(maxBytes) bytes")
-        }
-        return data
     }
 
-    /// Streams `url` into `destination` (0600) with cancellation checks, size guard and progress callbacks.
+    /// Streams `url` into `destination` (0600) with per-hop redirect validation, cancellation checks, size guard and progress callbacks.
     /// `allowedHosts == nil` accepts any HTTPS host (mirror mode; checksum still enforced by caller).
     static func download(
         from url: URL,
@@ -1239,10 +1405,11 @@ enum BootstrapIO {
     ) async throws {
         try BootstrapEngineHelpers.validateHTTPSURL(url, allowedHostsOrAny: allowedHosts)
         let fm = FileManager.default
-        let session = makeSession(proxy: proxy)
+        let (session, redirectGuard) = makeSession(proxy: proxy, allowedHosts: allowedHosts)
         defer { session.invalidateAndCancel() }
         do {
             let (bytes, response) = try await session.bytes(for: URLRequest(url: url))
+            if let redirectErr = redirectGuard.redirectError { throw redirectErr }
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 throw BootstrapError.downloadFailed(
                     "HTTP \((response as? HTTPURLResponse)?.statusCode ?? -1) from \(url.host ?? "?")"
@@ -1295,47 +1462,58 @@ enum BootstrapIO {
             onProgress(written, total)
         } catch {
             try? fm.removeItem(at: destination)
+            if let redirectErr = redirectGuard.redirectError { throw redirectErr }
             if Task.isCancelled { throw CancellationError() }
             if let urlError = error as? URLError, urlError.code == .cancelled { throw CancellationError() }
             if error is BootstrapError || error is CancellationError { throw error }
-            throw BootstrapError.downloadFailed("\(url.host ?? "?"): \(error.localizedDescription)")
+            throw BootstrapError.downloadFailed("\(url.host ?? "?"): \(SecretRedactor.redact(error.localizedDescription))")
         }
     }
 
     /// Runs a child process, merging stdout/stderr into line callbacks (split on `\n` and `\r`).
-    /// Task cancellation → SIGTERM (→ SIGKILL after 5s); optional timeout behaves the same.
+    /// Task cancellation → process-group SIGTERM (→ SIGKILL after 5s); finite total timeout & optional idle stall watchdog
+    /// behave identically and cancel all timers upon completion (R12-P1-04).
     static func runStreaming(
         executable: URL,
         arguments: [String],
         environment: [String: String],
         stdinData: Data?,
         timeout: TimeInterval?,
+        idleTimeout: TimeInterval? = nil,
         onLine: @escaping @Sendable (String) -> Void
     ) async throws -> StreamingProcessOutcome {
         let control = ChildProcessControl()
-        if let timeout {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+        let timeoutTask: Task<Void, Never>? = timeout.map { limit in
+            Task {
+                try? await Task.sleep(for: .seconds(limit))
+                guard !Task.isCancelled else { return }
                 control.stop(timedOut: true)
             }
         }
+        defer { timeoutTask?.cancel() }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<StreamingProcessOutcome, Error>) in
                 DispatchQueue.global(qos: .userInitiated).async {
                     do {
-                        continuation.resume(returning: try runStreamingBlocking(
+                        let result = try runStreamingBlocking(
                             executable: executable,
                             arguments: arguments,
                             environment: environment,
                             stdinData: stdinData,
+                            idleTimeout: idleTimeout,
                             control: control,
                             onLine: onLine
-                        ))
+                        )
+                        timeoutTask?.cancel()
+                        continuation.resume(returning: result)
                     } catch {
+                        timeoutTask?.cancel()
                         continuation.resume(throwing: error)
                     }
                 }
             }
         } onCancel: {
+            timeoutTask?.cancel()
             control.stop()
         }
     }
@@ -1345,6 +1523,7 @@ enum BootstrapIO {
         arguments: [String],
         environment: [String: String],
         stdinData: Data?,
+        idleTimeout: TimeInterval?,
         control: ChildProcessControl,
         onLine: @Sendable (String) -> Void
     ) throws -> StreamingProcessOutcome {
@@ -1371,7 +1550,9 @@ enum BootstrapIO {
         }
 
         try process.run()
-        if !control.markRunning(process.processIdentifier) {
+        let childPID = process.processIdentifier
+        _ = setpgid(childPID, childPID)
+        if !control.markRunning(childPID) {
             control.stop(timedOut: control.didTimeOut)
         }
 
@@ -1381,6 +1562,25 @@ enum BootstrapIO {
             if !stdinData.isEmpty { try? writer.write(contentsOf: stdinData) }
             try? writer.close()
         }
+
+        let lastActivityNs = Atomic<UInt64>(DispatchTime.now().uptimeNanoseconds)
+        let watchdogStop = Atomic<Bool>(false)
+        if let idleTimeout, idleTimeout > 0 {
+            let limitNs = UInt64(idleTimeout * 1_000_000_000)
+            DispatchQueue.global(qos: .utility).async {
+                while !watchdogStop.load(ordering: .relaxed) {
+                    Thread.sleep(forTimeInterval: 1.0)
+                    if watchdogStop.load(ordering: .relaxed) { break }
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    let last = lastActivityNs.load(ordering: .relaxed)
+                    if now >= last, (now - last) >= limitNs {
+                        control.stop(timedOut: true)
+                        break
+                    }
+                }
+            }
+        }
+        defer { watchdogStop.store(true, ordering: .relaxed) }
 
         let reader = outputPipe.fileHandleForReading
         var pending = Data()
@@ -1397,24 +1597,41 @@ enum BootstrapIO {
                 pending.removeAll()
             }
         }
+        // Drain pipe on background queue with poll so lingering grandchildren holding FDs after exit cannot deadlock.
+        let fd = reader.fileDescriptor
         while true {
-            let chunk: Data?
-            do {
-                chunk = try reader.read(upToCount: 65_536)
-            } catch {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pollRC = poll(&pfd, 1, 500)
+            if pollRC > 0 {
+                let chunk: Data?
+                do {
+                    chunk = try reader.read(upToCount: 65_536)
+                } catch {
+                    break
+                }
+                guard let chunk, !chunk.isEmpty else { break }
+                lastActivityNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
+                tail.append(chunk)
+                if tail.count > 32_768 { tail = Data(tail.suffix(16_384)) }
+                pending.append(chunk)
+                flushLines(final: false)
+            } else if pollRC == 0 {
+                if !process.isRunning || control.shouldStop {
+                    if !process.isRunning {
+                        break
+                    }
+                }
+            } else {
+                if errno == EINTR { continue }
                 break
             }
-            guard let chunk, !chunk.isEmpty else { break }
-            tail.append(chunk)
-            if tail.count > 32_768 { tail = Data(tail.suffix(16_384)) }
-            pending.append(chunk)
-            flushLines(final: false)
         }
         flushLines(final: true)
-        exited.wait()
+        try? reader.close()
+        _ = exited.wait(timeout: .now() + 10)
 
         return StreamingProcessOutcome(
-            exitCode: process.terminationStatus,
+            exitCode: process.isRunning ? -1 : process.terminationStatus,
             outputTail: String(decoding: tail, as: UTF8.self),
             cancelled: control.isCancelled,
             timedOut: control.didTimeOut
@@ -1489,6 +1706,7 @@ public actor BootstrapCoordinatorActor {
 
         let javaPresent = target.javaHome != nil
         let cmdlinePresent = fm.isExecutableFile(atPath: target.sdkManagerURL.path)
+            && fm.isExecutableFile(atPath: target.avdManagerURL.path)
         let platformToolsPresent = fm.isExecutableFile(atPath: target.adbURL.path)
         let emulatorPresent = fm.isExecutableFile(atPath: target.emulatorURL.path)
         let imagePresent = Self.isSystemImageInstalled(options.systemImagePackage, sdkRoot: target.sdkRoot)
@@ -1620,11 +1838,12 @@ public actor BootstrapCoordinatorActor {
             return try await runBootstrap(options: options, onProgress: onProgress)
         } catch {
             let cancelled = error is CancellationError
+            let isAlreadyRunning = (error as? BootstrapError) == .alreadyRunning
             let target = resolveTargetPaths(options: options)
             return BootstrapResult(
                 finalPhase: cancelled ? .cancelled : .failed,
-                installedComponents: runInstalled,
-                reusedComponents: runReused,
+                installedComponents: isAlreadyRunning ? [] : runInstalled,
+                reusedComponents: isAlreadyRunning ? [] : runReused,
                 sdkRoot: target.sdkRoot.path,
                 javaHome: target.javaHome?.path,
                 doctorReport: SDKLocator.runDoctor(paths: target),
@@ -1828,7 +2047,9 @@ public actor BootstrapCoordinatorActor {
 
         emit(.installingJRE, step: 1, stepFraction: 0.8, "Extracting \(descriptor.releaseName)…", onProgress)
         let unpack = tempDir.appendingPathComponent("jre-unpack", isDirectory: true)
-        try BootstrapEngineHelpers.extractTarballSafely(archiveURL: archive, destinationDir: unpack)
+        try await Task.detached(priority: .utility) {
+            try BootstrapEngineHelpers.extractTarballSafely(archiveURL: archive, destinationDir: unpack)
+        }.value
 
         let tops = try fm.contentsOfDirectory(at: unpack, includingPropertiesForKeys: nil)
             .filter { !$0.lastPathComponent.hasPrefix(".") }
@@ -1836,38 +2057,56 @@ public actor BootstrapCoordinatorActor {
         guard tops.count == 1, let top = tops.first else {
             throw BootstrapError.extractionFailed("expected exactly one <top>/Contents/Home/bin/java in JRE archive")
         }
-        BootstrapEngineHelpers.removeQuarantine(at: top)
-        guard let stagedMajor = SDKLocator.javaMajorVersion(at: top.appendingPathComponent("Contents/Home/bin/java")),
-              stagedMajor >= SDKLocator.minimumJavaMajorVersion else {
-            throw BootstrapError.javaVerificationFailed("extracted JRE did not report Java 17+")
-        }
 
         let runtimeRoot = paths.managedJRERootURL
         try fm.createDirectory(at: runtimeRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         let target = runtimeRoot.appendingPathComponent(descriptor.releaseName, isDirectory: true)
+
+        // P2-01: Stage onto same volume, clear quarantine & verify before atomic swap with UUID backup rollback.
+        let stagingOnVol = runtimeRoot.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: stagingOnVol) }
+        try fm.moveItem(at: top, to: stagingOnVol)
+        BootstrapEngineHelpers.removeQuarantine(at: stagingOnVol)
+        guard let stagedMajor = SDKLocator.javaMajorVersion(at: stagingOnVol.appendingPathComponent("Contents/Home/bin/java")),
+              stagedMajor >= SDKLocator.minimumJavaMajorVersion else {
+            throw BootstrapError.javaVerificationFailed("extracted JRE did not report Java 17+")
+        }
+
         var needsMove = true
+        var backupOnVol: URL? = nil
         if fm.fileExists(atPath: target.path) {
             let existingJava = target.appendingPathComponent("Contents/Home/bin/java")
             let existingValid = (SDKLocator.javaMajorVersion(at: existingJava) ?? 0) >= SDKLocator.minimumJavaMajorVersion
             if existingValid && !options.forceReinstall {
                 needsMove = false
             } else {
-                // Managed directory only: park the stale copy inside tempDir so cleanup removes it.
-                try fm.moveItem(at: target, to: tempDir.appendingPathComponent("replaced-jre-\(UUID().uuidString)"))
+                let backup = runtimeRoot.appendingPathComponent(".backup-\(UUID().uuidString)", isDirectory: true)
+                try fm.moveItem(at: target, to: backup)
+                backupOnVol = backup
             }
         }
-        if needsMove {
-            try fm.moveItem(at: top, to: target)
+        do {
+            if needsMove {
+                try fm.moveItem(at: stagingOnVol, to: target)
+            }
+            try Self.swapCurrentSymlink(runtimeRoot: runtimeRoot, releaseName: descriptor.releaseName)
+            let home = paths.managedJRESymlinkURL
+            guard let major = SDKLocator.javaMajorVersion(at: home.appendingPathComponent("bin/java")),
+                  major >= SDKLocator.minimumJavaMajorVersion else {
+                throw BootstrapError.javaVerificationFailed("managed JRE at \(home.path) did not report Java 17+")
+            }
+            if let backupOnVol {
+                try? fm.removeItem(at: backupOnVol)
+            }
+            emit(.installingJRE, step: 1, stepFraction: 1, "Java \(major) runtime ready", onProgress)
+            return home
+        } catch {
+            if let backupOnVol {
+                try? fm.removeItem(at: target)
+                try? fm.moveItem(at: backupOnVol, to: target)
+            }
+            throw error
         }
-        try Self.swapCurrentSymlink(runtimeRoot: runtimeRoot, releaseName: descriptor.releaseName)
-
-        let home = paths.managedJRESymlinkURL
-        guard let major = SDKLocator.javaMajorVersion(at: home.appendingPathComponent("bin/java")),
-              major >= SDKLocator.minimumJavaMajorVersion else {
-            throw BootstrapError.javaVerificationFailed("managed JRE at \(home.path) did not report Java 17+")
-        }
-        emit(.installingJRE, step: 1, stepFraction: 1, "Java \(major) runtime ready", onProgress)
-        return home
     }
 
     static func swapCurrentSymlink(runtimeRoot: URL, releaseName: String) throws {
@@ -1925,6 +2164,12 @@ public actor BootstrapCoordinatorActor {
         var downloadURL = officialURL
         var allowedHosts: Set<String>? = BootstrapCatalog.allowedGoogleHosts
         if let mirrorRaw = options.mirrorBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !mirrorRaw.isEmpty {
+            // R12-P1-07: Refuse untrusted custom mirrors when only weak SHA-1 (no SHA-256) is available.
+            guard expectedSHA256 != nil else {
+                throw BootstrapError.integrityMismatch(
+                    "Refusing custom mirror for cmdline-tools without a pinned SHA-256 digest (SHA-1 only is insufficient for untrusted mirrors)."
+                )
+            }
             let base = try Self.validatedMirrorBase(mirrorRaw)
             downloadURL = base.appendingPathComponent(officialURL.lastPathComponent)
             allowedHosts = nil
@@ -1956,35 +2201,59 @@ public actor BootstrapCoordinatorActor {
 
         emit(.installingCmdlineTools, step: 2, stepFraction: 0.8, "Extracting cmdline-tools \(descriptor.versionLabel)…", onProgress)
         let unpack = tempDir.appendingPathComponent("cmdline-unpack", isDirectory: true)
-        try BootstrapEngineHelpers.extractZipSafely(archiveURL: archive, destinationDir: unpack)
+        try await Task.detached(priority: .utility) {
+            try BootstrapEngineHelpers.extractZipSafely(archiveURL: archive, destinationDir: unpack)
+        }.value
         let staged = unpack.appendingPathComponent("cmdline-tools", isDirectory: true)
         let stagedSDKManager = staged.appendingPathComponent("bin/sdkmanager")
-        guard fm.fileExists(atPath: stagedSDKManager.path) else {
-            throw BootstrapError.extractionFailed("cmdline-tools/bin/sdkmanager missing from archive")
+        let stagedAVDManager = staged.appendingPathComponent("bin/avdmanager")
+        guard fm.fileExists(atPath: stagedSDKManager.path), fm.fileExists(atPath: stagedAVDManager.path) else {
+            throw BootstrapError.extractionFailed("cmdline-tools/bin/sdkmanager or avdmanager missing from archive")
         }
         Self.ensureExecutableBits(in: staged.appendingPathComponent("bin", isDirectory: true))
 
         let parent = sdkRoot.appendingPathComponent("cmdline-tools", isDirectory: true)
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         let latest = parent.appendingPathComponent("latest", isDirectory: true)
-        if fm.fileExists(atPath: latest.path) || (try? fm.destinationOfSymbolicLink(atPath: latest.path)) != nil {
-            let valid = fm.isExecutableFile(atPath: latest.appendingPathComponent("bin/sdkmanager").path)
-            if valid && !options.forceReinstall {
-                return
-            }
-            // Non-destructive: park the previous (invalid or force-replaced) copy beside it.
-            let stamp = Int(Date().timeIntervalSince1970)
-            try fm.moveItem(at: latest, to: parent.appendingPathComponent("latest.replaced-\(stamp)"))
-        }
+
+        // P2-01: Stage on target volume, strip quarantine & validate BEFORE atomic swap + UUID backup rollback.
         let staging = parent.appendingPathComponent(".nexus-staging-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: staging) }
         try fm.moveItem(at: staged, to: staging)
-        guard rename(staging.path, latest.path) == 0 else {
-            throw BootstrapError.extractionFailed("atomic move into \(latest.path) failed (errno \(errno))")
+        BootstrapEngineHelpers.removeQuarantine(at: staging)
+        guard fm.isExecutableFile(atPath: staging.appendingPathComponent("bin/sdkmanager").path),
+              fm.isExecutableFile(atPath: staging.appendingPathComponent("bin/avdmanager").path) else {
+            throw BootstrapError.toolMissing("sdkmanager or avdmanager not executable in staged cmdline-tools")
         }
-        BootstrapEngineHelpers.removeQuarantine(at: latest)
-        guard fm.isExecutableFile(atPath: latest.appendingPathComponent("bin/sdkmanager").path) else {
-            throw BootstrapError.toolMissing("sdkmanager not executable after install")
+
+        var backup: URL? = nil
+        if fm.fileExists(atPath: latest.path) || (try? fm.destinationOfSymbolicLink(atPath: latest.path)) != nil {
+            let valid = fm.isExecutableFile(atPath: latest.appendingPathComponent("bin/sdkmanager").path)
+                && fm.isExecutableFile(atPath: latest.appendingPathComponent("bin/avdmanager").path)
+            if valid && !options.forceReinstall {
+                return
+            }
+            let backupURL = parent.appendingPathComponent(".latest.backup-\(UUID().uuidString)", isDirectory: true)
+            try fm.moveItem(at: latest, to: backupURL)
+            backup = backupURL
+        }
+        do {
+            guard rename(staging.path, latest.path) == 0 else {
+                throw BootstrapError.extractionFailed("atomic move into \(latest.path) failed (errno \(errno))")
+            }
+            guard fm.isExecutableFile(atPath: latest.appendingPathComponent("bin/sdkmanager").path),
+                  fm.isExecutableFile(atPath: latest.appendingPathComponent("bin/avdmanager").path) else {
+                throw BootstrapError.toolMissing("sdkmanager or avdmanager not executable after install")
+            }
+            if let backup {
+                try? fm.removeItem(at: backup)
+            }
+        } catch {
+            if let backup {
+                try? fm.removeItem(at: latest)
+                try? fm.moveItem(at: backup, to: latest)
+            }
+            throw error
         }
         emit(.installingCmdlineTools, step: 2, stepFraction: 1, "cmdline-tools \(descriptor.versionLabel) ready", onProgress)
     }
@@ -2051,8 +2320,10 @@ public actor BootstrapCoordinatorActor {
         let command = ([sdkmanager.path] + arguments).joined(separator: " ")
         if outcome.cancelled { throw CancellationError() }
         if outcome.timedOut { throw BootstrapError.processTimedOut(command: command, seconds: Int(timeout)) }
-        let licenseFile = sdkRoot.appendingPathComponent("licenses/android-sdk-license")
-        guard outcome.exitCode == 0 || FileManager.default.fileExists(atPath: licenseFile.path) else {
+        // P2-02: Never mask a non-zero exit code behind a pre-existing license file.
+        // Note: newer Google cmdline-tools (e.g. 17093898+) exit 0 with "The --licenses option is no longer needed."
+        // without creating licenses/android-sdk-license, so exitCode == 0 is the authoritative success signal.
+        guard outcome.exitCode == 0 else {
             throw BootstrapError.processFailed(
                 command: command,
                 exitCode: outcome.exitCode,
@@ -2074,12 +2345,15 @@ public actor BootstrapCoordinatorActor {
         let arguments = ["--sdk_root=\(sdkRoot.path)"] + (proxy?.sdkManagerArguments ?? []) + packages
         let throttle = BootstrapProgressThrottle()
         let label = packages.joined(separator: ", ")
+        let totalTimeout: TimeInterval = (phase == .installingSystemImage) ? 1800 : 600
+        let idleTimeout: TimeInterval = 180
         let outcome = try await BootstrapIO.runStreaming(
             executable: sdkmanager,
             arguments: arguments,
             environment: sdkManagerEnvironment(javaHome: javaHome, sdkRoot: sdkRoot, proxy: proxy),
             stdinData: Data(String(repeating: "y\n", count: 32).utf8),
-            timeout: nil,
+            timeout: totalTimeout,
+            idleTimeout: idleTimeout,
             onLine: { [self] line in
                 guard let stepFraction = BootstrapEngineHelpers.parseSDKManagerProgress(line) else { return }
                 let overall = Self.overallFraction(step: step, stepFraction: stepFraction)
@@ -2099,7 +2373,7 @@ public actor BootstrapCoordinatorActor {
         )
         let command = ([sdkmanager.path] + arguments).joined(separator: " ")
         if outcome.cancelled { throw CancellationError() }
-        if outcome.timedOut { throw BootstrapError.processTimedOut(command: command, seconds: 0) }
+        if outcome.timedOut { throw BootstrapError.processTimedOut(command: command, seconds: Int(totalTimeout)) }
         guard outcome.exitCode == 0 else {
             throw BootstrapError.processFailed(
                 command: command,
@@ -2112,7 +2386,8 @@ public actor BootstrapCoordinatorActor {
 
     // MARK: Validation / resolution
 
-    private func validate(options: BootstrapOptions) throws {
+    /// Validates all bootstrap options up front (reused by CLI `--plan-only` / GUI before any network or disk I/O — R12-P1-05).
+    public static func validate(options: BootstrapOptions) throws {
         if let raw = options.sdkRootOverride, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             guard !BootstrapProxyConfig.containsControlCharacters(raw) else {
                 throw BootstrapError.invalidOption("sdkRootOverride contains control characters")
@@ -2125,12 +2400,19 @@ public actor BootstrapCoordinatorActor {
         if options.includeSystemImage, Self.systemImageDirectory(options.systemImagePackage, sdkRoot: URL(fileURLWithPath: "/")) == nil {
             throw BootstrapError.invalidOption("invalid system image package '\(options.systemImagePackage)'")
         }
+        if let proxyRaw = options.proxyURL?.trimmingCharacters(in: .whitespacesAndNewlines), !proxyRaw.isEmpty {
+            _ = try BootstrapProxyConfig.parse(proxyRaw)
+        }
         if let mirror = options.mirrorBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !mirror.isEmpty {
             _ = try Self.validatedMirrorBase(mirror)
         }
         guard options.minimumFreeBytesForImage >= 0 else {
             throw BootstrapError.invalidOption("minimumFreeBytesForImage must be >= 0")
         }
+    }
+
+    private func validate(options: BootstrapOptions) throws {
+        try Self.validate(options: options)
     }
 
     /// Explicit `options.proxyURL` (throws when invalid) → environment / macOS system proxy → `nil`.

@@ -48,6 +48,11 @@ public enum SecretRedactor {
         options: []
     )
 
+    private static let urlSingleTokenAuthRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?i)([a-z][a-z0-9+.-]*://)(?!<REDACTED>)([^:@/\s]+)@"#,
+        options: []
+    )
+
     public static func redact(_ input: String) -> String {
         var output = input
         if let regex = quotedKeyValueRegex {
@@ -86,6 +91,39 @@ public enum SecretRedactor {
             let range = NSRange(output.startIndex..., in: output)
             output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: "$1<REDACTED>:<REDACTED>@")
         }
+        if let regex = urlSingleTokenAuthRegex {
+            let range = NSRange(output.startIndex..., in: output)
+            output = regex.stringByReplacingMatches(in: output, options: [], range: range, withTemplate: "$1<REDACTED>@")
+        }
         return output
+    }
+
+    /// Strips userinfo, password, query parameters, and fragments from a URL before formatting it into errors/logs (R12-P1-03).
+    public static func sanitizeURLForDisplay(_ url: URL) -> String {
+        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.user = nil
+            comps.password = nil
+            comps.query = nil
+            comps.fragment = nil
+            if let cleaned = comps.string, !cleaned.isEmpty {
+                return redact(cleaned)
+            }
+        }
+        return redact(url.absoluteString)
+    }
+
+    /// Sanitizes an arbitrary raw URL string for safe inclusion in error messages or logs (R12-P1-03).
+    public static func sanitizeURLStringForDisplay(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if var comps = URLComponents(string: trimmed) {
+            comps.user = nil
+            comps.password = nil
+            comps.query = nil
+            comps.fragment = nil
+            if let cleaned = comps.string, !cleaned.isEmpty {
+                return redact(cleaned)
+            }
+        }
+        return redact(trimmed)
     }
 }

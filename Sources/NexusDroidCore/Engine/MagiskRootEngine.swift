@@ -184,7 +184,12 @@ public final class MagiskRootEngine: @unchecked Sendable {
     /// Patches the system image ramdisk into an isolated SHA-256-keyed cache under `RollbackJournal` protection,
     /// restores SDK `ramdisk.img` from `ramdisk.img.orig`, and hard-verifies post-restore SHA-256 equality (RELEASE-P1-02 / RUNTIME-F-07).
     @discardableResult
-    internal func rootAVD(avdName: String, serial: String, hardware: HardwareSpec) async throws -> URL {
+    internal func rootAVD(
+        avdName: String,
+        serial: String,
+        hardware: HardwareSpec,
+        allowUnverifiedAsset: Bool = false
+    ) async throws -> URL {
         try ProtectedAVDGuard.validateAVDName(avdName)
         guard !ProtectedAVDGuard.isProtected(avdName) else {
             throw NexusDroidError.protectedAVD(avdName)
@@ -202,7 +207,12 @@ public final class MagiskRootEngine: @unchecked Sendable {
         if let verified = verifiedCachedRamdiskURL(for: hardware) {
             cachedRamdisk = verified
         } else {
-            let script = paths.rootAVDDirURL.appendingPathComponent("rootAVD.sh")
+            let verifiedRootAVDDir = try AssetBootstrapEngine.verifyAssetBeforeExecution(
+                .rootAVD,
+                paths: paths,
+                allowUnverified: allowUnverifiedAsset
+            )
+            let script = verifiedRootAVDDir.appendingPathComponent("rootAVD.sh")
             guard fm.isExecutableFile(atPath: script.path) else {
                 throw NexusDroidError.assetMissing(script.path)
             }
@@ -228,7 +238,7 @@ public final class MagiskRootEngine: @unchecked Sendable {
                     executable: script.path,
                     arguments: args,
                     environment: paths.baseEnvironment,
-                    workingDirectory: paths.rootAVDDirURL,
+                    workingDirectory: verifiedRootAVDDir,
                     stdinData: Data("1\n".utf8),
                     timeout: 600
                 )

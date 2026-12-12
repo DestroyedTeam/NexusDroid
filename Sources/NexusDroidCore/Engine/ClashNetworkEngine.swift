@@ -501,16 +501,19 @@ public final class ClashNetworkEngine: @unchecked Sendable {
         fallbackNodeName: String? = nil,
         prebuiltConfigURL: URL? = nil,
         lockdown: Bool = false,
-        verifyEgress: Bool = true
+        verifyEgress: Bool = true,
+        allowUnverifiedAsset: Bool = false
     ) async throws -> EgressStatus? {
         try ProtectedAVDGuard.validateAVDName(avdName)
         let package = "com.github.metacubex.clash.meta"
         let installed = try await adb.listThirdPartyPackages(serial: serial).contains { $0.packageName == package }
         if !installed {
-            guard FileManager.default.fileExists(atPath: paths.cmfaAPKURL.path) else {
-                throw NexusDroidError.assetMissing(paths.cmfaAPKURL.path)
-            }
-            try await adb.installAPK(serial: serial, paths: [paths.cmfaAPKURL])
+            let verifiedCMFA = try AssetBootstrapEngine.verifyAssetBeforeExecution(
+                .cmfa,
+                paths: paths,
+                allowUnverified: allowUnverifiedAsset
+            )
+            try await adb.installAPK(serial: serial, paths: [verifiedCMFA])
         }
 
         let dbExists = (try? await adb.runRootScript(serial: serial, script: "test -f /data/data/\(package)/databases/profiles && echo YES || echo NO", timeout: 15))?.stdout.contains("YES") == true

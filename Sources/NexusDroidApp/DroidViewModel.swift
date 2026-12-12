@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import NexusDroidCore
 import Observation
+import Synchronization
 import SwiftUI
 
 // MARK: - Appearance Preference
@@ -124,6 +125,7 @@ final class DroidViewModel {
     var showCreationWizard: Bool = false
     var showSettingsDoctor: Bool = false
     var showBootstrapWizard: Bool = false
+    var openBootstrapAfterDoctorDismiss: Bool = false
     var bootstrapPlan: BootstrapPlan? = nil
     var bootstrapProgress: BootstrapProgressEvent? = nil
     var isBootstrapping: Bool = false
@@ -168,6 +170,18 @@ final class DroidViewModel {
 
     @ObservationIgnored
     private var hasEvaluatedFirstRunBootstrap: Bool = false
+
+    @ObservationIgnored
+    private var activeBootstrapTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var doctorRefreshGeneration: UInt64 = 0
+
+    @ObservationIgnored
+    private var bootstrapRunID: UInt64 = 0
+
+    @ObservationIgnored
+    private var lastBootstrapSequence: UInt64 = 0
 
     var appVersion: String {
         NexusDroidVersion.current
@@ -447,12 +461,21 @@ final class DroidViewModel {
     }
 
     func refreshDoctor() {
+        doctorRefreshGeneration &+= 1
+        let generation = doctorRefreshGeneration
         isRefreshingDoctor = true
-        defer { isRefreshingDoctor = false }
-        let report = service.runDoctor()
-        self.doctorReport = report
-        self.installedImages = report.installedImages
-        evaluateFirstRunBootstrapIfNeeded(report: report)
+        let svc = self.service
+        Task.detached(priority: .userInitiated) {
+            let report = svc.runDoctor()
+            let images = svc.installedSystemImages()
+            await MainActor.run { [weak self] in
+                guard let self, self.doctorRefreshGeneration == generation else { return }
+                self.isRefreshingDoctor = false
+                self.doctorReport = report
+                self.installedImages = images
+                self.evaluateFirstRunBootstrapIfNeeded(report: report)
+            }
+        }
     }
 
     private func evaluateFirstRunBootstrapIfNeeded(report: DoctorReport) {
@@ -490,67 +513,109 @@ final class DroidViewModel {
         bootstrapError = nil
         bootstrapLastResult = nil
         bootstrapProgress = nil
+        bootstrapRunID &+= 1
+        lastBootstrapSequence = 0
+        let capturedRunID = bootstrapRunID
+        let sequence = Atomic<UInt64>(0)
 
-        do {
-            let result = try await service.runBootstrap(
-                options: options,
-                assetIDs: assetIDs,
-                customAssetMirrorPrefix: customAssetMirrorPrefix
-            ) { [weak self] event in
-                Task { @MainActor [weak self] in
-                    self?.bootstrapProgress = event
+        let task = Task { [weak self] in
+            defer { Task { @MainActor [weak self] in self?.activeBootstrapTask = nil } }
+            guard let self = self else { return }
+            do {
+                let result = try await self.service.runBootstrap(
+                    options: options,
+                    assetIDs: assetIDs,
+                    customAssetMirrorPrefix: customAssetMirrorPrefix
+                ) { event in
+                    let seq = sequence.add(1, ordering: .relaxed).newValue
+                    let viewModel = self
+                    Task { @MainActor [weak viewModel] in
+                        guard let viewModel,
+                              capturedRunID == viewModel.bootstrapRunID,
+                              seq > viewModel.lastBootstrapSequence else { return }
+                        viewModel.lastBootstrapSequence = seq
+                        viewModel.bootstrapProgress = BootstrapProgressEvent(
+                            phase: event.phase,
+                            stepIndex: event.stepIndex,
+                            totalSteps: event.totalSteps,
+                            fraction: event.fraction,
+                            message: SecretRedactor.redact(event.message),
+                            bytesDownloaded: event.bytesDownloaded,
+                            bytesTotal: event.bytesTotal
+                        )
+                    }
                 }
-            }
-            self.bootstrapLastResult = result
-            self.isBootstrapping = false
+                self.bootstrapLastResult = result
+                self.isBootstrapping = false
 
-            if result.finalPhase == .ready {
-                self.doctorReport = result.doctorReport
-                self.installedImages = result.doctorReport.installedImages
-                refreshDoctor()
-                await refreshBootstrapPlan(options: options)
-                await refreshManagedAssets()
-                await refreshInstances(silent: true)
-                showToast(
-                    L10n.tr(
-                        "环境初始化完成，SDK 与 Java 17+ 已就绪",
-                        "Environment bootstrap complete — SDK & Java 17+ ready"
-                    ),
-                    kind: .success
-                )
-            } else if result.finalPhase == .cancelled {
-                await refreshBootstrapPlan(options: options)
-                showToast(
+                if result.finalPhase == .ready {
+                    self.doctorReport = result.doctorReport
+                    self.installedImages = result.doctorReport.installedImages
+                    self.refreshDoctor()
+                    await self.refreshBootstrapPlan(options: options)
+                    await self.refreshManagedAssets()
+                    await self.refreshInstances(silent: true)
+                    self.showToast(
+                        L10n.tr(
+                            "环境初始化完成，SDK 与 Java 17+ 已就绪",
+                            "Environment bootstrap complete — SDK & Java 17+ ready"
+                        ),
+                        kind: .success
+                    )
+                } else if result.finalPhase == .cancelled {
+                    await self.refreshBootstrapPlan(options: options)
+                    self.showToast(
+                        L10n.tr(
+                            "已取消环境初始化，临时文件已清理",
+                            "Bootstrap cancelled; temporary files cleaned"
+                        ),
+                        kind: .warning
+                    )
+                } else if let msg = result.errorMessage, !msg.isEmpty {
+                    let safe = SecretRedactor.redact(msg)
+                    self.bootstrapError = safe
+                    self.showToast(safe, kind: .error)
+                }
+            } catch is CancellationError {
+                let svc = self.service
+                let refreshed = Task.detached(priority: .userInitiated) { () -> (DoctorReport, [SystemImageInfo]) in
+                    let report = svc.runDoctor()
+                    return (report, svc.installedSystemImages())
+                }
+                self.isBootstrapping = false
+                await self.refreshBootstrapPlan(options: options)
+                let (report, images) = await refreshed.value
+                self.doctorReport = report
+                self.installedImages = images
+                self.showToast(
                     L10n.tr(
                         "已取消环境初始化，临时文件已清理",
                         "Bootstrap cancelled; temporary files cleaned"
                     ),
                     kind: .warning
                 )
-            } else if let msg = result.errorMessage, !msg.isEmpty {
-                let safe = SecretRedactor.redact(msg)
+            } catch {
+                let svc = self.service
+                let refreshed = Task.detached(priority: .userInitiated) { () -> (DoctorReport, [SystemImageInfo]) in
+                    let report = svc.runDoctor()
+                    return (report, svc.installedSystemImages())
+                }
+                self.isBootstrapping = false
+                let safe = SecretRedactor.redact(error.localizedDescription)
                 self.bootstrapError = safe
-                showToast(safe, kind: .error)
+                await self.refreshBootstrapPlan(options: options)
+                let (report, images) = await refreshed.value
+                self.doctorReport = report
+                self.installedImages = images
+                self.showToast(safe, kind: .error)
             }
-        } catch is CancellationError {
-            self.isBootstrapping = false
-            await refreshBootstrapPlan(options: options)
-            showToast(
-                L10n.tr(
-                    "已取消环境初始化，临时文件已清理",
-                    "Bootstrap cancelled; temporary files cleaned"
-                ),
-                kind: .warning
-            )
-        } catch {
-            self.isBootstrapping = false
-            let safe = SecretRedactor.redact(error.localizedDescription)
-            self.bootstrapError = safe
-            showToast(safe, kind: .error)
         }
+        activeBootstrapTask = task
+        await task.value
     }
 
     func cancelBootstrap() async {
+        activeBootstrapTask?.cancel()
         await service.cancelBootstrap()
     }
 

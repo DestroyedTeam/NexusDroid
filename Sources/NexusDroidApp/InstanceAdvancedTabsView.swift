@@ -1937,8 +1937,10 @@ struct SettingsDoctorSheet: View {
     }
 
     private func openBootstrapWizard() {
-        viewModel.showSettingsDoctor = false
-        DispatchQueue.main.async {
+        if viewModel.showSettingsDoctor {
+            viewModel.openBootstrapAfterDoctorDismiss = true
+            dismiss()
+        } else {
             viewModel.showBootstrapWizard = true
         }
     }

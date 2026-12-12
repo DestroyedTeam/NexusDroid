@@ -48,11 +48,13 @@ public struct SDKPaths: Sendable, Equatable {
             sdkRoot.appendingPathComponent("cmdline-tools/latest/bin").path
         ]
         let resolvedJavaHome: URL? = {
-            if let javaHome {
+            let fm = FileManager.default
+            if let javaHome,
+               fm.isExecutableFile(atPath: javaHome.appendingPathComponent("bin/java").path) {
                 return javaHome
             }
             let managedBin = managedJRESymlinkURL.appendingPathComponent("bin/java").path
-            if FileManager.default.isExecutableFile(atPath: managedBin) {
+            if fm.isExecutableFile(atPath: managedBin) {
                 return managedJRESymlinkURL
             }
             return nil
@@ -347,7 +349,11 @@ public enum SDKLocator {
                 + "\n" + (String(data: result.stdout, encoding: .utf8) ?? "")
             major = parseJavaMajorVersion(text)
         }
-        javaVersionCache.withLock { $0[key] = CachedJavaVersion(major: major) }
+        if let major {
+            javaVersionCache.withLock { $0[key] = CachedJavaVersion(major: major) }
+        } else {
+            _ = javaVersionCache.withLock { $0.removeValue(forKey: key) }
+        }
         return major
     }
 

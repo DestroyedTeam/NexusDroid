@@ -958,4 +958,294 @@ final class BootstrapAndAssetTests: XCTestCase {
         let postRemoveADB = try XCTUnwrap(postRemoveStatuses.first { $0.id == .adbkeyboard })
         XCTAssertEqual(postRemoveADB.source, "stagingFallback")
     }
+
+    // MARK: - R12 Security & Reliability Regression Tests
+
+    func testR12P001RootAVDOnDiskTamperDetectionAndMagiskZipHygiene() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+        let engine = AssetBootstrapEngine(paths: sandbox.paths)
+
+        // Build a clean rootAVD tarball and import it with allowUnverifiedChecksum, then rewrite lock to simulate verified upstream SHA-256
+        let srcTree = sandbox.root.appendingPathComponent("rootavd-src/rootAVD-c8638d0e", isDirectory: true)
+        try fm.createDirectory(at: srcTree, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\necho ok\n".utf8).write(to: srcTree.appendingPathComponent("rootAVD.sh"))
+        try Data("helper-data".utf8).write(to: srcTree.appendingPathComponent("helper.txt"))
+        let tarURL = sandbox.root.appendingPathComponent("rootavd.tar.gz")
+        try runHostTool("/usr/bin/tar", ["-czf", tarURL.path, "-C", srcTree.deletingLastPathComponent().path, "rootAVD-c8638d0e"])
+
+        let imported = try await engine.importLocalAsset(.rootAVD, from: tarURL, allowUnverifiedChecksum: true)
+        XCTAssertTrue(imported.unverifiedLocalImport)
+        XCTAssertFalse(imported.checksumValid)
+
+        // Execution gate MUST fail closed on unverified local import by default
+        XCTAssertThrowsError(try AssetBootstrapEngine.verifyAssetBeforeExecution(.rootAVD, paths: sandbox.paths))
+
+        // Patch lockfile to mark entry verified with expected catalog archive SHA-256 while keeping real extractedFileSHA256s
+        let rootSpec = BuiltInAssetCatalog.spec(for: .rootAVD)
+        var lock = try JSONDecoder().decode(AssetManifestLock.self, from: Data(contentsOf: engine.lockFileURL))
+        let existingEntry = try XCTUnwrap(lock.entries[ManagedAssetID.rootAVD.rawValue])
+        let fileManifest = try XCTUnwrap(existingEntry.extractedFileSHA256s)
+        XCTAssertNotNil(fileManifest["rootAVD.sh"])
+        XCTAssertNotNil(fileManifest["helper.txt"])
+        lock.entries[ManagedAssetID.rootAVD.rawValue] = AssetLockEntry(
+            id: .rootAVD,
+            version: rootSpec.version,
+            sourceURL: rootSpec.primaryURL,
+            sha256: rootSpec.expectedSHA256,
+            sizeBytes: rootSpec.expectedSizeBytes,
+            verifiedAtISO8601: existingEntry.verifiedAtISO8601,
+            unverifiedLocalImport: false,
+            extractedFileSHA256s: fileManifest
+        )
+        let enc = JSONEncoder()
+        try enc.encode(lock).write(to: engine.lockFileURL, options: .atomic)
+
+        // Untouched verified rootAVD passes verifyAll & verifyAssetBeforeExecution
+        let okStatuses = await engine.verifyAll()
+        let okRoot = try XCTUnwrap(okStatuses.first { $0.id == .rootAVD })
+        XCTAssertTrue(okRoot.checksumValid)
+        _ = try AssetBootstrapEngine.verifyAssetBeforeExecution(.rootAVD, paths: sandbox.paths)
+
+        // Unverified magisk import MUST NOT overwrite assets/rootAVD/Magisk.zip
+        let fakeMagisk = sandbox.root.appendingPathComponent("fake-magisk.apk")
+        try Data("unverified-magisk".utf8).write(to: fakeMagisk)
+        _ = try await engine.importLocalAsset(.magisk, from: fakeMagisk, allowUnverifiedChecksum: true)
+        let syncedMagiskZip = engine.assetsDir.appendingPathComponent("rootAVD/Magisk.zip")
+        XCTAssertFalse(fm.fileExists(atPath: syncedMagiskZip.path), "Unverified magisk must never be copied to rootAVD/Magisk.zip")
+
+        // Place a dummy Magisk.zip manually and confirm removeAsset(.magisk) cleans it
+        try Data("dummy-zip".utf8).write(to: syncedMagiskZip)
+        XCTAssertThrowsError(try AssetBootstrapEngine.verifyAssetBeforeExecution(.rootAVD, paths: sandbox.paths))
+        try await engine.removeAsset(.magisk)
+        XCTAssertFalse(fm.fileExists(atPath: syncedMagiskZip.path), "removeAsset(.magisk) must remove rootAVD/Magisk.zip")
+
+        // Inject an unexpected file into rootAVD -> verifyAll & execution gate must FAIL
+        let injected = engine.assetsDir.appendingPathComponent("rootAVD/injected.sh")
+        try Data("evil".utf8).write(to: injected)
+        let injectedStatuses = await engine.verifyAll()
+        let injectedRoot = try XCTUnwrap(injectedStatuses.first { $0.id == .rootAVD })
+        XCTAssertFalse(injectedRoot.checksumValid)
+        XCTAssertThrowsError(try AssetBootstrapEngine.verifyAssetBeforeExecution(.rootAVD, paths: sandbox.paths))
+        try fm.removeItem(at: injected)
+
+        // Tamper rootAVD.sh on disk -> verifyAll & execution gate must FAIL
+        let scriptURL = engine.assetsDir.appendingPathComponent("rootAVD/rootAVD.sh")
+        try Data("#!/bin/sh\necho PWNED\n".utf8).write(to: scriptURL)
+        let tamperedStatuses = await engine.verifyAll()
+        let tamperedRoot = try XCTUnwrap(tamperedStatuses.first { $0.id == .rootAVD })
+        XCTAssertFalse(tamperedRoot.checksumValid)
+        XCTAssertThrowsError(try AssetBootstrapEngine.verifyAssetBeforeExecution(.rootAVD, paths: sandbox.paths))
+    }
+
+    func testR12P101ZipSymlinkWriteThroughAndMultiHopDanglingSymlinkRejection() throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        // 1. Zip containing a symlink MUST be rejected by extractZipSafely (bsdtar -tvf check)
+        let zipSrc = sandbox.root.appendingPathComponent("zip-src", isDirectory: true)
+        try fm.createDirectory(at: zipSrc, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: zipSrc.appendingPathComponent("escape").path, withDestinationPath: "/tmp")
+        let evilZip = sandbox.root.appendingPathComponent("evil-symlink.zip")
+        try runHostTool("/usr/bin/zip", ["-q", "--symlinks", "-r", evilZip.path, "escape"], workingDirectory: zipSrc)
+
+        let zipDest = sandbox.root.appendingPathComponent("zip-dest", isDirectory: true)
+        XCTAssertThrowsError(try BootstrapEngineHelpers.extractZipSafely(archiveURL: evilZip, destinationDir: zipDest)) { error in
+            guard case BootstrapError.unsafeArchive = error else {
+                XCTFail("Expected unsafeArchive error, got \(error)")
+                return
+            }
+        }
+
+        // 2. Multi-hop relative symlink escape (a/hop1 -> .. ; a/hop2 -> hop1/../../outside)
+        let multiHopRoot = sandbox.root.appendingPathComponent("multihop", isDirectory: true)
+        let subDir = multiHopRoot.appendingPathComponent("sub", isDirectory: true)
+        try fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: subDir.appendingPathComponent("hop1").path, withDestinationPath: "..")
+        try fm.createSymbolicLink(atPath: subDir.appendingPathComponent("hop2").path, withDestinationPath: "hop1/../../escaped-target")
+
+        XCTAssertThrowsError(try BootstrapEngineHelpers.verifyNoEscapingSymlinks(root: multiHopRoot))
+        XCTAssertThrowsError(try AssetVerificationHelpers.verifyExtractedTreeContainment(in: multiHopRoot))
+
+        // 3. Dangling symlink pointing outside extraction root
+        let danglingRoot = sandbox.root.appendingPathComponent("dangling", isDirectory: true)
+        try fm.createDirectory(at: danglingRoot, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: danglingRoot.appendingPathComponent("dangling-escape").path, withDestinationPath: "../../does-not-exist-anywhere")
+
+        XCTAssertThrowsError(try BootstrapEngineHelpers.verifyNoEscapingSymlinks(root: danglingRoot))
+        XCTAssertThrowsError(try AssetVerificationHelpers.verifyExtractedTreeContainment(in: danglingRoot))
+    }
+
+    func testR12P102RedirectHopGuardRejectsDowngradeAndDisallowedHost() throws {
+        let guardDelegate = BootstrapRedirectGuardDelegate(allowedHosts: BootstrapCatalog.allowedGoogleHosts)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let dummyTask = session.dataTask(with: URL(string: "https://dl.google.com/android/repository/repository2-3.xml")!)
+        let dummyResp = HTTPURLResponse(
+            url: URL(string: "https://dl.google.com/android/repository/repository2-3.xml")!,
+            statusCode: 302,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+
+        // Disallowed host redirect must be blocked
+        var allowedRequest: URLRequest? = URLRequest(url: URL(string: "https://evil.example.com/payload.zip")!)
+        guardDelegate.urlSession(session, task: dummyTask, willPerformHTTPRedirection: dummyResp, newRequest: allowedRequest!) { req in
+            allowedRequest = req
+        }
+        XCTAssertNil(allowedRequest)
+        XCTAssertNotNil(guardDelegate.redirectError)
+
+        // HTTP downgrade redirect must be blocked
+        let httpGuard = BootstrapRedirectGuardDelegate(allowedHosts: BootstrapCatalog.allowedGoogleHosts)
+        var httpReq: URLRequest? = URLRequest(url: URL(string: "http://dl.google.com/payload.zip")!)
+        httpGuard.urlSession(session, task: dummyTask, willPerformHTTPRedirection: dummyResp, newRequest: httpReq!) { req in
+            httpReq = req
+        }
+        XCTAssertNil(httpReq)
+        XCTAssertNotNil(httpGuard.redirectError)
+
+        // Allowlisted HTTPS redirect must pass
+        let okGuard = BootstrapRedirectGuardDelegate(allowedHosts: BootstrapCatalog.allowedJREHosts)
+        var okReq: URLRequest? = URLRequest(url: URL(string: "https://objects.githubusercontent.com/jre.tar.gz")!)
+        okGuard.urlSession(session, task: dummyTask, willPerformHTTPRedirection: dummyResp, newRequest: okReq!) { req in
+            okReq = req
+        }
+        XCTAssertNotNil(okReq)
+        XCTAssertNil(okGuard.redirectError)
+    }
+
+    func testR12P103SingleTokenURLRedactionAndNoCredentialLeakInValidationErrors() {
+        let singleToken = "https://ghp_supersecret123456@github.com/org/repo.git?token=abc"
+        let redactedSingle = SecretRedactor.redact(singleToken)
+        XCTAssertFalse(redactedSingle.contains("ghp_supersecret123456"), redactedSingle)
+        XCTAssertFalse(redactedSingle.contains("abc"), redactedSingle)
+        XCTAssertTrue(redactedSingle.contains("https://<REDACTED>@github.com"), redactedSingle)
+
+        let userPass = "http://alice:topsecretpass@proxy.internal:8080/path"
+        let redactedPair = SecretRedactor.redact(userPass)
+        XCTAssertFalse(redactedPair.contains("topsecretpass"), redactedPair)
+        XCTAssertTrue(redactedPair.contains("http://<REDACTED>:<REDACTED>@proxy.internal:8080"), redactedPair)
+
+        // Validation errors MUST NOT leak raw userinfo or query tokens even on non-HTTPS URLs
+        let credURL = URL(string: "http://my_secret_token@evil.example.com/file.zip?sig=secret_sig")!
+        XCTAssertThrowsError(try BootstrapEngineHelpers.validateHTTPSURL(credURL, allowedHosts: ["dl.google.com"])) { error in
+            let msg = error.localizedDescription
+            XCTAssertFalse(msg.contains("my_secret_token"), msg)
+            XCTAssertFalse(msg.contains("secret_sig"), msg)
+        }
+        XCTAssertThrowsError(try AssetVerificationHelpers.validateDownloadURL(credURL, allowedHosts: ["github.com"])) { error in
+            let msg = error.localizedDescription
+            XCTAssertFalse(msg.contains("my_secret_token"), msg)
+            XCTAssertFalse(msg.contains("secret_sig"), msg)
+        }
+    }
+
+    func testR12P105AndP203AvdManagerPlanCheckOptionValidationAndCorruptLockBackup() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        // 1. cmdline-tools with sdkmanager but missing avdmanager MUST plan "install"
+        let sdkMgr = sandbox.paths.sdkManagerURL
+        try fm.createDirectory(at: sdkMgr.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: sdkMgr)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sdkMgr.path)
+
+        let coordinator = BootstrapCoordinatorActor(paths: sandbox.paths, environment: sandbox.isolatedEnvironment)
+        let plan = await coordinator.auditAndPlan(options: BootstrapOptions(includeSystemImage: false))
+        XCTAssertEqual(plan.item("cmdline-tools")?.action, BootstrapPlanItem.actionInstall)
+
+        // 2. BootstrapCoordinatorActor.validate rejects non-HTTPS mirror, credentialed mirror, bad proxy
+        var badMirror = BootstrapOptions(includeSystemImage: false)
+        badMirror.mirrorBaseURL = "http://insecure.example.com/mirror"
+        XCTAssertThrowsError(try BootstrapCoordinatorActor.validate(options: badMirror))
+
+        var credMirror = BootstrapOptions(includeSystemImage: false)
+        credMirror.mirrorBaseURL = "https://secret_tok@mirror.example.com/repo"
+        XCTAssertThrowsError(try BootstrapCoordinatorActor.validate(options: credMirror)) { err in
+            XCTAssertFalse(err.localizedDescription.contains("secret_tok"))
+        }
+
+        var badProxy = BootstrapOptions(includeSystemImage: false)
+        badProxy.proxyURL = "ftp://127.0.0.1:21"
+        XCTAssertThrowsError(try BootstrapCoordinatorActor.validate(options: badProxy))
+
+        // 3. Corrupted manifest.lock.json is backed up to manifest.lock.json.corrupt-* instead of silently wiped
+        let engine = AssetBootstrapEngine(paths: sandbox.paths)
+        try fm.createDirectory(at: engine.assetsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Data("{corrupt-json".utf8).write(to: engine.lockFileURL)
+
+        let dummyAPK = sandbox.root.appendingPathComponent("dummy.apk")
+        try Data("dummy-apk".utf8).write(to: dummyAPK)
+        do {
+            _ = try await engine.importLocalAsset(.adbkeyboard, from: dummyAPK, allowUnverifiedChecksum: true)
+            XCTFail("Expected corrupt lockfile to throw and back up")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Corrupted manifest.lock.json"))
+        }
+        let dirItems = try fm.contentsOfDirectory(atPath: engine.assetsDir.path)
+        XCTAssertTrue(dirItems.contains { $0.hasPrefix("manifest.lock.json.corrupt-") }, "Expected corrupt lockfile backup: \(dirItems)")
+
+        // 4. Symlinked assetsDir MUST be rejected fail-closed
+        let symSandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: symSandbox.root) }
+        try fm.createDirectory(at: symSandbox.paths.appSupportDir, withIntermediateDirectories: true)
+        let outsideDir = symSandbox.root.appendingPathComponent("outside", isDirectory: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: symSandbox.paths.assetsDirURL.path, withDestinationPath: outsideDir.path)
+        let symEngine = AssetBootstrapEngine(paths: symSandbox.paths)
+        do {
+            _ = try await symEngine.importLocalAsset(.adbkeyboard, from: dummyAPK, allowUnverifiedChecksum: true)
+            XCTFail("Expected symlinked assetsDir to fail closed")
+        } catch {}
+    }
+
+    func testR12P104CompositeBootstrapCancellationCoversAssetPhase() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        // Populate all 4 SDK components so SDK phase finishes immediately and composite task enters asset phase
+        let javaBin = sandbox.paths.managedJRESymlinkURL.appendingPathComponent("bin/java")
+        try createExecutableScript(at: javaBin, body: "#!/bin/sh\necho 'openjdk version \"21.0.13.1\"' >&2\nexit 0\n")
+        try createExecutableScript(at: sandbox.paths.sdkManagerURL)
+        try createExecutableScript(at: sandbox.paths.avdManagerURL)
+        try createExecutableScript(at: sandbox.paths.adbURL)
+        try createExecutableScript(at: sandbox.paths.emulatorURL)
+
+        let service = NexusDroidService(paths: sandbox.paths)
+        // Point asset proxy to unreachable local blackhole so download hangs briefly until cancelled
+        var opts = BootstrapOptions(includeSystemImage: false)
+        opts.proxyURL = "http://127.0.0.1:1"
+
+        let runTask = Task {
+            try await service.runBootstrap(options: opts, assetIDs: [.adbkeyboard])
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        await service.cancelBootstrap()
+        do {
+            _ = try await runTask.value
+            XCTFail("Expected composite bootstrap with unreachable proxy / cancel to fail or cancel")
+        } catch {
+            // CancellationError or transport failure is acceptable; critical invariant is clean exit & not stuck running
+            let stillRunning = await service.bootstrapCoordinator.isRunning
+            XCTAssertFalse(stillRunning)
+        }
+    }
+
+    private func runHostTool(_ executable: String, _ arguments: [String], workingDirectory: URL? = nil) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if let workingDirectory {
+            process.currentDirectoryURL = workingDirectory
+        }
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "\(executable) failed")
+    }
 }

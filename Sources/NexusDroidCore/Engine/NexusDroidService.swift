@@ -69,6 +69,9 @@ public final class NexusDroidService: @unchecked Sendable {
     public private(set) var startupRecoveryReport: RollbackRecoveryReport?
     public private(set) var startupRecoveryError: String?
 
+    private let compositeBootstrapLock = NSLock()
+    private var activeCompositeBootstrapTask: Task<BootstrapResult, Error>?
+
     public init(
         paths: SDKPaths = SDKLocator.detect(),
         metadataStore: MetadataStore? = nil,
@@ -118,9 +121,13 @@ public final class NexusDroidService: @unchecked Sendable {
         try metadataStore.setProtection(avdName: avdName, protected: isProtected)
     }
 
-    private func withProtectedBaselineGate<T>(_ body: () async throws -> T) async throws -> T {
+    private func withProtectedBaselineGate<T>(
+        _ body: () async throws -> T,
+        pathsOverride: SDKPaths? = nil
+    ) async throws -> T {
+        let baselinePaths = pathsOverride ?? effectivePaths()
         let baseline = ProtectedAVDGuard.captureProtectedBaseline(
-            paths: paths,
+            paths: baselinePaths,
             protectedNames: metadataStore.allProtectedAVDNames(in: paths.avdHome)
         )
         do {
@@ -209,7 +216,59 @@ public final class NexusDroidService: @unchecked Sendable {
         customAssetMirrorPrefix: String? = nil,
         onProgress: BootstrapProgressHandler? = nil
     ) async throws -> BootstrapResult {
-        try await withProtectedBaselineGate {
+        let targetPaths = effectivePaths(sdkRootOverride: options.sdkRootOverride)
+        let task: Task<BootstrapResult, Error> = try {
+            compositeBootstrapLock.lock()
+            defer { compositeBootstrapLock.unlock() }
+            guard activeCompositeBootstrapTask == nil else { throw BootstrapError.alreadyRunning }
+            let task = Task<BootstrapResult, Error> {
+                try await self.performCompositeBootstrap(
+                    options: options,
+                    assetIDs: assetIDs,
+                    customAssetMirrorPrefix: customAssetMirrorPrefix,
+                    onProgress: onProgress,
+                    targetPaths: targetPaths
+                )
+            }
+            activeCompositeBootstrapTask = task
+            return task
+        }()
+        defer {
+            compositeBootstrapLock.withLock {
+                if activeCompositeBootstrapTask == task {
+                    activeCompositeBootstrapTask = nil
+                }
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    public func cancelBootstrap() async {
+        let activeTask = compositeBootstrapLock.withLock { activeCompositeBootstrapTask }
+        activeTask?.cancel()
+        await bootstrapCoordinator.cancel()
+    }
+
+    private func performCompositeBootstrap(
+        options: BootstrapOptions,
+        assetIDs: [ManagedAssetID],
+        customAssetMirrorPrefix: String?,
+        onProgress: BootstrapProgressHandler?,
+        targetPaths: SDKPaths
+    ) async throws -> BootstrapResult {
+        try await withProtectedBaselineGate({
+            let proxyConfig: BootstrapProxyConfig? = try {
+                if let raw = options.proxyURL,
+                   !raw.trimmingCharacters(in: .whitespaces).isEmpty {
+                    return try BootstrapProxyConfig.parse(raw)
+                }
+                return BootstrapProxyConfig.detectFromEnvironmentOrSystem()
+            }()
+
             let base = try await bootstrapCoordinator.runBootstrap(options: options, onProgress: onProgress)
             guard !assetIDs.isEmpty else { return base }
 
@@ -235,7 +294,8 @@ public final class NexusDroidService: @unchecked Sendable {
                 let count = toFetch.count
                 let fetched = try await assetBootstrap.fetchAssets(
                     toFetch,
-                    customMirrorPrefix: customAssetMirrorPrefix ?? options.mirrorBaseURL
+                    customMirrorPrefix: customAssetMirrorPrefix,
+                    proxyConfig: proxyConfig
                 ) { id, fraction, received, total in
                     onProgress?(
                         BootstrapProgressEvent(
@@ -252,7 +312,8 @@ public final class NexusDroidService: @unchecked Sendable {
                 installed.append(contentsOf: fetched.map { "asset:\($0.id.rawValue)" })
             }
 
-            let report = SDKLocator.runDoctor(paths: effectivePaths(sdkRootOverride: options.sdkRootOverride))
+            let refreshedPaths = self.effectivePaths(sdkRootOverride: options.sdkRootOverride)
+            let report = SDKLocator.runDoctor(paths: refreshedPaths)
             return BootstrapResult(
                 finalPhase: base.finalPhase,
                 installedComponents: installed,
@@ -262,11 +323,7 @@ public final class NexusDroidService: @unchecked Sendable {
                 doctorReport: report,
                 errorMessage: base.errorMessage
             )
-        }
-    }
-
-    public func cancelBootstrap() async {
-        await bootstrapCoordinator.cancel()
+        }, pathsOverride: targetPaths)
     }
 
     public func listManagedAssets() async -> [ManagedAssetStatus] {
@@ -280,20 +337,34 @@ public final class NexusDroidService: @unchecked Sendable {
     public func fetchManagedAsset(
         _ id: ManagedAssetID,
         customMirrorPrefix: String? = nil,
+        proxyConfig: BootstrapProxyConfig? = nil,
         onProgress: (@Sendable (Double, Int64, Int64) -> Void)? = nil
     ) async throws -> ManagedAssetStatus {
-        try await withProtectedBaselineGate {
-            try await assetBootstrap.fetchAsset(id, customMirrorPrefix: customMirrorPrefix, onProgress: onProgress)
+        let resolvedProxy = proxyConfig ?? BootstrapProxyConfig.detectFromEnvironmentOrSystem()
+        return try await withProtectedBaselineGate {
+            try await assetBootstrap.fetchAsset(
+                id,
+                customMirrorPrefix: customMirrorPrefix,
+                proxyConfig: resolvedProxy,
+                onProgress: onProgress
+            )
         }
     }
 
     public func fetchManagedAssets(
         _ ids: [ManagedAssetID],
         customMirrorPrefix: String? = nil,
+        proxyConfig: BootstrapProxyConfig? = nil,
         onProgress: (@Sendable (ManagedAssetID, Double, Int64, Int64) -> Void)? = nil
     ) async throws -> [ManagedAssetStatus] {
-        try await withProtectedBaselineGate {
-            try await assetBootstrap.fetchAssets(ids, customMirrorPrefix: customMirrorPrefix, onProgress: onProgress)
+        let resolvedProxy = proxyConfig ?? BootstrapProxyConfig.detectFromEnvironmentOrSystem()
+        return try await withProtectedBaselineGate {
+            try await assetBootstrap.fetchAssets(
+                ids,
+                customMirrorPrefix: customMirrorPrefix,
+                proxyConfig: resolvedProxy,
+                onProgress: onProgress
+            )
         }
     }
 

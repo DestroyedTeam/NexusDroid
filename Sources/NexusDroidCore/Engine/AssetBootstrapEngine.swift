@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 // MARK: - Managed Asset Models & Built-In SHA-256 Allowlist
@@ -163,6 +164,7 @@ public struct AssetLockEntry: Codable, Equatable, Sendable {
     public let sizeBytes: Int64
     public let verifiedAtISO8601: String
     public let unverifiedLocalImport: Bool
+    public let extractedFileSHA256s: [String: String]?
 
     public init(
         id: ManagedAssetID,
@@ -171,7 +173,8 @@ public struct AssetLockEntry: Codable, Equatable, Sendable {
         sha256: String,
         sizeBytes: Int64,
         verifiedAtISO8601: String,
-        unverifiedLocalImport: Bool = false
+        unverifiedLocalImport: Bool = false,
+        extractedFileSHA256s: [String: String]? = nil
     ) {
         self.id = id
         self.version = version
@@ -180,6 +183,7 @@ public struct AssetLockEntry: Codable, Equatable, Sendable {
         self.sizeBytes = sizeBytes
         self.verifiedAtISO8601 = verifiedAtISO8601
         self.unverifiedLocalImport = unverifiedLocalImport
+        self.extractedFileSHA256s = extractedFileSHA256s
     }
 }
 
@@ -206,6 +210,7 @@ public struct ManagedAssetStatus: Codable, Equatable, Sendable, Identifiable {
     public let expectedSizeBytes: Int64
     public let licenseName: String
     public let verifiedAtISO8601: String?
+    public let unverifiedLocalImport: Bool
 
     public init(
         id: ManagedAssetID,
@@ -219,7 +224,8 @@ public struct ManagedAssetStatus: Codable, Equatable, Sendable, Identifiable {
         expectedSHA256: String,
         expectedSizeBytes: Int64,
         licenseName: String,
-        verifiedAtISO8601: String?
+        verifiedAtISO8601: String?,
+        unverifiedLocalImport: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -233,6 +239,7 @@ public struct ManagedAssetStatus: Codable, Equatable, Sendable, Identifiable {
         self.expectedSizeBytes = expectedSizeBytes
         self.licenseName = licenseName
         self.verifiedAtISO8601 = verifiedAtISO8601
+        self.unverifiedLocalImport = unverifiedLocalImport
     }
 }
 
@@ -269,28 +276,30 @@ public enum AssetVerificationHelpers {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Validates that `url` strictly uses `https`, carries no embedded user/password credentials,
+    /// Validates that `url` carries no embedded user/password credentials, strictly uses `https`,
     /// and belongs to `allowedHosts` unless `allowAnyHTTPSMirror` is explicitly enabled.
     public static func validateDownloadURL(
         _ url: URL,
         allowedHosts: Set<String>?,
         allowAnyHTTPSMirror: Bool = false
     ) throws {
+        let safeDisplay = SecretRedactor.sanitizeURLForDisplay(url)
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            throw NexusDroidError.verificationFailed("Malformed download URL '\(url.absoluteString)'.")
+            throw NexusDroidError.verificationFailed("Malformed download URL '\(safeDisplay)'.")
+        }
+        // R12-P1-03: Check userinfo BEFORE scheme and never interpolate raw URLs containing credentials/queries.
+        if components.user != nil || components.password != nil {
+            throw NexusDroidError.verificationFailed(
+                "Download URL '\(safeDisplay)' must not embed userinfo credentials."
+            )
         }
         guard let scheme = components.scheme?.lowercased(), scheme == "https" else {
             throw NexusDroidError.verificationFailed(
-                "Insecure or unsupported scheme in '\(url.absoluteString)'; HTTPS is strictly required."
-            )
-        }
-        if components.user != nil || components.password != nil {
-            throw NexusDroidError.verificationFailed(
-                "Download URL '\(url.absoluteString)' must not embed userinfo credentials."
+                "Insecure or unsupported scheme in '\(safeDisplay)'; HTTPS is strictly required."
             )
         }
         guard let host = components.host?.lowercased(), !host.isEmpty else {
-            throw NexusDroidError.verificationFailed("Download URL '\(url.absoluteString)' is missing a host.")
+            throw NexusDroidError.verificationFailed("Download URL '\(safeDisplay)' is missing a host.")
         }
 
         if !allowAnyHTTPSMirror {
@@ -344,23 +353,36 @@ public enum AssetVerificationHelpers {
         }
     }
 
-    /// Lists archive entries via `/usr/bin/tar -tzf`, validates every entry against traversal attacks,
-    /// extracts via `/usr/bin/tar -xzf`, verifies symlink containment inside `destinationDir`,
-    /// and returns the single top-level directory if the archive has a single root folder (e.g. `rootAVD-<commit>/`).
+    /// Lists archive entries via `/usr/bin/tar -tzf` and `/usr/bin/tar -tvzf`, validates every entry against
+    /// traversal attacks and forbidden file types (symlinks/hardlinks/devices/FIFOs), extracts with
+    /// `--no-same-owner --no-same-permissions`, verifies iterative `lstat` symlink containment inside
+    /// `destinationDir`, and returns the single top-level directory if present.
     public static func extractTarGzSafely(archiveURL: URL, destinationDir: URL) throws -> URL {
         let fm = FileManager.default
         guard fm.fileExists(atPath: archiveURL.path) else {
             throw NexusDroidError.assetMissing(archiveURL.path)
         }
-        if !fm.fileExists(atPath: destinationDir.path) {
-            try fm.createDirectory(
-                at: destinationDir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
+        // Inspect verbose listing first to hard-reject symlinks, hardlinks, devices, and FIFOs before creating destinationDir (R12-P1-01).
+        let verboseList = try runTarProcess(arguments: ["-tvzf", archiveURL.path], timeoutSeconds: 60)
+        guard verboseList.exitCode == 0 else {
+            throw NexusDroidError.commandFailed(
+                command: "/usr/bin/tar -tvzf \(archiveURL.lastPathComponent)",
+                exitCode: verboseList.exitCode,
+                stderr: SecretRedactor.redact(verboseList.stderr)
             )
         }
+        for rawLine in verboseList.stdout.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            guard let modeChar = line.first else { continue }
+            guard modeChar == "-" || modeChar == "d" else {
+                throw NexusDroidError.pathTraversal(
+                    "Refusing tarball containing forbidden entry type '\(modeChar)' in '\(archiveURL.lastPathComponent)'."
+                )
+            }
+        }
 
-        let listResult = try runTarProcess(arguments: ["-tzf", archiveURL.path])
+        let listResult = try runTarProcess(arguments: ["-tzf", archiveURL.path], timeoutSeconds: 60)
         guard listResult.exitCode == 0 else {
             throw NexusDroidError.commandFailed(
                 command: "/usr/bin/tar -tzf \(archiveURL.lastPathComponent)",
@@ -383,7 +405,18 @@ public enum AssetVerificationHelpers {
 
         try validateTarballEntries(entries)
 
-        let extractResult = try runTarProcess(arguments: ["-xzf", archiveURL.path, "-C", destinationDir.path])
+        if !fm.fileExists(atPath: destinationDir.path) {
+            try fm.createDirectory(
+                at: destinationDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+
+        let extractResult = try runTarProcess(
+            arguments: ["--no-same-owner", "--no-same-permissions", "-xzf", archiveURL.path, "-C", destinationDir.path],
+            timeoutSeconds: 120
+        )
         guard extractResult.exitCode == 0 else {
             try? fm.removeItem(at: destinationDir)
             throw NexusDroidError.commandFailed(
@@ -415,22 +448,163 @@ public enum AssetVerificationHelpers {
         return destinationDir
     }
 
-    // MARK: Private Tar Helpers
-
-    private static func verifyExtractedTreeContainment(in rootDir: URL) throws {
-        guard let enumerator = FileManager.default.enumerator(
-            at: rootDir,
-            includingPropertiesForKeys: [.isSymbolicLinkKey],
-            options: []
-        ) else {
-            return
+    private static func realPOSIXPath(_ url: URL) -> String {
+        if let ptr = realpath(url.path, nil) {
+            defer { free(ptr) }
+            return String(cString: ptr)
         }
-        for case let itemURL as URL in enumerator {
-            _ = try ProtectedAVDGuard.verifyContainment(childURL: itemURL, within: rootDir)
+        return url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Recursively verifies that every item and every symlink hop (including multi-hop relative and dangling symlinks)
+    /// stays strictly contained inside canonical `rootDir` (R12-P1-01).
+    public static func verifyExtractedTreeContainment(in rootDir: URL) throws {
+        let fm = FileManager.default
+        let canonicalRoot = realPOSIXPath(rootDir)
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
+
+        func isContained(_ candidatePath: String) -> Bool {
+            candidatePath == canonicalRoot || candidatePath.hasPrefix(rootPrefix)
+        }
+
+        func verifyPathOrSymlink(_ itemPath: String) throws {
+            var currentPath = itemPath
+            var visited: Set<String> = []
+            for _ in 0..<40 {
+                var st = stat()
+                let rc = lstat(currentPath, &st)
+                if rc != 0 {
+                    // Dangling target: normalize lexically and ensure it still stays inside canonicalRoot.
+                    let normalized = URL(fileURLWithPath: currentPath).standardizedFileURL.path
+                    guard isContained(normalized) else {
+                        throw NexusDroidError.pathTraversal("Dangling symlink target escapes extraction root: '\(itemPath)'.")
+                    }
+                    return
+                }
+                let fileType = st.st_mode & S_IFMT
+                if fileType == S_IFLNK {
+                    guard visited.insert(currentPath).inserted else {
+                        throw NexusDroidError.pathTraversal("Symlink cycle detected inside extracted tree at '\(currentPath)'.")
+                    }
+                    let linkTarget = try fm.destinationOfSymbolicLink(atPath: currentPath)
+                    let nextPath: String
+                    if linkTarget.hasPrefix("/") {
+                        nextPath = URL(fileURLWithPath: linkTarget).standardizedFileURL.path
+                    } else {
+                        let parent = URL(fileURLWithPath: currentPath).deletingLastPathComponent()
+                        nextPath = parent.appendingPathComponent(linkTarget).standardizedFileURL.path
+                    }
+                    guard isContained(nextPath) else {
+                        throw NexusDroidError.pathTraversal("Symlink '\(itemPath)' escapes extraction root via '\(linkTarget)'.")
+                    }
+                    currentPath = nextPath
+                    continue
+                }
+                let resolved = realPOSIXPath(URL(fileURLWithPath: currentPath))
+                guard isContained(resolved) else {
+                    throw NexusDroidError.pathTraversal("Extracted item '\(itemPath)' resolves outside extraction root.")
+                }
+                return
+            }
+            throw NexusDroidError.pathTraversal("Symlink chain exceeded maximum hop depth at '\(itemPath)'.")
+        }
+
+        var stack: [URL] = [URL(fileURLWithPath: canonicalRoot, isDirectory: true)]
+        while let dir = stack.popLast() {
+            let children = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])
+            for child in children {
+                let childPath = child.path
+                var st = stat()
+                guard lstat(childPath, &st) == 0 else {
+                    throw NexusDroidError.pathTraversal("Unable to lstat extracted path '\(childPath)'.")
+                }
+                let fileType = st.st_mode & S_IFMT
+                if fileType == S_IFLNK {
+                    try verifyPathOrSymlink(childPath)
+                } else if fileType == S_IFDIR {
+                    try verifyPathOrSymlink(childPath)
+                    stack.append(child)
+                } else if fileType == S_IFREG {
+                    try verifyPathOrSymlink(childPath)
+                } else {
+                    throw NexusDroidError.pathTraversal("Extracted archive contains forbidden special file at '\(childPath)'.")
+                }
+            }
         }
     }
 
-    private static func runTarProcess(arguments: [String]) throws -> (exitCode: Int32, stdout: String, stderr: String) {
+    /// Computes a deterministic map of relative file paths → lowercase SHA-256 for every regular file in `rootDir` (R12-P0-01).
+    /// Rejects any symlink or special file inside `rootDir`.
+    public static func computeDirectoryFileSHA256Manifest(
+        in rootDir: URL,
+        excludingRelativePaths: Set<String> = []
+    ) throws -> [String: String] {
+        try verifyExtractedTreeContainment(in: rootDir)
+        let fm = FileManager.default
+        let canonicalRoot = realPOSIXPath(rootDir)
+        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : (canonicalRoot + "/")
+
+        var manifest: [String: String] = [:]
+        var stack: [URL] = [URL(fileURLWithPath: canonicalRoot, isDirectory: true)]
+        while let dir = stack.popLast() {
+            let children = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])
+            for child in children {
+                let childPath = child.path
+                var st = stat()
+                guard lstat(childPath, &st) == 0 else {
+                    throw NexusDroidError.verificationFailed("Unable to inspect '\(childPath)' for integrity manifest.")
+                }
+                let fileType = st.st_mode & S_IFMT
+                if fileType == S_IFLNK {
+                    throw NexusDroidError.pathTraversal("Refusing symbolic link inside verified asset directory: '\(childPath)'.")
+                }
+                guard childPath.hasPrefix(rootPrefix) else {
+                    throw NexusDroidError.pathTraversal("File '\(childPath)' escaped verified asset directory.")
+                }
+                let relPath = String(childPath.dropFirst(rootPrefix.count))
+                if fileType == S_IFDIR {
+                    stack.append(child)
+                } else if fileType == S_IFREG {
+                    if excludingRelativePaths.contains(relPath) {
+                        continue
+                    }
+                    manifest[relPath] = try sha256Hex(of: child)
+                } else {
+                    throw NexusDroidError.verificationFailed("Unsupported file type inside verified asset directory: '\(relPath)'.")
+                }
+            }
+        }
+        return manifest
+    }
+
+    /// Live-hashes `rootDir` and confirms exact 1:1 file-set and SHA-256 equality with `expected` (R12-P0-01).
+    public static func verifyDirectoryFileSHA256Manifest(
+        in rootDir: URL,
+        expected: [String: String],
+        excludingRelativePaths: Set<String> = []
+    ) -> Bool {
+        guard !expected.isEmpty else { return false }
+        guard let actual = try? computeDirectoryFileSHA256Manifest(
+            in: rootDir,
+            excludingRelativePaths: excludingRelativePaths
+        ) else {
+            return false
+        }
+        guard actual.count == expected.count else { return false }
+        for (relPath, expectedDigest) in expected {
+            guard actual[relPath]?.lowercased() == expectedDigest.lowercased() else {
+                return false
+            }
+        }
+        return true
+    }
+
+    // MARK: Private Tar Helpers
+
+    private static func runTarProcess(
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 120
+    ) throws -> (exitCode: Int32, stdout: String, stderr: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         process.arguments = arguments
@@ -444,6 +618,7 @@ public enum AssetVerificationHelpers {
         final class PipeBuffer: @unchecked Sendable {
             private let lock = NSLock()
             private var data = Data()
+            private var timedOutFlag = false
             func set(_ value: Data) {
                 lock.lock()
                 data = value
@@ -453,6 +628,16 @@ public enum AssetVerificationHelpers {
                 lock.lock()
                 defer { lock.unlock() }
                 return data
+            }
+            func markTimedOut() {
+                lock.lock()
+                timedOutFlag = true
+                lock.unlock()
+            }
+            var timedOut: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return timedOutFlag
             }
         }
 
@@ -485,8 +670,30 @@ public enum AssetVerificationHelpers {
             )
         }
 
+        let timeoutWork = DispatchWorkItem { [weak process] in
+            guard let process, process.isRunning else { return }
+            outBuf.markTimedOut()
+            process.terminate()
+            let pid = process.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+                if process.isRunning, pid > 0 {
+                    _ = kill(pid, SIGKILL)
+                }
+            }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWork)
+
         process.waitUntilExit()
+        timeoutWork.cancel()
         group.wait()
+
+        if outBuf.timedOut {
+            throw NexusDroidError.commandFailed(
+                command: "/usr/bin/tar \(arguments.joined(separator: " "))",
+                exitCode: -1,
+                stderr: "tar operation timed out after \(Int(timeoutSeconds))s."
+            )
+        }
 
         return (
             exitCode: process.terminationStatus,
@@ -503,6 +710,7 @@ public actor AssetBootstrapEngine {
     public nonisolated let assetsDir: URL
     public nonisolated let lockFileURL: URL
     private let sessionConfiguration: URLSessionConfiguration
+    private var generationByAsset: [ManagedAssetID: UInt64] = [:]
 
     public init(paths: SDKPaths) {
         self.init(paths: paths, sessionConfiguration: .ephemeral)
@@ -515,23 +723,139 @@ public actor AssetBootstrapEngine {
         self.sessionConfiguration = sessionConfiguration
     }
 
+    /// Synchronously verifies an asset on disk before executing host scripts (`rootAVD.sh`) or installing APKs (`cmfa.apk`) (R12-P0-01).
+    /// Fails closed on missing, tampered, or `unverifiedLocalImport` assets unless `allowUnverified == true` is explicitly passed.
+    public static func verifyAssetBeforeExecution(
+        _ id: ManagedAssetID,
+        paths: SDKPaths,
+        allowUnverified: Bool = false
+    ) throws -> URL {
+        let fm = FileManager.default
+        let spec = BuiltInAssetCatalog.spec(for: id)
+        let assetsDir = paths.appSupportDir.appendingPathComponent("assets", isDirectory: true)
+        let lockFileURL = assetsDir.appendingPathComponent("manifest.lock.json")
+
+        if fm.fileExists(atPath: assetsDir.path) {
+            try assertPathNotSymlink(assetsDir)
+        }
+        if fm.fileExists(atPath: lockFileURL.path) {
+            try assertPathNotSymlink(lockFileURL)
+        }
+
+        let managedURL = assetsDir.appendingPathComponent(spec.relativeInstallPath, isDirectory: spec.isTarGzArchive)
+        var isManagedDir: ObjCBool = false
+        let managedExists = fm.fileExists(atPath: managedURL.path, isDirectory: &isManagedDir)
+            && (isManagedDir.boolValue == spec.isTarGzArchive)
+
+        if managedExists {
+            try assertPathNotSymlink(managedURL)
+            if allowUnverified {
+                if spec.isTarGzArchive {
+                    try AssetVerificationHelpers.verifyExtractedTreeContainment(in: managedURL)
+                }
+                return managedURL
+            }
+
+            let lockResult = readManifestLockForVerification(lockFileURL: lockFileURL)
+            guard !lockResult.corrupted else {
+                throw NexusDroidError.verificationFailed(
+                    "Asset lockfile '\(lockFileURL.path)' is corrupted; refusing to execute '\(id.rawValue)'. Re-run 'nexus-droid assets fetch \(id.rawValue)'."
+                )
+            }
+            let entry = lockResult.manifest.entries[id.rawValue]
+            if entry?.unverifiedLocalImport == true {
+                throw NexusDroidError.verificationFailed(
+                    "Refusing to execute unverified local import '\(id.rawValue)'. Re-install verified copy via 'nexus-droid assets fetch \(id.rawValue)' or explicitly authorize unverified execution."
+                )
+            }
+
+            if spec.isTarGzArchive {
+                guard let entry,
+                      entry.sha256.lowercased() == spec.expectedSHA256.lowercased(),
+                      let expectedFiles = entry.extractedFileSHA256s,
+                      !expectedFiles.isEmpty else {
+                    throw NexusDroidError.verificationFailed(
+                        "Managed asset '\(id.rawValue)' lacks a valid file-integrity manifest; refusing to execute. Re-run 'nexus-droid assets fetch \(id.rawValue)'."
+                    )
+                }
+                let excluded: Set<String> = (id == .rootAVD) ? ["Magisk.zip"] : []
+                guard AssetVerificationHelpers.verifyDirectoryFileSHA256Manifest(
+                    in: managedURL,
+                    expected: expectedFiles,
+                    excludingRelativePaths: excluded
+                ) else {
+                    throw NexusDroidError.verificationFailed(
+                        "On-disk integrity check FAILED for '\(id.rawValue)' at '\(managedURL.path)' (modified, missing, or unexpected file detected). Refusing to execute."
+                    )
+                }
+                if id == .rootAVD {
+                    let magiskZip = managedURL.appendingPathComponent("Magisk.zip")
+                    if fm.fileExists(atPath: magiskZip.path) {
+                        try assertPathNotSymlink(magiskZip)
+                        let magiskExpected = BuiltInAssetCatalog.spec(for: .magisk).expectedSHA256
+                        let actualMagisk = try AssetVerificationHelpers.sha256Hex(of: magiskZip)
+                        guard actualMagisk == magiskExpected else {
+                            throw NexusDroidError.verificationFailed(
+                                "On-disk integrity check FAILED for 'rootAVD/Magisk.zip': expected \(magiskExpected), got \(actualMagisk). Refusing to execute."
+                            )
+                        }
+                    }
+                }
+                return managedURL
+            } else {
+                let actualSHA = try AssetVerificationHelpers.sha256Hex(of: managedURL)
+                guard actualSHA.lowercased() == spec.expectedSHA256.lowercased() else {
+                    throw NexusDroidError.verificationFailed(
+                        "On-disk SHA-256 mismatch for '\(id.rawValue)': expected \(spec.expectedSHA256), got \(actualSHA). Refusing to use tampered asset."
+                    )
+                }
+                return managedURL
+            }
+        }
+
+        // Check read-only legacy staging fallback
+        if let fallbackURL = resolveStagingFallbackURL(for: id, stagingAssetsDir: paths.stagingAssetsDir) {
+            if allowUnverified {
+                if spec.isTarGzArchive {
+                    try AssetVerificationHelpers.verifyExtractedTreeContainment(in: fallbackURL)
+                }
+                return fallbackURL
+            }
+            if spec.isTarGzArchive {
+                throw NexusDroidError.verificationFailed(
+                    "Legacy staging directory '\(fallbackURL.path)' for '\(id.rawValue)' has no verified SHA-256 manifest. Run 'nexus-droid assets fetch \(id.rawValue)' to install a verified managed copy."
+                )
+            }
+            let actualSHA = try AssetVerificationHelpers.sha256Hex(of: fallbackURL)
+            guard actualSHA.lowercased() == spec.expectedSHA256.lowercased() else {
+                throw NexusDroidError.verificationFailed(
+                    "Legacy staging asset '\(id.rawValue)' failed SHA-256 verification (expected \(spec.expectedSHA256), got \(actualSHA)). Run 'nexus-droid assets fetch \(id.rawValue)'."
+                )
+            }
+            return fallbackURL
+        }
+
+        throw NexusDroidError.assetMissing(managedURL.path)
+    }
+
     public func listStatuses() -> [ManagedAssetStatus] {
-        let manifest = loadManifestLock()
+        let lockResult = loadManifestLockInspectingCorruption()
         return BuiltInAssetCatalog.all.map { spec in
-            evaluateStatus(for: spec, manifest: manifest)
+            evaluateStatus(for: spec, manifest: lockResult.manifest, lockCorrupted: lockResult.corrupted)
         }
     }
 
     public func verifyAll() -> [ManagedAssetStatus] {
-        let manifest = loadManifestLock()
+        let lockResult = loadManifestLockInspectingCorruption()
         return BuiltInAssetCatalog.all.map { spec in
-            evaluateStatus(for: spec, manifest: manifest)
+            evaluateStatus(for: spec, manifest: lockResult.manifest, lockCorrupted: lockResult.corrupted)
         }
     }
 
     public func fetchAsset(
         _ id: ManagedAssetID,
         customMirrorPrefix: String? = nil,
+        proxyConfig: BootstrapProxyConfig? = nil,
         onProgress: (@Sendable (Double, Int64, Int64) -> Void)? = nil
     ) async throws -> ManagedAssetStatus {
         try Task.checkCancellation()
@@ -539,6 +863,7 @@ public actor AssetBootstrapEngine {
         let fm = FileManager.default
 
         try ensureManagedDirectories()
+        let startGeneration = generationByAsset[id, default: 0]
         let tempDir = try createPrivateTempDir()
         defer { try? fm.removeItem(at: tempDir) }
 
@@ -557,13 +882,14 @@ public actor AssetBootstrapEngine {
                     from: candidate.url,
                     allowedHosts: allowedHosts,
                     allowAnyHTTPSMirror: candidate.allowAnyHTTPSMirror,
+                    proxyConfig: proxyConfig,
                     to: partURL,
                     expectedSizeBytes: spec.expectedSizeBytes,
                     assetID: spec.id,
                     onProgress: onProgress
                 )
                 downloadedURL = partURL
-                winningSourceURL = candidate.url.absoluteString
+                winningSourceURL = SecretRedactor.sanitizeURLForDisplay(candidate.url)
                 break
             } catch is CancellationError {
                 try? fm.removeItem(at: partURL)
@@ -590,10 +916,18 @@ public actor AssetBootstrapEngine {
         }
 
         try Task.checkCancellation()
+        guard generationByAsset[id, default: 0] == startGeneration else {
+            throw CancellationError()
+        }
+
         let verifiedSHA256 = try AssetVerificationHelpers.verifySHA256(
             of: finalDownloadURL,
             expectedHex: spec.expectedSHA256
         )
+
+        guard generationByAsset[id, default: 0] == startGeneration else {
+            throw CancellationError()
+        }
 
         return try installVerifiedOrImportedAsset(
             spec: spec,
@@ -608,6 +942,7 @@ public actor AssetBootstrapEngine {
     public func fetchAssets(
         _ ids: [ManagedAssetID],
         customMirrorPrefix: String? = nil,
+        proxyConfig: BootstrapProxyConfig? = nil,
         onProgress: (@Sendable (ManagedAssetID, Double, Int64, Int64) -> Void)? = nil
     ) async throws -> [ManagedAssetStatus] {
         var results: [ManagedAssetStatus] = []
@@ -625,6 +960,7 @@ public actor AssetBootstrapEngine {
             let status = try await fetchAsset(
                 id,
                 customMirrorPrefix: customMirrorPrefix,
+                proxyConfig: proxyConfig,
                 onProgress: perAssetProgress
             )
             results.append(status)
@@ -644,7 +980,16 @@ public actor AssetBootstrapEngine {
         }
 
         let spec = BuiltInAssetCatalog.spec(for: id)
-        let actualSHA256 = try AssetVerificationHelpers.sha256Hex(of: sourceURL)
+        try ensureManagedDirectories()
+        let tempDir = try createPrivateTempDir()
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // R12-P1-01: Copy external sourceURL into private 0700 tempDir FIRST to eliminate TOCTOU races.
+        let stagedInput = tempDir.appendingPathComponent("import-input-\(UUID().uuidString)")
+        try fm.copyItem(at: sourceURL, to: stagedInput)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stagedInput.path)
+
+        let actualSHA256 = try AssetVerificationHelpers.sha256Hex(of: stagedInput)
         let matchesExpected = (actualSHA256 == spec.expectedSHA256.lowercased())
 
         if !matchesExpected && !allowUnverifiedChecksum {
@@ -655,25 +1000,23 @@ public actor AssetBootstrapEngine {
             )
         }
 
-        try ensureManagedDirectories()
-        let tempDir = try createPrivateTempDir()
-        defer { try? fm.removeItem(at: tempDir) }
-
         return try installVerifiedOrImportedAsset(
             spec: spec,
-            sourceFileURL: sourceURL,
+            sourceFileURL: stagedInput,
             sha256: actualSHA256,
-            sourceURLString: sourceURL.standardizedFileURL.absoluteString,
+            sourceURLString: SecretRedactor.sanitizeURLForDisplay(sourceURL.standardizedFileURL),
             unverifiedLocalImport: !matchesExpected,
             tempDir: tempDir
         )
     }
 
     public func removeAsset(_ id: ManagedAssetID) throws {
+        generationByAsset[id, default: 0] &+= 1
         let fm = FileManager.default
         let spec = BuiltInAssetCatalog.spec(for: id)
 
         if fm.fileExists(atPath: assetsDir.path) {
+            try Self.assertPathNotSymlink(assetsDir)
             let safeTarget = try verifiedNonSymlinkAssetURL(
                 relativePath: spec.relativeInstallPath,
                 isDirectory: spec.isTarGzArchive
@@ -681,10 +1024,19 @@ public actor AssetBootstrapEngine {
             if fm.fileExists(atPath: safeTarget.path) {
                 try fm.removeItem(at: safeTarget)
             }
+            // R12-P0-01: Removing magisk.apk must also clean synced assets/rootAVD/Magisk.zip.
+            if id == .magisk {
+                let syncedMagiskZip = assetsDir.appendingPathComponent("rootAVD/Magisk.zip")
+                if fm.fileExists(atPath: syncedMagiskZip.path) {
+                    try? Self.assertPathNotSymlink(syncedMagiskZip)
+                    try? fm.removeItem(at: syncedMagiskZip)
+                }
+            }
         }
 
         if fm.fileExists(atPath: lockFileURL.path) {
-            var manifest = loadManifestLock()
+            try Self.assertPathNotSymlink(lockFileURL)
+            var manifest = try loadManifestLockForWrite()
             if manifest.entries.removeValue(forKey: id.rawValue) != nil {
                 try saveManifestLock(manifest)
             }
@@ -698,7 +1050,11 @@ public actor AssetBootstrapEngine {
         let allowAnyHTTPSMirror: Bool
     }
 
-    private func evaluateStatus(for spec: BuiltInAssetSpec, manifest: AssetManifestLock) -> ManagedAssetStatus {
+    private func evaluateStatus(
+        for spec: BuiltInAssetSpec,
+        manifest: AssetManifestLock,
+        lockCorrupted: Bool = false
+    ) -> ManagedAssetStatus {
         let fm = FileManager.default
         let lockEntry = manifest.entries[spec.id.rawValue]
         let managedURL = assetsDir.appendingPathComponent(spec.relativeInstallPath)
@@ -711,8 +1067,34 @@ public actor AssetBootstrapEngine {
                 }
                 if allRequiredPresent {
                     let lockSHA = lockEntry?.sha256.lowercased()
-                    let isChecksumValid = (lockSHA == spec.expectedSHA256.lowercased())
-                        && !(lockEntry?.unverifiedLocalImport ?? true)
+                    let isUnverified = lockEntry?.unverifiedLocalImport ?? true
+                    let excluded: Set<String> = (spec.id == .rootAVD) ? ["Magisk.zip"] : []
+                    let treeIntegrityOK: Bool
+                    if !lockCorrupted,
+                       let expectedFiles = lockEntry?.extractedFileSHA256s,
+                       !expectedFiles.isEmpty {
+                        treeIntegrityOK = AssetVerificationHelpers.verifyDirectoryFileSHA256Manifest(
+                            in: managedURL,
+                            expected: expectedFiles,
+                            excludingRelativePaths: excluded
+                        )
+                    } else {
+                        treeIntegrityOK = false
+                    }
+                    var magiskZipOK = true
+                    if spec.id == .rootAVD {
+                        let magiskZip = managedURL.appendingPathComponent("Magisk.zip")
+                        if fm.fileExists(atPath: magiskZip.path) {
+                            let expectedMagisk = BuiltInAssetCatalog.spec(for: .magisk).expectedSHA256
+                            let actualMagisk = try? AssetVerificationHelpers.sha256Hex(of: magiskZip)
+                            magiskZipOK = (actualMagisk?.lowercased() == expectedMagisk.lowercased())
+                        }
+                    }
+                    let isChecksumValid = !lockCorrupted
+                        && (lockSHA == spec.expectedSHA256.lowercased())
+                        && !isUnverified
+                        && treeIntegrityOK
+                        && magiskZipOK
                     return ManagedAssetStatus(
                         id: spec.id,
                         displayName: spec.displayName,
@@ -720,12 +1102,13 @@ public actor AssetBootstrapEngine {
                         installed: true,
                         source: "managed",
                         localPath: managedURL.path,
-                        verifiedSHA256: lockSHA,
+                        verifiedSHA256: treeIntegrityOK ? lockSHA : nil,
                         checksumValid: isChecksumValid,
                         expectedSHA256: spec.expectedSHA256,
                         expectedSizeBytes: spec.expectedSizeBytes,
                         licenseName: spec.licenseName,
-                        verifiedAtISO8601: lockEntry?.verifiedAtISO8601
+                        verifiedAtISO8601: lockEntry?.verifiedAtISO8601,
+                        unverifiedLocalImport: isUnverified
                     )
                 }
             }
@@ -733,7 +1116,10 @@ public actor AssetBootstrapEngine {
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: managedURL.path, isDirectory: &isDir), !isDir.boolValue {
                 let actualSHA = try? AssetVerificationHelpers.sha256Hex(of: managedURL)
-                let isChecksumValid = (actualSHA?.lowercased() == spec.expectedSHA256.lowercased())
+                let isUnverified = lockEntry?.unverifiedLocalImport ?? false
+                let isChecksumValid = !lockCorrupted
+                    && !isUnverified
+                    && (actualSHA?.lowercased() == spec.expectedSHA256.lowercased())
                 return ManagedAssetStatus(
                     id: spec.id,
                     displayName: spec.displayName,
@@ -746,12 +1132,13 @@ public actor AssetBootstrapEngine {
                     expectedSHA256: spec.expectedSHA256,
                     expectedSizeBytes: spec.expectedSizeBytes,
                     licenseName: spec.licenseName,
-                    verifiedAtISO8601: lockEntry?.verifiedAtISO8601
+                    verifiedAtISO8601: lockEntry?.verifiedAtISO8601,
+                    unverifiedLocalImport: isUnverified
                 )
             }
         }
 
-        if let fallbackURL = resolveReadOnlyStagingFallbackURL(for: spec.id) {
+        if let fallbackURL = Self.resolveStagingFallbackURL(for: spec.id, stagingAssetsDir: paths.stagingAssetsDir) {
             let fallbackSHA: String?
             let fallbackValid: Bool
             if spec.isTarGzArchive {
@@ -773,7 +1160,8 @@ public actor AssetBootstrapEngine {
                 expectedSHA256: spec.expectedSHA256,
                 expectedSizeBytes: spec.expectedSizeBytes,
                 licenseName: spec.licenseName,
-                verifiedAtISO8601: nil
+                verifiedAtISO8601: nil,
+                unverifiedLocalImport: false
             )
         }
 
@@ -789,29 +1177,30 @@ public actor AssetBootstrapEngine {
             expectedSHA256: spec.expectedSHA256,
             expectedSizeBytes: spec.expectedSizeBytes,
             licenseName: spec.licenseName,
-            verifiedAtISO8601: nil
+            verifiedAtISO8601: nil,
+            unverifiedLocalImport: false
         )
     }
 
-    /// Strictly read-only fallback probe into `paths.stagingAssetsDir` (never mutates staging).
-    private func resolveReadOnlyStagingFallbackURL(for id: ManagedAssetID) -> URL? {
+    /// Strictly read-only fallback probe into `stagingAssetsDir` (never mutates staging).
+    private static func resolveStagingFallbackURL(for id: ManagedAssetID, stagingAssetsDir: URL) -> URL? {
         let fm = FileManager.default
         switch id {
         case .magisk:
-            let url = paths.stagingAssetsDir.appendingPathComponent("magisk.apk")
+            let url = stagingAssetsDir.appendingPathComponent("magisk.apk")
             var isDir: ObjCBool = false
             return (fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue) ? url : nil
         case .rootAVD:
-            let dir = paths.stagingAssetsDir.appendingPathComponent("rootAVD", isDirectory: true)
+            let dir = stagingAssetsDir.appendingPathComponent("rootAVD", isDirectory: true)
             let script = dir.appendingPathComponent("rootAVD.sh")
             return fm.fileExists(atPath: script.path) ? dir : nil
         case .cmfa:
-            let url = paths.stagingAssetsDir.appendingPathComponent("cmfa.apk")
+            let url = stagingAssetsDir.appendingPathComponent("cmfa.apk")
             var isDir: ObjCBool = false
             return (fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue) ? url : nil
         case .adbkeyboard:
             for candidateName in ["ADBKeyboard.apk", "adbkeyboard.apk"] {
-                let url = paths.stagingAssetsDir.appendingPathComponent(candidateName)
+                let url = stagingAssetsDir.appendingPathComponent(candidateName)
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
                     return url
@@ -821,11 +1210,20 @@ public actor AssetBootstrapEngine {
         }
     }
 
+    private static func assertPathNotSymlink(_ url: URL) throws {
+        var st = stat()
+        if lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            throw NexusDroidError.pathTraversal("Refusing symbolic link at '\(url.path)'.")
+        }
+    }
+
     private func ensureManagedDirectories() throws {
         let fm = FileManager.default
         let tmpRoot = paths.appSupportDir.appendingPathComponent("tmp", isDirectory: true)
         for dir in [paths.appSupportDir, assetsDir, tmpRoot] {
-            if !fm.fileExists(atPath: dir.path) {
+            if fm.fileExists(atPath: dir.path) {
+                try Self.assertPathNotSymlink(dir)
+            } else {
                 try fm.createDirectory(
                     at: dir,
                     withIntermediateDirectories: true,
@@ -833,6 +1231,9 @@ public actor AssetBootstrapEngine {
                 )
             }
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        }
+        if fm.fileExists(atPath: lockFileURL.path) {
+            try Self.assertPathNotSymlink(lockFileURL)
         }
     }
 
@@ -867,8 +1268,9 @@ public actor AssetBootstrapEngine {
 
         if let rawPrefix = customMirrorPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawPrefix.isEmpty {
+            let safePrefix = SecretRedactor.sanitizeURLStringForDisplay(rawPrefix)
             guard let prefixURL = URL(string: rawPrefix) else {
-                throw NexusDroidError.verificationFailed("Malformed custom mirror prefix '\(rawPrefix)'.")
+                throw NexusDroidError.verificationFailed("Malformed custom mirror prefix '\(safePrefix)'.")
             }
             try AssetVerificationHelpers.validateDownloadURL(
                 prefixURL,
@@ -878,7 +1280,7 @@ public actor AssetBootstrapEngine {
             let normalizedPrefix = rawPrefix.hasSuffix("/") ? rawPrefix : (rawPrefix + "/")
             let combined = normalizedPrefix + spec.primaryURL
             guard let mirroredURL = URL(string: combined) else {
-                throw NexusDroidError.verificationFailed("Unable to build mirror download URL from '\(rawPrefix)'.")
+                throw NexusDroidError.verificationFailed("Unable to build mirror download URL from '\(safePrefix)'.")
             }
             try AssetVerificationHelpers.validateDownloadURL(
                 mirroredURL,
@@ -919,6 +1321,9 @@ public actor AssetBootstrapEngine {
             isDirectory: spec.isTarGzArchive
         )
 
+        var manifest = try loadManifestLockForWrite()
+        var extractedManifest: [String: String]? = nil
+
         if spec.isTarGzArchive {
             let unpackContainer = tempDir.appendingPathComponent("unpack-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(
@@ -948,9 +1353,20 @@ public actor AssetBootstrapEngine {
                 if fm.fileExists(atPath: rootAVDScript.path) {
                     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: rootAVDScript.path)
                 }
+                // R12-P0-01: Hash full extracted rootAVD tree (including rootAVD.sh, excluding synced Magisk.zip).
+                extractedManifest = try AssetVerificationHelpers.computeDirectoryFileSHA256Manifest(
+                    in: unpackedRoot,
+                    excludingRelativePaths: ["Magisk.zip"]
+                )
+                // Only copy verified magisk.apk into rootAVD/Magisk.zip (never copy unverified local imports).
                 let existingMagisk = assetsDir.appendingPathComponent("magisk.apk")
+                let magiskLock = manifest.entries[ManagedAssetID.magisk.rawValue]
+                let expectedMagiskSHA = BuiltInAssetCatalog.spec(for: .magisk).expectedSHA256
                 var isMagiskDir: ObjCBool = false
-                if fm.fileExists(atPath: existingMagisk.path, isDirectory: &isMagiskDir), !isMagiskDir.boolValue {
+                if fm.fileExists(atPath: existingMagisk.path, isDirectory: &isMagiskDir),
+                   !isMagiskDir.boolValue,
+                   !(magiskLock?.unverifiedLocalImport ?? false),
+                   (try? AssetVerificationHelpers.sha256Hex(of: existingMagisk))?.lowercased() == expectedMagiskSHA {
                     let magiskZipDest = unpackedRoot.appendingPathComponent("Magisk.zip")
                     if fm.fileExists(atPath: magiskZipDest.path) {
                         try fm.removeItem(at: magiskZipDest)
@@ -967,7 +1383,10 @@ public actor AssetBootstrapEngine {
             try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: stagedFile.path)
             try replaceItemAtomically(at: targetURL, with: stagedFile)
 
-            if spec.id == .magisk {
+            // R12-P0-01: Never overwrite assets/rootAVD/Magisk.zip with an unverified magisk import.
+            if spec.id == .magisk,
+               !unverifiedLocalImport,
+               sha256.lowercased() == BuiltInAssetCatalog.spec(for: .magisk).expectedSHA256 {
                 let rootAVDDir = assetsDir.appendingPathComponent("rootAVD", isDirectory: true)
                 var isRootDir: ObjCBool = false
                 if fm.fileExists(atPath: rootAVDDir.path, isDirectory: &isRootDir), isRootDir.boolValue {
@@ -984,7 +1403,6 @@ public actor AssetBootstrapEngine {
             }
         }
 
-        var manifest = loadManifestLock()
         let lockEntry = AssetLockEntry(
             id: spec.id,
             version: spec.version,
@@ -992,13 +1410,14 @@ public actor AssetBootstrapEngine {
             sha256: sha256,
             sizeBytes: sourceSizeBytes,
             verifiedAtISO8601: Self.nowISO8601(),
-            unverifiedLocalImport: unverifiedLocalImport
+            unverifiedLocalImport: unverifiedLocalImport,
+            extractedFileSHA256s: extractedManifest
         )
         manifest.schemaVersion = 1
         manifest.entries[spec.id.rawValue] = lockEntry
         try saveManifestLock(manifest)
 
-        return evaluateStatus(for: spec, manifest: manifest)
+        return evaluateStatus(for: spec, manifest: manifest, lockCorrupted: false)
     }
 
     private func verifiedNonSymlinkAssetURL(relativePath: String, isDirectory: Bool) throws -> URL {
@@ -1019,13 +1438,42 @@ public actor AssetBootstrapEngine {
         }
     }
 
-    private func loadManifestLock() -> AssetManifestLock {
-        guard FileManager.default.fileExists(atPath: lockFileURL.path),
-              let data = try? Data(contentsOf: lockFileURL),
+    private static func readManifestLockForVerification(lockFileURL: URL) -> (manifest: AssetManifestLock, corrupted: Bool) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: lockFileURL.path) else {
+            return (AssetManifestLock(schemaVersion: 1, entries: [:]), false)
+        }
+        guard let data = try? Data(contentsOf: lockFileURL),
               let decoded = try? JSONDecoder().decode(AssetManifestLock.self, from: data) else {
+            return (AssetManifestLock(schemaVersion: 1, entries: [:]), true)
+        }
+        return (decoded, false)
+    }
+
+    private func loadManifestLockInspectingCorruption() -> (manifest: AssetManifestLock, corrupted: Bool) {
+        Self.readManifestLockForVerification(lockFileURL: lockFileURL)
+    }
+
+    /// Loads `manifest.lock.json` for mutation; if corrupted on disk, backs it up to `.corrupt-<ts>` (0600)
+    /// and throws instead of silently wiping history (P2-03).
+    private func loadManifestLockForWrite() throws -> AssetManifestLock {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: lockFileURL.path) else {
             return AssetManifestLock(schemaVersion: 1, entries: [:])
         }
-        return decoded
+        try Self.assertPathNotSymlink(lockFileURL)
+        let data = try Data(contentsOf: lockFileURL)
+        do {
+            return try JSONDecoder().decode(AssetManifestLock.self, from: data)
+        } catch {
+            let stamp = Int(Date().timeIntervalSince1970)
+            let backupURL = assetsDir.appendingPathComponent("manifest.lock.json.corrupt-\(stamp)")
+            try? fm.moveItem(at: lockFileURL, to: backupURL)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+            throw NexusDroidError.verificationFailed(
+                "Corrupted manifest.lock.json backed up to '\(backupURL.lastPathComponent)'; re-run operation to rebuild lockfile."
+            )
+        }
     }
 
     private func saveManifestLock(_ manifest: AssetManifestLock) throws {
@@ -1073,6 +1521,7 @@ public actor AssetBootstrapEngine {
         from url: URL,
         allowedHosts: Set<String>,
         allowAnyHTTPSMirror: Bool,
+        proxyConfig: BootstrapProxyConfig?,
         to destinationURL: URL,
         expectedSizeBytes: Int64,
         assetID: ManagedAssetID,
@@ -1101,17 +1550,40 @@ public actor AssetBootstrapEngine {
         let config = (sessionConfiguration.copy() as? URLSessionConfiguration) ?? .ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
+        if let proxyConfig {
+            if proxyConfig.scheme == "socks5" {
+                config.connectionProxyDictionary = [
+                    kCFNetworkProxiesSOCKSEnable as String: true,
+                    kCFNetworkProxiesSOCKSProxy as String: proxyConfig.host,
+                    kCFNetworkProxiesSOCKSPort as String: proxyConfig.port
+                ]
+            } else {
+                config.connectionProxyDictionary = [
+                    kCFNetworkProxiesHTTPEnable as String: true,
+                    kCFNetworkProxiesHTTPProxy as String: proxyConfig.host,
+                    kCFNetworkProxiesHTTPPort as String: proxyConfig.port,
+                    kCFNetworkProxiesHTTPSEnable as String: true,
+                    kCFNetworkProxiesHTTPSProxy as String: proxyConfig.host,
+                    kCFNetworkProxiesHTTPSPort as String: proxyConfig.port
+                ]
+            }
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 300
         request.setValue("NexusDroid/\(NexusDroidVersion.current)", forHTTPHeaderField: "User-Agent")
 
+        let maxAllowedBytes: Int64 = min(
+            512 * 1024 * 1024,
+            max(expectedSizeBytes + (1024 * 1024), 2 * 1024 * 1024)
+        )
         let delegate = StreamingAssetDownloadDelegate(
             fileHandle: fileHandle,
             allowedHosts: allowedHosts,
             allowAnyHTTPSMirror: allowAnyHTTPSMirror,
             fallbackExpectedBytes: expectedSizeBytes,
+            maxAllowedBytes: maxAllowedBytes,
             assetID: assetID,
             onProgress: onProgress
         )
@@ -1141,6 +1613,7 @@ private final class StreamingAssetDownloadDelegate: NSObject, URLSessionDataDele
     private let allowedHosts: Set<String>
     private let allowAnyHTTPSMirror: Bool
     private let fallbackExpectedBytes: Int64
+    private let maxAllowedBytes: Int64
     private let assetID: ManagedAssetID
     private let onProgress: (@Sendable (Double, Int64, Int64) -> Void)?
 
@@ -1159,6 +1632,7 @@ private final class StreamingAssetDownloadDelegate: NSObject, URLSessionDataDele
         allowedHosts: Set<String>,
         allowAnyHTTPSMirror: Bool,
         fallbackExpectedBytes: Int64,
+        maxAllowedBytes: Int64,
         assetID: ManagedAssetID,
         onProgress: (@Sendable (Double, Int64, Int64) -> Void)?
     ) {
@@ -1166,6 +1640,7 @@ private final class StreamingAssetDownloadDelegate: NSObject, URLSessionDataDele
         self.allowedHosts = allowedHosts
         self.allowAnyHTTPSMirror = allowAnyHTTPSMirror
         self.fallbackExpectedBytes = fallbackExpectedBytes
+        self.maxAllowedBytes = maxAllowedBytes
         self.totalExpectedBytes = fallbackExpectedBytes
         self.assetID = assetID
         self.onProgress = onProgress
@@ -1249,10 +1724,10 @@ private final class StreamingAssetDownloadDelegate: NSObject, URLSessionDataDele
         }
 
         guard (200..<300).contains(http.statusCode) else {
-            let urlDesc = response.url?.absoluteString ?? assetID.rawValue
+            let urlDesc = response.url.map { SecretRedactor.sanitizeURLForDisplay($0) } ?? assetID.rawValue
             recordFailureAndCancel(
                 NexusDroidError.commandFailed(
-                    command: "GET \(SecretRedactor.redact(urlDesc))",
+                    command: "GET \(urlDesc)",
                     exitCode: Int32(http.statusCode),
                     stderr: "HTTP \(http.statusCode) while downloading asset '\(assetID.rawValue)'."
                 ),
@@ -1263,6 +1738,16 @@ private final class StreamingAssetDownloadDelegate: NSObject, URLSessionDataDele
         }
 
         let contentLength = response.expectedContentLength
+        if contentLength > maxAllowedBytes {
+            recordFailureAndCancel(
+                NexusDroidError.verificationFailed(
+                    "Download for '\(assetID.rawValue)' declared size (\(contentLength) bytes) exceeds limit (\(maxAllowedBytes) bytes)."
+                ),
+                task: dataTask
+            )
+            completionHandler(.cancel)
+            return
+        }
         let resolvedTotal = contentLength > 0 ? contentLength : fallbackExpectedBytes
         lock.lock()
         totalExpectedBytes = resolvedTotal
@@ -1285,9 +1770,9 @@ private final class StreamingAssetDownloadDelegate: NSObject, URLSessionDataDele
         }
 
         let nextBytes = receivedBytes + Int64(data.count)
-        if nextBytes > Self.maxAllowedDownloadBytes {
+        if nextBytes > maxAllowedBytes {
             let limitErr = NexusDroidError.verificationFailed(
-                "Download for '\(assetID.rawValue)' exceeded safety limit (\(Self.maxAllowedDownloadBytes) bytes)."
+                "Download for '\(assetID.rawValue)' exceeded safety limit (\(maxAllowedBytes) bytes)."
             )
             interceptError = limitErr
             lock.unlock()
@@ -1341,9 +1826,9 @@ private final class StreamingAssetDownloadDelegate: NSObject, URLSessionDataDele
             if (error as? URLError)?.code == .cancelled {
                 chosenError = CancellationError()
             } else {
-                let urlDesc = task.originalRequest?.url?.absoluteString ?? assetID.rawValue
+                let urlDesc = task.originalRequest?.url.map { SecretRedactor.sanitizeURLForDisplay($0) } ?? assetID.rawValue
                 chosenError = NexusDroidError.commandFailed(
-                    command: "GET \(SecretRedactor.redact(urlDesc))",
+                    command: "GET \(urlDesc)",
                     exitCode: -1,
                     stderr: SecretRedactor.redact(error.localizedDescription)
                 )

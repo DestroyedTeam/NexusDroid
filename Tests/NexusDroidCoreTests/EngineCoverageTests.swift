@@ -281,7 +281,15 @@ final class EngineCoverageTests: XCTestCase {
         XCTAssertEqual(status.modules.first?.id, "zygisk")
 
         let pristineHash = try ProtectedAVDGuard.sha256Hex(of: imageDir.appendingPathComponent("ramdisk.img.orig"))
-        let cached = try await engine.rootAVD(avdName: "rootable", serial: "emulator-5554", hardware: hardware)
+        // R12-P0-01: Default fail-closed execution gate must reject unverified legacy staging rootAVD.sh
+        do {
+            _ = try await engine.rootAVD(avdName: "rootable", serial: "emulator-5554", hardware: hardware)
+            XCTFail("Expected fail-closed rejection for unverified staging rootAVD.sh")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("manifest") || error.localizedDescription.contains("verified"))
+        }
+        // Explicit single-operation authorization permits mock execution in tests
+        let cached = try await engine.rootAVD(avdName: "rootable", serial: "emulator-5554", hardware: hardware, allowUnverifiedAsset: true)
         XCTAssertTrue(FileManager.default.fileExists(atPath: cached.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: engine.manifestURL(for: hardware).path))
         XCTAssertEqual(try ProtectedAVDGuard.sha256Hex(of: imageDir.appendingPathComponent("ramdisk.img")), pristineHash)

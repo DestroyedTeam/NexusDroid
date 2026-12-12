@@ -19,6 +19,8 @@ enum CLIError: Error, LocalizedError {
 // MARK: - Output
 
 enum Output {
+    private static let ndjsonLock = NSLock()
+
     static func json<T: Encodable>(_ value: T) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -44,7 +46,10 @@ enum Output {
         encoder.dateEncodingStrategy = .iso8601
         guard var bytes = try? encoder.encode(NDJSONEnvelope(event: event, data: data)) else { return }
         bytes.append(0x0A)
+        ndjsonLock.lock()
+        defer { ndjsonLock.unlock() }
         FileHandle.standardOutput.write(bytes)
+        fflush(stdout)
     }
 
     static func humanBytes(_ bytes: Int64) -> String {
@@ -104,6 +109,19 @@ final class ProgressThrottle: @unchecked Sendable {
     }
 }
 
+/// Counts SIGINT deliveries without racing the main-queue signal handler.
+private final class ManagedInterruptCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+}
+
 // MARK: - Argument parsing
 
 final class Args: @unchecked Sendable {
@@ -130,10 +148,14 @@ final class Args: @unchecked Sendable {
             if let index = tokens.firstIndex(where: { $0 == name || $0.hasPrefix(name + "=") }) {
                 let token = tokens.remove(at: index)
                 if let equals = token.firstIndex(of: "=") {
-                    return String(token[token.index(after: equals)...])
+                    let value = String(token[token.index(after: equals)...])
+                    return value.isEmpty ? "" : value
                 }
                 guard index < tokens.count else { return "" }
-                return tokens.remove(at: index)
+                let value = tokens[index]
+                if value.hasPrefix("-") { return "" }
+                tokens.remove(at: index)
+                return value
             }
         }
         return nil
@@ -580,8 +602,10 @@ enum CLI {
           --skip-image          Do not install a system image
           --image <pkg>         System image package (default \(BootstrapOptions.defaultSystemImagePackage))
           --proxy <url>         http://, https:// or socks5:// proxy for downloads
-          --mirror <https-url>  HTTPS mirror for cmdline-tools and managed asset downloads
-                                (official checksums are still enforced)
+          --mirror <https-url>  HTTPS mirror for cmdline-tools downloads
+                                (pinned SHA-256 checksums are still enforced)
+          --asset-mirror <https-url>
+                                Optional separate HTTPS mirror for managed asset downloads
           --sdk-root <dir>      Target Android SDK root
           --assets <list>       all | none | comma-separated ids: magisk, rootAVD, cmfa, adbkeyboard
                                 (default none)
@@ -611,6 +635,7 @@ enum CLI {
         let image = try stringOption(args, ["--image"], label: "--image")
         let proxy = try stringOption(args, ["--proxy"], label: "--proxy")
         let mirror = try stringOption(args, ["--mirror"], label: "--mirror")
+        let assetMirror = try stringOption(args, ["--asset-mirror"], label: "--asset-mirror")
         let sdkRoot = try stringOption(args, ["--sdk-root"], label: "--sdk-root")
         let assetsRaw = try stringOption(args, ["--assets"], label: "--assets")
         let planOnlyFlag = args.flag("--plan-only")
@@ -631,6 +656,16 @@ enum CLI {
         options.proxyURL = proxy
         options.mirrorBaseURL = mirror
         options.forceReinstall = force
+        try BootstrapCoordinatorActor.validate(options: options)
+        if let assetMirror {
+            let trimmed = assetMirror.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                guard let url = URL(string: trimmed) else {
+                    throw CLIError.usage("Invalid --asset-mirror URL.")
+                }
+                try AssetVerificationHelpers.validateDownloadURL(url, allowedHosts: nil, allowAnyHTTPSMirror: true)
+            }
+        }
 
         let service = NexusDroidService()
         let plan = await service.auditBootstrap(options: options)
@@ -658,7 +693,7 @@ enum CLI {
             service: service,
             options: options,
             assetIDs: assetIDs,
-            assetMirror: mirror,
+            assetMirror: assetMirror,
             json: json,
             streamProgress: true,
             throttle: throttle
@@ -683,7 +718,12 @@ enum CLI {
     ) async throws -> BootstrapResult {
         signal(SIGINT, SIG_IGN)
         let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        let interruptCount = ManagedInterruptCount()
         interrupt.setEventHandler {
+            let count = interruptCount.next()
+            guard count == 1 else {
+                Darwin.exit(130)
+            }
             Output.error("Interrupt received — cancelling bootstrap…")
             Task { await service.cancelBootstrap() }
         }
@@ -956,12 +996,20 @@ enum CLI {
             return []
         default:
             var result: [ManagedAssetID] = []
-            for part in normalized.split(separator: ",", omittingEmptySubsequences: true) {
+            for part in normalized.split(separator: ",", omittingEmptySubsequences: false) {
                 let token = part.trimmingCharacters(in: .whitespaces).lowercased()
+                guard !token.isEmpty else {
+                    throw CLIError.usage(
+                        "Empty asset id in '\(raw)'. Provide 'all', 'none', or a comma-separated list without empty entries."
+                    )
+                }
                 guard let id = ManagedAssetID.allCases.first(where: { $0.rawValue.lowercased() == token }) else {
                     throw CLIError.usage("Unknown asset '\(part)'. Choose from: \(assetIDList), all.")
                 }
                 if !result.contains(id) { result.append(id) }
+            }
+            guard !result.isEmpty else {
+                throw CLIError.usage("Provide an asset id, a comma-separated list, or 'all' (ids: \(assetIDList)).")
             }
             return result
         }
@@ -971,9 +1019,40 @@ enum CLI {
     private static func stringOption(_ args: Args, _ names: [String], label: String) throws -> String? {
         guard let value = args.option(names) else { return nil }
         guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw CLIError.usage("Option \(label) requires a value.")
+            throw CLIError.usage("Option \(label) requires a non-empty value and cannot consume another flag.")
         }
         return value
+    }
+
+    /// Early CLI validation so invalid option combinations fail before planning, prompts, or audit output.
+    private static func validateBootstrapOptions(_ options: BootstrapOptions) throws {
+        func validateControlCharacters(_ raw: String, label: String) throws {
+            guard !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+                throw CLIError.usage("\(label) contains control characters.")
+            }
+        }
+
+        if let sdkRoot = options.sdkRootOverride,
+           !sdkRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try validateControlCharacters(sdkRoot, label: "--sdk-root")
+            let expanded = (sdkRoot as NSString).expandingTildeInPath
+            guard expanded.hasPrefix("/") else {
+                throw CLIError.usage("--sdk-root must be an absolute path.")
+            }
+        }
+        if let proxy = options.proxyURL {
+            try validateControlCharacters(proxy, label: "--proxy")
+            _ = try BootstrapProxyConfig.parse(proxy)
+        }
+        if let mirror = options.mirrorBaseURL {
+            try validateControlCharacters(mirror, label: "--mirror")
+            guard let url = URL(string: mirror), url.scheme?.lowercased() == "https" else {
+                throw CLIError.usage("--mirror requires an HTTPS URL.")
+            }
+        }
+        guard options.minimumFreeBytesForImage >= 0 else {
+            throw CLIError.usage("--minimum-free-bytes must be >= 0.")
+        }
     }
 
     // MARK: Listing

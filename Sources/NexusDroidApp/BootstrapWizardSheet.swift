@@ -37,6 +37,9 @@ struct BootstrapWizardSheet: View {
     private var proxyValidationError: String? {
         let trimmed = proxyURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        guard !containsControlCharacters(trimmed) else {
+            return localization.tr("代理地址不能包含控制字符或换行", "Proxy URL must not contain control characters or newlines")
+        }
         do {
             _ = try BootstrapProxyConfig.parse(trimmed)
             return nil
@@ -48,6 +51,9 @@ struct BootstrapWizardSheet: View {
     private var mirrorValidationError: String? {
         let trimmed = mirrorBaseURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        guard !containsControlCharacters(trimmed) else {
+            return localization.tr("镜像地址不能包含控制字符或换行", "Mirror URL must not contain control characters or newlines")
+        }
         guard !trimmed.contains(where: { $0.isWhitespace }) else {
             return localization.tr("镜像地址不能包含空白字符", "Mirror URL must not contain whitespace")
         }
@@ -55,10 +61,17 @@ struct BootstrapWizardSheet: View {
               let host = url.host, !host.isEmpty else {
             return localization.tr("仅支持有效的 HTTPS 镜像地址", "Mirror URL must be a valid HTTPS URL")
         }
+        guard url.query == nil, url.fragment == nil else {
+            return localization.tr("镜像地址不能包含查询或片段", "Mirror URL must not contain query or fragment")
+        }
         if url.user != nil || url.password != nil {
             return localization.tr("镜像地址不允许嵌入账号密码", "Mirror URL must not embed credentials")
         }
         return nil
+    }
+
+    private func containsControlCharacters(_ value: String) -> Bool {
+        value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
     }
 
     private var isCompletedReady: Bool {
