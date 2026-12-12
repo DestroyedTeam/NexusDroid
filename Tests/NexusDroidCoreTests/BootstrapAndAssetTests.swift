@@ -1,0 +1,961 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import NexusDroidCore
+
+final class BootstrapAndAssetTests: XCTestCase {
+
+    // MARK: - Isolated Sandbox Helpers
+
+    private struct TestSandbox {
+        let root: URL
+        let home: URL
+        let paths: SDKPaths
+        let isolatedEnvironment: [String: String]
+    }
+
+    private func makeSandbox() throws -> TestSandbox {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent("nexus-bootstrap-asset-tests-\(UUID().uuidString)", isDirectory: true)
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let sdkRoot = root.appendingPathComponent("sdk", isDirectory: true)
+        let avdHome = root.appendingPathComponent("avd", isDirectory: true)
+        let appSupport = root.appendingPathComponent("app-support", isDirectory: true)
+        let staging = root.appendingPathComponent("staging", isDirectory: true)
+
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        try fm.createDirectory(at: avdHome, withIntermediateDirectories: true)
+        try fm.createDirectory(at: appSupport, withIntermediateDirectories: true)
+
+        let paths = SDKPaths(
+            sdkRoot: sdkRoot,
+            avdHome: avdHome,
+            javaHome: nil,
+            hostClashConfigURL: root.appendingPathComponent("clash/config.yaml"),
+            stagingAssetsDir: staging,
+            mumuBackupURL: root.appendingPathComponent("mumu/backup.json"),
+            appSupportDir: appSupport
+        )
+
+        let env: [String: String] = [
+            "ANDROID_HOME": sdkRoot.path,
+            "ANDROID_SDK_ROOT": sdkRoot.path,
+            "ANDROID_AVD_HOME": avdHome.path,
+            SDKLocator.appSupportEnvironmentKey: appSupport.path,
+            SDKLocator.isolateSystemJavaEnvironmentKey: "1"
+        ]
+
+        return TestSandbox(root: root, home: home, paths: paths, isolatedEnvironment: env)
+    }
+
+    @discardableResult
+    private func createExecutableScript(at url: URL, body: String = "#!/bin/sh\nexit 0\n") throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(body.utf8).write(to: url, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+
+    @discardableResult
+    private func createFakeJavaHome(at homeURL: URL, versionString: String = "21.0.13.1") throws -> URL {
+        let javaBin = homeURL.appendingPathComponent("bin/java")
+        let script = """
+        #!/bin/sh
+        echo 'openjdk version "\(versionString)" 2026-10-20 LTS' >&2
+        exit 0
+        """
+        try createExecutableScript(at: javaBin, body: script)
+        return homeURL
+    }
+
+    private func runLocalTool(_ executable: String, _ arguments: [String], stdinData: Data? = nil) throws -> Data {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        if let stdinData {
+            let inPipe = Pipe()
+            process.standardInput = inPipe
+            try process.run()
+            try inPipe.fileHandleForWriting.write(contentsOf: stdinData)
+            try inPipe.fileHandleForWriting.close()
+        } else {
+            process.standardInput = FileHandle.nullDevice
+            try process.run()
+        }
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0 else {
+            let errText = String(decoding: errData, as: UTF8.self)
+            XCTFail("\(executable) \(arguments.joined(separator: " ")) failed (\(process.terminationStatus)): \(errText)")
+            throw NSError(domain: "BootstrapAndAssetTests", code: Int(process.terminationStatus))
+        }
+        return outData
+    }
+
+    /// Builds a minimal POSIX ustar `.tar.gz` in memory + `/usr/bin/gzip` so arbitrary entry names
+    /// (such as `../escape.txt`) can be tested without touching any parent filesystem path.
+    private func makeCraftedSingleFileTarGz(entryName: String, payload: Data, outputURL: URL) throws {
+        var header = [UInt8](repeating: 0, count: 512)
+        func writeField(_ text: String, offset: Int, width: Int) {
+            let bytes = Array(text.utf8.prefix(width))
+            for (idx, b) in bytes.enumerated() {
+                header[offset + idx] = b
+            }
+        }
+
+        writeField(entryName, offset: 0, width: 100)
+        writeField("0000644\0", offset: 100, width: 8)
+        writeField("0000000\0", offset: 108, width: 8)
+        writeField("0000000\0", offset: 116, width: 8)
+        writeField(String(format: "%011o\0", payload.count), offset: 124, width: 12)
+        writeField("00000000000\0", offset: 136, width: 12)
+        for i in 148..<156 { header[i] = 0x20 }
+        header[156] = UInt8(ascii: "0")
+        writeField("ustar\0", offset: 257, width: 6)
+        writeField("00", offset: 263, width: 2)
+
+        let checksum = header.reduce(0) { $0 + Int($1) }
+        writeField(String(format: "%06o\0 ", checksum), offset: 148, width: 8)
+
+        var tarBytes = Data(header)
+        tarBytes.append(payload)
+        let remainder = payload.count % 512
+        if remainder != 0 {
+            tarBytes.append(Data(repeating: 0, count: 512 - remainder))
+        }
+        tarBytes.append(Data(repeating: 0, count: 1024))
+
+        let gzBytes = try runLocalTool("/usr/bin/gzip", ["-c"], stdinData: tarBytes)
+        try gzBytes.write(to: outputURL, options: .atomic)
+    }
+
+    // MARK: - 1. 6-Level JRE Detection & Version Parsing (SDKLocator)
+
+    func testParseJavaMajorVersionVariants() {
+        XCTAssertEqual(
+            SDKLocator.parseJavaMajorVersion(
+                """
+                openjdk version "21.0.13.1" 2026-10-20 LTS
+                OpenJDK Runtime Environment Temurin-21.0.13.1+2 (build 21.0.13.1+2-LTS)
+                """
+            ),
+            21
+        )
+        XCTAssertEqual(SDKLocator.parseJavaMajorVersion("openjdk version \"21.0.13.1\""), 21)
+        XCTAssertEqual(SDKLocator.parseJavaMajorVersion("java version \"17.0.9\" 2023-10-17 LTS"), 17)
+        XCTAssertEqual(SDKLocator.parseJavaMajorVersion("java version \"1.8.0_392\""), 8)
+        XCTAssertEqual(SDKLocator.parseJavaMajorVersion("\"11.0.22\""), 11)
+        XCTAssertEqual(SDKLocator.parseJavaMajorVersion("openjdk 11.0.22 2024-01-16"), 11)
+
+        XCTAssertNil(SDKLocator.parseJavaMajorVersion(""))
+        XCTAssertNil(SDKLocator.parseJavaMajorVersion("not a valid java runtime output"))
+        XCTAssertNil(SDKLocator.parseJavaMajorVersion("java version \"abc.def\""))
+    }
+
+    func testSixLevelJavaDetectionPriorityAndIsolation() throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        let level1Home = try createFakeJavaHome(at: sandbox.root.appendingPathComponent("jvms/env-java", isDirectory: true))
+        let level2Managed = try createFakeJavaHome(
+            at: sandbox.paths.appSupportDir.appendingPathComponent("runtime/jre/current/Contents/Home", isDirectory: true)
+        )
+        let level3Studio = try createFakeJavaHome(at: sandbox.root.appendingPathComponent("jvms/studio-jbr", isDirectory: true))
+        let level4SysTool = try createFakeJavaHome(at: sandbox.root.appendingPathComponent("jvms/libexec-java", isDirectory: true))
+        let level5Fallback = try createFakeJavaHome(at: sandbox.root.appendingPathComponent("jvms/fallback-temurin", isDirectory: true))
+
+        var versionsByResolvedBin: [String: Int] = [
+            level1Home.appendingPathComponent("bin/java").resolvingSymlinksInPath().path: 21,
+            level2Managed.appendingPathComponent("bin/java").resolvingSymlinksInPath().path: 21,
+            level3Studio.appendingPathComponent("bin/java").resolvingSymlinksInPath().path: 21,
+            level4SysTool.appendingPathComponent("bin/java").resolvingSymlinksInPath().path: 17,
+            level5Fallback.appendingPathComponent("bin/java").resolvingSymlinksInPath().path: 17
+        ]
+
+        func detect(
+            env: [String: String],
+            systemJava: URL? = level4SysTool
+        ) -> URL? {
+            SDKLocator.detectJavaHome(
+                appSupportDir: sandbox.paths.appSupportDir,
+                environment: env,
+                fileManager: fm,
+                versionProbe: { bin in
+                    versionsByResolvedBin[bin.resolvingSymlinksInPath().path]
+                },
+                systemJavaHomeProbe: { systemJava },
+                androidStudioCandidates: [level3Studio.path],
+                fallbackCandidates: [level5Fallback.path]
+            )
+        }
+
+        // Level 1 (JAVA_HOME >= 17) beats Level 2 managed JRE.
+        XCTAssertEqual(
+            detect(env: ["JAVA_HOME": level1Home.path])?.standardizedFileURL.path,
+            level1Home.standardizedFileURL.path
+        )
+
+        // Level 1 reporting Java 8 or Java 11 is skipped and falls through to Level 2 (managed JRE).
+        for legacyMajor in [8, 11] {
+            versionsByResolvedBin[level1Home.appendingPathComponent("bin/java").resolvingSymlinksInPath().path] = legacyMajor
+            XCTAssertEqual(
+                detect(env: ["JAVA_HOME": level1Home.path])?.standardizedFileURL.path,
+                level2Managed.standardizedFileURL.path,
+                "JAVA_HOME reporting Java \(legacyMajor) must fall through to managed JRE"
+            )
+        }
+
+        // Level 2 (managed JRE) beats Level 3 (Android Studio JBR).
+        XCTAssertEqual(
+            detect(env: [:])?.standardizedFileURL.path,
+            level2Managed.standardizedFileURL.path
+        )
+
+        // Remove Level 2 -> Level 3 (Android Studio JBR) beats Level 4 (/usr/libexec/java_home) & Level 5.
+        try fm.removeItem(at: level2Managed)
+        XCTAssertEqual(
+            detect(env: [:])?.standardizedFileURL.path,
+            level3Studio.standardizedFileURL.path
+        )
+
+        // NEXUS_DROID_ISOLATE_SYSTEM_JAVA=1 masks Levels 3, 4, and 5 when Levels 1–2 are absent.
+        XCTAssertNil(
+            detect(env: [SDKLocator.isolateSystemJavaEnvironmentKey: "1"])
+        )
+
+        // Remove Level 3 -> Level 4 (/usr/libexec/java_home) beats Level 5 (fixed fallback paths).
+        try fm.removeItem(at: level3Studio)
+        XCTAssertEqual(
+            detect(env: [:])?.standardizedFileURL.path,
+            level4SysTool.standardizedFileURL.path
+        )
+
+        // When Level 4 returns nil -> Level 5 (fixed fallback paths) is selected.
+        XCTAssertEqual(
+            detect(env: [:], systemJava: nil)?.standardizedFileURL.path,
+            level5Fallback.standardizedFileURL.path
+        )
+
+        // Remove Level 5 -> Level 6 returns nil.
+        try fm.removeItem(at: level5Fallback)
+        XCTAssertNil(detect(env: [:], systemJava: nil))
+    }
+
+    func testAndroidHomeNonExistentHonoredAppSupportOverrideAndDynamicBaseEnvironment() throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        // Seed a default-looking ~/Library/Android/sdk inside fake home to prove ANDROID_HOME still wins
+        // even when ANDROID_HOME points to a directory that does NOT exist yet.
+        let defaultHomeSDK = sandbox.home.appendingPathComponent("Library/Android/sdk", isDirectory: true)
+        try fm.createDirectory(at: defaultHomeSDK, withIntermediateDirectories: true)
+
+        let nonExistentCustomSDK = sandbox.root.appendingPathComponent("brand-new-sdk-target", isDirectory: true)
+        let customAppSupport = sandbox.root.appendingPathComponent("custom-nexus-support", isDirectory: true)
+        XCTAssertFalse(fm.fileExists(atPath: nonExistentCustomSDK.path))
+
+        let detected = SDKLocator.detect(
+            fileManager: fm,
+            environment: [
+                "ANDROID_HOME": nonExistentCustomSDK.path,
+                SDKLocator.appSupportEnvironmentKey: customAppSupport.path,
+                SDKLocator.isolateSystemJavaEnvironmentKey: "1"
+            ],
+            homeDirectory: sandbox.home
+        )
+
+        XCTAssertEqual(detected.sdkRoot.standardizedFileURL.path, nonExistentCustomSDK.standardizedFileURL.path)
+        XCTAssertNotEqual(detected.sdkRoot.standardizedFileURL.path, defaultHomeSDK.standardizedFileURL.path)
+        XCTAssertEqual(detected.appSupportDir.standardizedFileURL.path, customAppSupport.standardizedFileURL.path)
+        XCTAssertNil(detected.javaHome)
+        XCTAssertNil(detected.baseEnvironment["JAVA_HOME"])
+
+        // Materialize managed JRE after SDKPaths init (while detected.javaHome is still nil).
+        _ = try createFakeJavaHome(at: detected.managedJRESymlinkURL)
+        let dynamicEnv = detected.baseEnvironment
+        XCTAssertNil(detected.javaHome)
+        XCTAssertEqual(dynamicEnv["JAVA_HOME"], detected.managedJRESymlinkURL.path)
+        XCTAssertTrue(
+            (dynamicEnv["PATH"] ?? "").hasPrefix(detected.managedJRESymlinkURL.appendingPathComponent("bin").path + ":")
+        )
+    }
+
+    // MARK: - 2. Adoptium Metadata & Google repository2-3.xml Parsing (BootstrapEngineHelpers)
+
+    func testParseAdoptiumJREMetadataValidAndRejections() throws {
+        let validSHA = "848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260"
+        let validLink = "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz"
+        let validJSON = """
+        [
+          {
+            "release_name": "jdk-21.0.13.1+2",
+            "binary": {
+              "os": "mac",
+              "architecture": "aarch64",
+              "image_type": "jre",
+              "package": {
+                "name": "OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz",
+                "link": "\(validLink)",
+                "size": 47946379,
+                "checksum": "\(validSHA.uppercased())"
+              }
+            }
+          }
+        ]
+        """
+        let descriptor = try BootstrapEngineHelpers.parseAdoptiumJREMetadata(Data(validJSON.utf8))
+        XCTAssertEqual(descriptor.releaseName, "jdk-21.0.13.1+2")
+        XCTAssertEqual(descriptor.fileName, "OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz")
+        XCTAssertEqual(descriptor.downloadURL, validLink)
+        XCTAssertEqual(descriptor.expectedSizeBytes, 47_946_379)
+        XCTAssertEqual(descriptor.expectedSHA256, validSHA)
+
+        // Reject http:// download link
+        let httpJSON = validJSON.replacingOccurrences(of: "https://github.com", with: "http://github.com")
+        XCTAssertThrowsError(try BootstrapEngineHelpers.parseAdoptiumJREMetadata(Data(httpJSON.utf8))) { err in
+            guard case BootstrapError.insecureURL = err else {
+                return XCTFail("Expected insecureURL, got \(err)")
+            }
+        }
+
+        // Reject non-allowlisted host
+        let evilHostJSON = validJSON.replacingOccurrences(of: "https://github.com", with: "https://evil.example.com")
+        XCTAssertThrowsError(try BootstrapEngineHelpers.parseAdoptiumJREMetadata(Data(evilHostJSON.utf8))) { err in
+            guard case BootstrapError.disallowedHost = err else {
+                return XCTFail("Expected disallowedHost, got \(err)")
+            }
+        }
+
+        // Reject malformed / non-64-hex SHA-256
+        for badChecksum in ["short1234", String(repeating: "z", count: 64), String(validSHA.dropLast())] {
+            let badSHAJSON = validJSON.replacingOccurrences(of: validSHA.uppercased(), with: badChecksum)
+            XCTAssertThrowsError(try BootstrapEngineHelpers.parseAdoptiumJREMetadata(Data(badSHAJSON.utf8))) { err in
+                guard case BootstrapError.invalidMetadata = err else {
+                    return XCTFail("Expected invalidMetadata for checksum '\(badChecksum)', got \(err)")
+                }
+            }
+        }
+    }
+
+    func testParseGoogleRepositoryCmdlineToolsSelectsOnlyMacOSArm64() throws {
+        let arm64SHA1 = "5b48dd166df0f8c1fd468a2420f1b763df069a9c"
+        let arm64SHA256 = "ad8b5eb52d4c3138caa7cc23533d6ac2fb2768276c4c2ccf903965e89a39bb9a"
+        let otherSHA1 = "1111111111111111111111111111111111111111"
+
+        let multiArchiveXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <sdk:sdk-repository xmlns:sdk="http://schemas.android.com/sdk/android/repo/repository2/03">
+          <remotePackage path="cmdline-tools;latest">
+            <revision><major>19</major><minor>0</minor></revision>
+            <channelRef ref="channel-0"/>
+            <archives>
+              <archive>
+                <complete>
+                  <size>150000001</size>
+                  <checksum type="sha1">\(otherSHA1)</checksum>
+                  <url>commandlinetools-linux-17093898_latest.zip</url>
+                </complete>
+                <host-os>linux</host-os>
+                <host-arch>x86_64</host-arch>
+              </archive>
+              <archive>
+                <complete>
+                  <size>150000002</size>
+                  <checksum type="sha1">\(otherSHA1)</checksum>
+                  <url>commandlinetools-win-17093898_latest.zip</url>
+                </complete>
+                <host-os>windows</host-os>
+                <host-arch>x86_64</host-arch>
+              </archive>
+              <archive>
+                <complete>
+                  <size>150000003</size>
+                  <checksum type="sha1">\(otherSHA1)</checksum>
+                  <url>commandlinetools-mac-17093898_latest.zip</url>
+                </complete>
+                <host-os>macosx</host-os>
+                <host-arch>x86_64</host-arch>
+              </archive>
+              <archive>
+                <complete>
+                  <size>148818148</size>
+                  <checksum type="sha1">\(arm64SHA1)</checksum>
+                  <checksum type="sha-256">\(arm64SHA256)</checksum>
+                  <url>commandlinetools-mac_arm64-17093898_latest.zip</url>
+                </complete>
+                <host-os>macosx</host-os>
+                <host-arch>aarch64</host-arch>
+              </archive>
+            </archives>
+          </remotePackage>
+        </sdk:sdk-repository>
+        """
+
+        let parsed = try BootstrapEngineHelpers.parseGoogleRepositoryCmdlineTools(Data(multiArchiveXML.utf8))
+        XCTAssertEqual(
+            parsed.downloadURL,
+            "https://dl.google.com/android/repository/commandlinetools-mac_arm64-17093898_latest.zip"
+        )
+        XCTAssertEqual(parsed.versionLabel, "17093898")
+        XCTAssertEqual(parsed.expectedSizeBytes, 148_818_148)
+        XCTAssertEqual(parsed.expectedSHA1, arm64SHA1)
+        XCTAssertEqual(parsed.expectedSHA256, arm64SHA256)
+
+        // XML containing only linux and macosx x86_64 must fail closed.
+        let noArm64XML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <sdk:sdk-repository xmlns:sdk="http://schemas.android.com/sdk/android/repo/repository2/03">
+          <remotePackage path="cmdline-tools;latest">
+            <channelRef ref="channel-0"/>
+            <archives>
+              <archive>
+                <complete>
+                  <size>150000001</size>
+                  <checksum type="sha1">\(otherSHA1)</checksum>
+                  <url>commandlinetools-linux-17093898_latest.zip</url>
+                </complete>
+                <host-os>linux</host-os>
+                <host-arch>aarch64</host-arch>
+              </archive>
+              <archive>
+                <complete>
+                  <size>150000003</size>
+                  <checksum type="sha1">\(otherSHA1)</checksum>
+                  <url>commandlinetools-mac-17093898_latest.zip</url>
+                </complete>
+                <host-os>macosx</host-os>
+                <host-arch>x86_64</host-arch>
+              </archive>
+            </archives>
+          </remotePackage>
+        </sdk:sdk-repository>
+        """
+        XCTAssertThrowsError(try BootstrapEngineHelpers.parseGoogleRepositoryCmdlineTools(Data(noArm64XML.utf8))) { err in
+            guard case BootstrapError.invalidMetadata = err else {
+                return XCTFail("Expected invalidMetadata when macosx/aarch64 is absent, got \(err)")
+            }
+        }
+    }
+
+    func testParseSDKManagerProgressAndBootstrapProxyConfig() throws {
+        let p42 = try XCTUnwrap(BootstrapEngineHelpers.parseSDKManagerProgress("[===   ] 42%"))
+        XCTAssertEqual(p42, 0.42, accuracy: 1e-9)
+        let p100 = try XCTUnwrap(BootstrapEngineHelpers.parseSDKManagerProgress("[=======] 100%"))
+        XCTAssertEqual(p100, 1.0, accuracy: 1e-9)
+        let p0 = try XCTUnwrap(BootstrapEngineHelpers.parseSDKManagerProgress("[ ] 0%"))
+        XCTAssertEqual(p0, 0.0, accuracy: 1e-9)
+
+        XCTAssertNil(BootstrapEngineHelpers.parseSDKManagerProgress(""))
+        XCTAssertNil(BootstrapEngineHelpers.parseSDKManagerProgress("Loading package information..."))
+        XCTAssertNil(BootstrapEngineHelpers.parseSDKManagerProgress("Progress: %"))
+
+        let httpProxy = try BootstrapProxyConfig.parse("http://127.0.0.1:7890")
+        XCTAssertEqual(httpProxy.scheme, "http")
+        XCTAssertEqual(httpProxy.host, "127.0.0.1")
+        XCTAssertEqual(httpProxy.port, 7890)
+        XCTAssertEqual(httpProxy.sdkManagerArguments, ["--proxy=http", "--proxy_host=127.0.0.1", "--proxy_port=7890"])
+        XCTAssertNil(httpProxy.javaOptsValue)
+
+        let httpsProxy = try BootstrapProxyConfig.parse("https://proxy.corp.example:8443")
+        XCTAssertEqual(httpsProxy.scheme, "https")
+        XCTAssertEqual(httpsProxy.sdkManagerArguments, ["--proxy=http", "--proxy_host=proxy.corp.example", "--proxy_port=8443"])
+        XCTAssertNil(httpsProxy.javaOptsValue)
+
+        let socksProxy = try BootstrapProxyConfig.parse("socks5://127.0.0.1:1080")
+        XCTAssertEqual(socksProxy.scheme, "socks5")
+        XCTAssertTrue(socksProxy.sdkManagerArguments.isEmpty)
+        XCTAssertEqual(socksProxy.javaOptsValue, "-DsocksProxyHost=127.0.0.1 -DsocksProxyPort=1080")
+
+        let invalidProxies = [
+            "http://127.0.0.1:7890\r\n-Dmalicious=1",
+            "http://127.0.0.1\n:7890",
+            "http://127.0.0.1:7890\u{0000}",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1",
+            "ftp://127.0.0.1:21",
+            "http://user:pass@127.0.0.1:7890"
+        ]
+        for bad in invalidProxies {
+            XCTAssertThrowsError(try BootstrapProxyConfig.parse(bad), "Expected proxy rejection for '\(bad)'") { err in
+                guard case BootstrapError.invalidProxy = err else {
+                    return XCTFail("Expected invalidProxy for '\(bad)', got \(err)")
+                }
+            }
+        }
+    }
+
+    // MARK: - 3. Integrity Verification, Tampered Auto-Delete & Archive Traversal Guards
+
+    func testVerifyFileIntegrityAndAutoDeleteOnFailure() throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        let payload = Data("nexus-droid-verified-payload-v1".utf8)
+        let validSHA256 = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let validSHA1 = Insecure.SHA1.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+
+        func writeCandidate(_ name: String, data: Data = payload) throws -> URL {
+            let url = sandbox.root.appendingPathComponent(name)
+            try data.write(to: url, options: .atomic)
+            return url
+        }
+
+        // 1. Valid SHA-256 passes and keeps file.
+        let sha256File = try writeCandidate("valid-sha256.bin")
+        XCTAssertNoThrow(
+            try BootstrapEngineHelpers.verifyFileIntegrity(
+                at: sha256File,
+                expectedSize: Int64(payload.count),
+                expectedSHA256: validSHA256,
+                expectedSHA1: nil
+            )
+        )
+        XCTAssertTrue(fm.fileExists(atPath: sha256File.path))
+
+        // 2. Valid SHA-1 passes and keeps file.
+        let sha1File = try writeCandidate("valid-sha1.bin")
+        XCTAssertNoThrow(
+            try BootstrapEngineHelpers.verifyFileIntegrity(
+                at: sha1File,
+                expectedSize: Int64(payload.count),
+                expectedSHA256: nil,
+                expectedSHA1: validSHA1
+            )
+        )
+        XCTAssertTrue(fm.fileExists(atPath: sha1File.path))
+
+        // 3. Tampered SHA-256 throws AND deletes the tampered file.
+        let tamperedHashFile = try writeCandidate("tampered-sha256.bin", data: Data("corrupted-bytes-here!!------123".utf8))
+        XCTAssertThrowsError(
+            try BootstrapEngineHelpers.verifyFileIntegrity(
+                at: tamperedHashFile,
+                expectedSize: nil,
+                expectedSHA256: validSHA256,
+                expectedSHA1: nil
+            )
+        ) { err in
+            guard case BootstrapError.integrityMismatch = err else {
+                return XCTFail("Expected integrityMismatch, got \(err)")
+            }
+        }
+        XCTAssertFalse(fm.fileExists(atPath: tamperedHashFile.path), "Tampered SHA-256 file must be auto-deleted")
+
+        // 4. Tampered size throws AND deletes the file.
+        let tamperedSizeFile = try writeCandidate("tampered-size.bin")
+        XCTAssertThrowsError(
+            try BootstrapEngineHelpers.verifyFileIntegrity(
+                at: tamperedSizeFile,
+                expectedSize: Int64(payload.count + 99),
+                expectedSHA256: validSHA256,
+                expectedSHA1: nil
+            )
+        ) { err in
+            guard case BootstrapError.integrityMismatch = err else {
+                return XCTFail("Expected integrityMismatch, got \(err)")
+            }
+        }
+        XCTAssertFalse(fm.fileExists(atPath: tamperedSizeFile.path), "Size-mismatched file must be auto-deleted")
+
+        // 5. Neither SHA-256 nor SHA-1 fails closed AND deletes the file.
+        let unverifiedFile = try writeCandidate("no-checksum.bin")
+        XCTAssertThrowsError(
+            try BootstrapEngineHelpers.verifyFileIntegrity(
+                at: unverifiedFile,
+                expectedSize: Int64(payload.count),
+                expectedSHA256: nil,
+                expectedSHA1: nil
+            )
+        ) { err in
+            guard case BootstrapError.integrityMismatch = err else {
+                return XCTFail("Expected integrityMismatch, got \(err)")
+            }
+        }
+        XCTAssertFalse(fm.fileExists(atPath: unverifiedFile.path), "Unverified file must be auto-deleted")
+    }
+
+    func testArchiveEntryValidatorsAndSafeTarExtraction() throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        // Path validation guards
+        for badPath in ["../escape", "/etc/passwd", "foo/../../bar"] {
+            XCTAssertThrowsError(try BootstrapEngineHelpers.validateArchiveEntryPath(badPath)) { err in
+                guard case BootstrapError.unsafeArchive = err else {
+                    return XCTFail("Expected unsafeArchive for '\(badPath)', got \(err)")
+                }
+            }
+            XCTAssertThrowsError(try AssetVerificationHelpers.validateTarballEntries([badPath])) { err in
+                guard case NexusDroidError.pathTraversal = err else {
+                    return XCTFail("Expected pathTraversal for '\(badPath)', got \(err)")
+                }
+            }
+        }
+        XCTAssertThrowsError(try AssetVerificationHelpers.validateTarballEntries(["dir/nul\u{0000}byte.txt"])) { err in
+            guard case NexusDroidError.pathTraversal = err else {
+                return XCTFail("Expected pathTraversal for NUL byte entry, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try AssetVerificationHelpers.validateTarballEntries([]))
+
+        XCTAssertNoThrow(try BootstrapEngineHelpers.validateArchiveEntryPath("jdk-21.0.13.1+2-jre/Contents/Home/bin/java"))
+        XCTAssertNoThrow(try AssetVerificationHelpers.validateTarballEntries([
+            "rootAVD-c8638d0e/",
+            "rootAVD-c8638d0e/rootAVD.sh"
+        ]))
+
+        // 1. Real clean .tar.gz with single top-level folder
+        let cleanSrc = sandbox.root.appendingPathComponent("tar-clean-src", isDirectory: true)
+        let topFolder = cleanSrc.appendingPathComponent("sample-pkg", isDirectory: true)
+        try fm.createDirectory(at: topFolder.appendingPathComponent("bin", isDirectory: true), withIntermediateDirectories: true)
+        try Data("hello-tar".utf8).write(to: topFolder.appendingPathComponent("README.txt"))
+        try Data("#!/bin/sh\necho ok\n".utf8).write(to: topFolder.appendingPathComponent("bin/run.sh"))
+
+        let cleanArchive = sandbox.root.appendingPathComponent("clean.tar.gz")
+        _ = try runLocalTool("/usr/bin/tar", ["-czf", cleanArchive.path, "-C", cleanSrc.path, "sample-pkg"])
+
+        let bootstrapExtractDest = sandbox.root.appendingPathComponent("extract-bootstrap-clean", isDirectory: true)
+        try BootstrapEngineHelpers.extractTarballSafely(archiveURL: cleanArchive, destinationDir: bootstrapExtractDest)
+        XCTAssertEqual(
+            try String(contentsOf: bootstrapExtractDest.appendingPathComponent("sample-pkg/README.txt"), encoding: .utf8),
+            "hello-tar"
+        )
+
+        let assetExtractDest = sandbox.root.appendingPathComponent("extract-asset-clean", isDirectory: true)
+        let singleRoot = try AssetVerificationHelpers.extractTarGzSafely(
+            archiveURL: cleanArchive,
+            destinationDir: assetExtractDest
+        )
+        XCTAssertEqual(singleRoot.lastPathComponent, "sample-pkg")
+        XCTAssertEqual(
+            try String(contentsOf: singleRoot.appendingPathComponent("README.txt"), encoding: .utf8),
+            "hello-tar"
+        )
+
+        // 2. Crafted .tar.gz containing "../escape.txt" traversal entry fails closed before extraction
+        let dotDotArchive = sandbox.root.appendingPathComponent("traversal-dotdot.tar.gz")
+        try makeCraftedSingleFileTarGz(
+            entryName: "../escape.txt",
+            payload: Data("pwned".utf8),
+            outputURL: dotDotArchive
+        )
+
+        let dotDotBootstrapDest = sandbox.root.appendingPathComponent("sub/bootstrap-dotdot-dest", isDirectory: true)
+        XCTAssertThrowsError(
+            try BootstrapEngineHelpers.extractTarballSafely(archiveURL: dotDotArchive, destinationDir: dotDotBootstrapDest)
+        )
+        XCTAssertFalse(fm.fileExists(atPath: sandbox.root.appendingPathComponent("sub/escape.txt").path))
+
+        let dotDotAssetDest = sandbox.root.appendingPathComponent("sub/asset-dotdot-dest", isDirectory: true)
+        XCTAssertThrowsError(
+            try AssetVerificationHelpers.extractTarGzSafely(archiveURL: dotDotArchive, destinationDir: dotDotAssetDest)
+        )
+        XCTAssertFalse(fm.fileExists(atPath: sandbox.root.appendingPathComponent("sub/escape.txt").path))
+
+        // 3. Crafted .tar.gz containing an external escaping symlink fails closed and cleans up destinationDir
+        let symlinkSrc = sandbox.root.appendingPathComponent("tar-symlink-src", isDirectory: true)
+        let evilRoot = symlinkSrc.appendingPathComponent("evil-pkg", isDirectory: true)
+        try fm.createDirectory(at: evilRoot, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: evilRoot.appendingPathComponent("escape_link").path,
+            withDestinationPath: "../../../outside-target"
+        )
+        let symlinkArchive = sandbox.root.appendingPathComponent("evil-symlink.tar.gz")
+        _ = try runLocalTool("/usr/bin/tar", ["-czf", symlinkArchive.path, "-C", symlinkSrc.path, "evil-pkg"])
+
+        let symlinkBootstrapDest = sandbox.root.appendingPathComponent("extract-bootstrap-symlink", isDirectory: true)
+        XCTAssertThrowsError(
+            try BootstrapEngineHelpers.extractTarballSafely(archiveURL: symlinkArchive, destinationDir: symlinkBootstrapDest)
+        ) { err in
+            guard case BootstrapError.unsafeArchive = err else {
+                return XCTFail("Expected unsafeArchive on escaping symlink, got \(err)")
+            }
+        }
+        XCTAssertFalse(fm.fileExists(atPath: symlinkBootstrapDest.path))
+
+        let symlinkAssetDest = sandbox.root.appendingPathComponent("extract-asset-symlink", isDirectory: true)
+        XCTAssertThrowsError(
+            try AssetVerificationHelpers.extractTarGzSafely(archiveURL: symlinkArchive, destinationDir: symlinkAssetDest)
+        ) { err in
+            guard case NexusDroidError.pathTraversal = err else {
+                return XCTFail("Expected pathTraversal on escaping symlink, got \(err)")
+            }
+        }
+        XCTAssertFalse(fm.fileExists(atPath: symlinkAssetDest.path))
+    }
+
+    // MARK: - 4. Bootstrap Audit/Plan & Disk-Space Pre-Flight (BootstrapCoordinatorActor)
+
+    func testBootstrapAuditPlanEmptySkipReuseAndDiskSpaceFailureGate() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        let coordinator = BootstrapCoordinatorActor(
+            paths: sandbox.paths,
+            environment: sandbox.isolatedEnvironment
+        )
+
+        // 1. Empty isolated sandbox with includeSystemImage: true
+        let emptyPlan = await coordinator.auditAndPlan(options: .init(includeSystemImage: true))
+        XCTAssertTrue(emptyPlan.needsBootstrap)
+        XCTAssertEqual(emptyPlan.missingRequiredCount, 4)
+        XCTAssertEqual(emptyPlan.item("jre")?.action, "install")
+        XCTAssertEqual(emptyPlan.item("cmdline-tools")?.action, "install")
+        XCTAssertEqual(emptyPlan.item("platform-tools")?.action, "install")
+        XCTAssertEqual(emptyPlan.item("emulator")?.action, "install")
+        XCTAssertEqual(emptyPlan.item("system-image")?.action, "install")
+
+        // 2. includeSystemImage: false marks system-image as "skip"
+        let skipImagePlan = await coordinator.auditAndPlan(options: .init(includeSystemImage: false))
+        XCTAssertTrue(skipImagePlan.needsBootstrap)
+        XCTAssertEqual(skipImagePlan.missingRequiredCount, 4)
+        XCTAssertEqual(skipImagePlan.item("system-image")?.action, "skip")
+        XCTAssertEqual(skipImagePlan.item("system-image")?.estimatedMB, 0)
+
+        // 3. Disk-space pre-flight failure gate fails closed BEFORE downloading and leaves zero temp dirs
+        let impossibleDiskOptions = BootstrapOptions(
+            includeSystemImage: true,
+            minimumFreeBytesForImage: Int64.max / 2
+        )
+        let insufficientPlan = await coordinator.auditAndPlan(options: impossibleDiskOptions)
+        XCTAssertFalse(insufficientPlan.diskSpaceSufficient)
+
+        do {
+            _ = try await coordinator.runBootstrap(options: impossibleDiskOptions)
+            XCTFail("Expected insufficientDiskSpace failure before any download")
+        } catch let error as BootstrapError {
+            guard case .insufficientDiskSpace = error else {
+                return XCTFail("Expected BootstrapError.insufficientDiskSpace, got \(error)")
+            }
+        }
+
+        let tmpRoot = sandbox.paths.appSupportDir.appendingPathComponent("tmp", isDirectory: true)
+        let leftoverTmpEntries = (try? fm.contentsOfDirectory(atPath: tmpRoot.path)) ?? []
+        XCTAssertTrue(leftoverTmpEntries.isEmpty, "Failed pre-flight must leave zero temp directories in appSupportDir/tmp/")
+
+        // 4. Populate fake executable binaries + valid fake Java 21 + installed android-33 ramdisk.img -> 100% reuse
+        _ = try createFakeJavaHome(at: sandbox.paths.managedJRESymlinkURL, versionString: "21.0.13.1")
+        try createExecutableScript(at: sandbox.paths.sdkManagerURL)
+        try createExecutableScript(at: sandbox.paths.avdManagerURL)
+        try createExecutableScript(at: sandbox.paths.adbURL)
+        try createExecutableScript(at: sandbox.paths.emulatorURL)
+
+        let sysImageDir = sandbox.paths.sdkRoot
+            .appendingPathComponent("system-images/android-33/google_apis_playstore/arm64-v8a", isDirectory: true)
+        try fm.createDirectory(at: sysImageDir, withIntermediateDirectories: true)
+        try Data("fake-ramdisk-img".utf8).write(to: sysImageDir.appendingPathComponent("ramdisk.img"))
+
+        let reusePlan = await coordinator.auditAndPlan(options: .init(includeSystemImage: true))
+        XCTAssertFalse(reusePlan.needsBootstrap)
+        XCTAssertEqual(reusePlan.missingRequiredCount, 0)
+        XCTAssertEqual(reusePlan.totalEstimatedDownloadMB, 0)
+        for componentID in ["jre", "cmdline-tools", "platform-tools", "emulator", "system-image"] {
+            XCTAssertEqual(
+                reusePlan.item(componentID)?.action,
+                "reuse",
+                "Component '\(componentID)' must be marked reuse when present"
+            )
+        }
+
+        let reuseResult = try await coordinator.runBootstrap(options: .init(includeSystemImage: true))
+        XCTAssertEqual(reuseResult.finalPhase, .ready)
+        XCTAssertTrue(reuseResult.installedComponents.isEmpty)
+        XCTAssertEqual(
+            Set(reuseResult.reusedComponents),
+            Set(["jre", "cmdline-tools", "platform-tools", "emulator", "system-image"])
+        )
+        XCTAssertTrue(reuseResult.doctorReport.sdkReady)
+        XCTAssertTrue(reuseResult.doctorReport.jbrDetected)
+    }
+
+    // MARK: - 5. AssetBootstrapEngine (Catalog, Lockfile, Staging Fallback, Local Import & Remove)
+
+    func testBuiltInAssetCatalogAndVerificationHelpers() throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        XCTAssertEqual(BuiltInAssetCatalog.all.count, 4)
+        XCTAssertEqual(
+            Set(BuiltInAssetCatalog.all.map(\.id)),
+            Set([.magisk, .rootAVD, .cmfa, .adbkeyboard])
+        )
+
+        let lowerHexChars = CharacterSet(charactersIn: "0123456789abcdef")
+        for spec in BuiltInAssetCatalog.all {
+            XCTAssertTrue(spec.primaryURL.hasPrefix("https://"), "\(spec.id.rawValue) primaryURL must use https://")
+            XCTAssertEqual(spec.expectedSHA256.count, 64, "\(spec.id.rawValue) SHA-256 must be 64 hex chars")
+            XCTAssertTrue(
+                spec.expectedSHA256.unicodeScalars.allSatisfy { lowerHexChars.contains($0) },
+                "\(spec.id.rawValue) SHA-256 must be lowercase hex"
+            )
+            XCTAssertGreaterThan(spec.expectedSizeBytes, 0, "\(spec.id.rawValue) expectedSizeBytes must be > 0")
+            let url = try XCTUnwrap(URL(string: spec.primaryURL))
+            XCTAssertNoThrow(
+                try AssetVerificationHelpers.validateDownloadURL(
+                    url,
+                    allowedHosts: Set(spec.allowedHosts),
+                    allowAnyHTTPSMirror: false
+                )
+            )
+        }
+
+        // AssetVerificationHelpers.validateDownloadURL checks
+        XCTAssertThrowsError(
+            try AssetVerificationHelpers.validateDownloadURL(
+                try XCTUnwrap(URL(string: "http://github.com/topjohnwu/Magisk/releases/download/v28.1/Magisk.apk")),
+                allowedHosts: ["github.com"],
+                allowAnyHTTPSMirror: true
+            )
+        )
+        XCTAssertThrowsError(
+            try AssetVerificationHelpers.validateDownloadURL(
+                try XCTUnwrap(URL(string: "https://mirror.untrusted.example/Magisk.apk")),
+                allowedHosts: ["github.com"],
+                allowAnyHTTPSMirror: false
+            )
+        )
+        XCTAssertNoThrow(
+            try AssetVerificationHelpers.validateDownloadURL(
+                try XCTUnwrap(URL(string: "https://mirror.trusted-override.example/Magisk.apk")),
+                allowedHosts: ["github.com"],
+                allowAnyHTTPSMirror: true
+            )
+        )
+
+        // AssetVerificationHelpers.verifySHA256 pass & tampered auto-delete
+        let data = Data("verified-asset-bytes".utf8)
+        let expectedHex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+
+        let okFile = sandbox.root.appendingPathComponent("ok-asset.apk")
+        try data.write(to: okFile, options: .atomic)
+        XCTAssertEqual(try AssetVerificationHelpers.verifySHA256(of: okFile, expectedHex: expectedHex), expectedHex)
+        XCTAssertTrue(fm.fileExists(atPath: okFile.path))
+
+        let tamperedFile = sandbox.root.appendingPathComponent("tampered-asset.apk")
+        try Data("tampered-asset-bytes".utf8).write(to: tamperedFile, options: .atomic)
+        XCTAssertThrowsError(try AssetVerificationHelpers.verifySHA256(of: tamperedFile, expectedHex: expectedHex))
+        XCTAssertFalse(fm.fileExists(atPath: tamperedFile.path), "Tampered download must be deleted by verifySHA256")
+    }
+
+    func testAssetBootstrapStatusesStagingFallbackLocalImportVerifyAndRemove() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+
+        let engine = AssetBootstrapEngine(paths: sandbox.paths)
+
+        // 1. Empty sandbox -> all 4 assets report "missing"
+        let initialStatuses = await engine.listStatuses()
+        XCTAssertEqual(initialStatuses.count, 4)
+        for status in initialStatuses {
+            XCTAssertFalse(status.installed)
+            XCTAssertEqual(status.source, "missing")
+            XCTAssertNil(status.localPath)
+        }
+
+        // 2. Populate stagingAssetsDir only -> reports "stagingFallback" and removeAsset NEVER touches staging files
+        let stagingDir = sandbox.paths.stagingAssetsDir
+        let stagedMagisk = stagingDir.appendingPathComponent("magisk.apk")
+        let stagedCMFA = stagingDir.appendingPathComponent("cmfa.apk")
+        let stagedADBKeyboard = stagingDir.appendingPathComponent("ADBKeyboard.apk")
+        let stagedRootAVDScript = stagingDir.appendingPathComponent("rootAVD/rootAVD.sh")
+
+        try fm.createDirectory(at: stagedRootAVDScript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("staged-magisk".utf8).write(to: stagedMagisk)
+        try Data("staged-cmfa".utf8).write(to: stagedCMFA)
+        try Data("staged-adbkeyboard".utf8).write(to: stagedADBKeyboard)
+        try Data("#!/bin/sh\necho staged\n".utf8).write(to: stagedRootAVDScript)
+
+        let fallbackStatuses = await engine.listStatuses()
+        for status in fallbackStatuses {
+            XCTAssertTrue(status.installed)
+            XCTAssertEqual(status.source, "stagingFallback")
+        }
+
+        for id in ManagedAssetID.allCases {
+            try await engine.removeAsset(id)
+        }
+        XCTAssertTrue(fm.fileExists(atPath: stagedMagisk.path))
+        XCTAssertTrue(fm.fileExists(atPath: stagedCMFA.path))
+        XCTAssertTrue(fm.fileExists(atPath: stagedADBKeyboard.path))
+        XCTAssertTrue(fm.fileExists(atPath: stagedRootAVDScript.path))
+
+        // 3. importLocalAsset: rejects mismatched SHA-256 when allowUnverifiedChecksum == false
+        let localSourceAPK = sandbox.root.appendingPathComponent("custom-local-adbkeyboard.apk")
+        let localBytes = Data("custom-local-adbkeyboard-payload".utf8)
+        let localSHA = SHA256.hash(data: localBytes).map { String(format: "%02x", $0) }.joined()
+        try localBytes.write(to: localSourceAPK, options: .atomic)
+
+        do {
+            _ = try await engine.importLocalAsset(.adbkeyboard, from: localSourceAPK, allowUnverifiedChecksum: false)
+            XCTFail("Expected importLocalAsset to reject mismatched SHA-256 when allowUnverifiedChecksum == false")
+        } catch {}
+        XCTAssertFalse(fm.fileExists(atPath: engine.assetsDir.appendingPathComponent("adbkeyboard.apk").path))
+
+        // 4. importLocalAsset: succeeds when allowUnverifiedChecksum == true and writes manifest.lock.json with 0600
+        let importedStatus = try await engine.importLocalAsset(
+            .adbkeyboard,
+            from: localSourceAPK,
+            allowUnverifiedChecksum: true
+        )
+        let managedAPKURL = engine.assetsDir.appendingPathComponent("adbkeyboard.apk")
+        XCTAssertTrue(importedStatus.installed)
+        XCTAssertEqual(importedStatus.source, "managed")
+        XCTAssertEqual(importedStatus.localPath, managedAPKURL.path)
+        XCTAssertEqual(importedStatus.verifiedSHA256, localSHA)
+        XCTAssertFalse(importedStatus.checksumValid)
+
+        XCTAssertTrue(fm.fileExists(atPath: engine.lockFileURL.path))
+        let lockAttrs = try fm.attributesOfItem(atPath: engine.lockFileURL.path)
+        let lockPerms = (lockAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(lockPerms & 0o777, 0o600, "manifest.lock.json must be written with 0600 permissions")
+
+        let decodedLock = try JSONDecoder().decode(AssetManifestLock.self, from: Data(contentsOf: engine.lockFileURL))
+        let lockEntry = try XCTUnwrap(decodedLock.entries[ManagedAssetID.adbkeyboard.rawValue])
+        XCTAssertTrue(lockEntry.unverifiedLocalImport)
+        XCTAssertEqual(lockEntry.sha256, localSHA)
+
+        // 5. verifyAll() detects tampered managed file bytes (digest diverges from recorded lockfile & catalog)
+        let tamperedBytes = Data("tampered-after-install-payload".utf8)
+        let tamperedSHA = SHA256.hash(data: tamperedBytes).map { String(format: "%02x", $0) }.joined()
+        try tamperedBytes.write(to: managedAPKURL, options: .atomic)
+
+        let verifiedStatuses = await engine.verifyAll()
+        let verifiedADB = try XCTUnwrap(verifiedStatuses.first { $0.id == .adbkeyboard })
+        XCTAssertEqual(verifiedADB.source, "managed")
+        XCTAssertFalse(verifiedADB.checksumValid)
+        XCTAssertEqual(verifiedADB.verifiedSHA256, tamperedSHA)
+        XCTAssertNotEqual(verifiedADB.verifiedSHA256, lockEntry.sha256)
+
+        // 6. removeAsset() removes ONLY the managed copy + lock entry, leaving source & staging fallback intact
+        try await engine.removeAsset(.adbkeyboard)
+        XCTAssertFalse(fm.fileExists(atPath: managedAPKURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: localSourceAPK.path))
+        XCTAssertTrue(fm.fileExists(atPath: stagedADBKeyboard.path))
+
+        let lockAfterRemove = try JSONDecoder().decode(AssetManifestLock.self, from: Data(contentsOf: engine.lockFileURL))
+        XCTAssertNil(lockAfterRemove.entries[ManagedAssetID.adbkeyboard.rawValue])
+
+        let postRemoveStatuses = await engine.listStatuses()
+        let postRemoveADB = try XCTUnwrap(postRemoveStatuses.first { $0.id == .adbkeyboard })
+        XCTAssertEqual(postRemoveADB.source, "stagingFallback")
+    }
+}

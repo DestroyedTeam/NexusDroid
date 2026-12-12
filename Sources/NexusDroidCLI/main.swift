@@ -36,6 +36,72 @@ enum Output {
     static func padded(_ value: String, _ width: Int) -> String {
         value.count >= width ? value : value + String(repeating: " ", count: width - value.count)
     }
+
+    /// One compact JSON object per line (`{"data":...,"event":"..."}`) for streaming consumers.
+    static func ndjson<T: Encodable>(event: String, data: T) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        guard var bytes = try? encoder.encode(NDJSONEnvelope(event: event, data: data)) else { return }
+        bytes.append(0x0A)
+        FileHandle.standardOutput.write(bytes)
+    }
+
+    static func humanBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    static func assetProgress(id: ManagedAssetID, fraction: Double, received: Int64, total: Int64, throttle: ProgressThrottle) {
+        let percent = Int((max(0, min(1, fraction)) * 100).rounded())
+        guard throttle.shouldEmit("\(id.rawValue)|\(percent / 5)") else { return }
+        var line = "[assets] \(id.rawValue): \(percent)%"
+        if total > 0 { line += " (\(humanBytes(received)) / \(humanBytes(total)))" }
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+    }
+
+    /// Streams one bootstrap progress event: NDJSON on stdout (`--json`) or a
+    /// `[step/total] (pct%) phase: message` line on stderr. Secrets are redacted either way.
+    static func bootstrapProgress(_ event: BootstrapProgressEvent, json: Bool, throttle: ProgressThrottle) {
+        let safe = BootstrapProgressEvent(
+            phase: event.phase,
+            stepIndex: event.stepIndex,
+            totalSteps: event.totalSteps,
+            fraction: event.fraction,
+            message: SecretRedactor.redact(event.message),
+            bytesDownloaded: event.bytesDownloaded,
+            bytesTotal: event.bytesTotal
+        )
+        let percent = Int((max(0, min(1, safe.fraction)) * 100).rounded())
+        guard throttle.shouldEmit("\(safe.phase.rawValue)|\(safe.stepIndex)|\(percent)|\(safe.message)") else { return }
+        if json {
+            ndjson(event: "progress", data: safe)
+            return
+        }
+        var line = "[\(safe.stepIndex)/\(safe.totalSteps)] (\(percent)%) \(safe.phase.rawValue): \(safe.message)"
+        if let done = safe.bytesDownloaded, let total = safe.bytesTotal, total > 0 {
+            line += " (\(humanBytes(done)) / \(humanBytes(total)))"
+        }
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+    }
+}
+
+struct NDJSONEnvelope<T: Encodable>: Encodable {
+    let event: String
+    let data: T
+}
+
+/// De-duplicates high-frequency progress callbacks (safe to call from any thread).
+final class ProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastKey: String?
+
+    func shouldEmit(_ key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if lastKey == key { return false }
+        lastKey = key
+        return true
+    }
 }
 
 // MARK: - Argument parsing
@@ -276,6 +342,17 @@ struct TileReport: Codable {
     var warning: String?
 }
 
+struct BootstrapErrorPayload: Codable {
+    var ok: Bool = false
+    var message: String
+}
+
+struct AssetRemoveReport: Codable {
+    var ok: Bool = true
+    var id: String
+    var removed: Bool
+}
+
 struct ProtectionReport: Codable {
     var ok: Bool = true
     var avd: String
@@ -305,6 +382,10 @@ enum CLI {
             return 0
         case "doctor":
             return try await doctor(args: args, json: json)
+        case "bootstrap":
+            return try await bootstrap(args: args, json: json)
+        case "assets":
+            return try await assets(args: args, json: json)
         case "list":
             return try await list(args: args, json: json)
         case "create":
@@ -365,43 +446,534 @@ enum CLI {
     // MARK: Doctor
 
     private static func doctor(args: Args, json: Bool) async throws -> Int32 {
+        if args.flag("--help", "-h") {
+            print(doctorHelpText)
+            return 0
+        }
+        if args.flag("--fix") {
+            return try await doctorFix(args: args, json: json)
+        }
         try args.ensureEmpty("doctor")
         let service = NexusDroidService()
         let report = service.runDoctor()
         if json {
             try Output.json(report)
         } else {
-            print("Nexus Droid Doctor")
-            for check in report.checks {
-                print("  \(check.ok ? "✓" : "✗") \(Output.padded(check.name, 18)) \(check.detail)")
-            }
-            print("")
-            print("Installed system images (\(report.installedImages.count)):")
-            if report.installedImages.isEmpty {
-                print("  (none)")
-            } else {
-                for image in report.installedImages {
-                    print("  \(image.isInstalled ? "✓" : "·") \(image.packageID)")
-                }
-            }
-            print("")
-            print("Protected AVDs: \(report.protectedAVDs.joined(separator: ", "))")
-            print("")
-            print("SDK ready: \(report.sdkReady ? "yes" : "no")")
-            print("JBR detected: \(report.jbrDetected ? "yes" : "no")")
-            print("Protected AVD states (\(report.protectedAVDStates.count)):")
-            if report.protectedAVDStates.isEmpty {
-                print("  (none)")
-            } else {
-                for state in report.protectedAVDStates {
-                    print("  \(state.name) [\(state.protectionState)]")
-                    print("    config.ini SHA-256: \(state.iniSHA256 ?? "missing")")
-                    print("    config SHA-256: \(state.configSHA256 ?? "missing")")
-                }
-            }
-            print("Overall: \(report.allCriticalOK ? "OK" : "ATTENTION NEEDED")")
+            printDoctorReport(report)
         }
         return 0
+    }
+
+    private static func printDoctorReport(_ report: DoctorReport) {
+        print("Nexus Droid Doctor")
+        for check in report.checks {
+            print("  \(check.ok ? "✓" : "✗") \(Output.padded(check.name, 18)) \(check.detail)")
+        }
+        print("")
+        print("Installed system images (\(report.installedImages.count)):")
+        if report.installedImages.isEmpty {
+            print("  (none)")
+        } else {
+            for image in report.installedImages {
+                print("  \(image.isInstalled ? "✓" : "·") \(image.packageID)")
+            }
+        }
+        print("")
+        print("Protected AVDs: \(report.protectedAVDs.joined(separator: ", "))")
+        print("")
+        print("SDK ready: \(report.sdkReady ? "yes" : "no")")
+        print("JBR detected: \(report.jbrDetected ? "yes" : "no")")
+        print("Protected AVD states (\(report.protectedAVDStates.count)):")
+        if report.protectedAVDStates.isEmpty {
+            print("  (none)")
+        } else {
+            for state in report.protectedAVDStates {
+                print("  \(state.name) [\(state.protectionState)]")
+                print("    config.ini SHA-256: \(state.iniSHA256 ?? "missing")")
+                print("    config SHA-256: \(state.configSHA256 ?? "missing")")
+            }
+        }
+        print("Overall: \(report.allCriticalOK ? "OK" : "ATTENTION NEEDED")")
+    }
+
+    private static let doctorHelpText = """
+        nexus-droid doctor — Check (and optionally repair) the Android SDK + Java toolchain
+
+        USAGE:
+          nexus-droid doctor [--json]
+          nexus-droid doctor --fix [--skip-image] [--image <pkg>] [--proxy <url>] [--sdk-root <dir>] [--yes] [--json]
+
+        OPTIONS:
+          --fix                 Install only the missing required components (Java 17+ runtime,
+                                cmdline-tools, platform-tools, emulator). Nothing is downloaded when
+                                everything is already ready.
+          --skip-image          Never install a system image (default for --fix)
+          --image <pkg>         Also install this system image package
+          --proxy <url>         http://, https:// or socks5:// proxy for downloads
+          --sdk-root <dir>      Target Android SDK root
+          --yes                 Non-interactive confirmation (required when stdin is not a TTY)
+          -h, --help            Show this help
+        """
+
+    private static func doctorFix(args: Args, json: Bool) async throws -> Int32 {
+        let skipImage = args.flag("--skip-image")
+        let image = try stringOption(args, ["--image"], label: "--image")
+        let proxy = try stringOption(args, ["--proxy"], label: "--proxy")
+        let sdkRoot = try stringOption(args, ["--sdk-root"], label: "--sdk-root")
+        let yes = args.flag("--yes")
+        try args.ensureEmpty("doctor --fix")
+        if skipImage, image != nil {
+            throw CLIError.usage("Use either --skip-image or --image <pkg>, not both.")
+        }
+
+        var options = BootstrapOptions()
+        options.sdkRootOverride = sdkRoot
+        options.proxyURL = proxy
+        options.includeSystemImage = (image != nil)
+        if let image { options.systemImagePackage = image }
+
+        let service = NexusDroidService()
+        let plan = await service.auditBootstrap(options: options)
+        if plan.missingRequiredCount == 0, image == nil {
+            let report = SDKLocator.runDoctor(paths: service.effectivePaths(sdkRootOverride: sdkRoot))
+            if json {
+                try Output.json(report)
+            } else {
+                print("All required SDK & Java components are already ready.")
+            }
+            return 0
+        }
+
+        let needsDownload = plan.items.contains { $0.action == BootstrapPlanItem.actionInstall }
+        if needsDownload {
+            try confirmBootstrap(plan: plan, yes: yes, json: json, context: "doctor --fix")
+        }
+
+        let throttle = ProgressThrottle()
+        let result = try await runBootstrapStreaming(
+            service: service,
+            options: options,
+            assetIDs: [],
+            assetMirror: nil,
+            json: json,
+            streamProgress: !json,
+            throttle: throttle
+        )
+        if json {
+            try Output.json(result.doctorReport)
+        } else {
+            printDoctorReport(result.doctorReport)
+        }
+        return result.finalPhase == .ready ? 0 : 1
+    }
+
+    // MARK: Bootstrap
+
+    private static let bootstrapHelpText = """
+        nexus-droid bootstrap — Provision a private Java runtime, Android SDK tooling and optional assets
+        (no Android Studio required)
+
+        USAGE:
+          nexus-droid bootstrap [options] [--json]
+
+        OPTIONS:
+          --skip-image          Do not install a system image
+          --image <pkg>         System image package (default \(BootstrapOptions.defaultSystemImagePackage))
+          --proxy <url>         http://, https:// or socks5:// proxy for downloads
+          --mirror <https-url>  HTTPS mirror for cmdline-tools and managed asset downloads
+                                (official checksums are still enforced)
+          --sdk-root <dir>      Target Android SDK root
+          --assets <list>       all | none | comma-separated ids: magisk, rootAVD, cmfa, adbkeyboard
+                                (default none)
+          --plan-only, --dry-run
+                                Audit and print the plan without downloading anything
+          --force               Reinstall components even when they already look valid
+          --yes                 Non-interactive confirmation (required when stdin is not a TTY)
+          -h, --help            Show this help
+
+        OUTPUT:
+          text   [step/total] (pct%) phase: message progress on stderr + a summary table on stdout
+          --json one {"event":"progress","data":...} object per line, then {"event":"result","data":...}
+                 (with --plan-only: the pretty-printed plan object)
+
+        EXIT CODES:
+          0 bootstrap finished in the 'ready' phase (or plan printed)   1 failed/cancelled   2 usage error
+        """
+
+    private static func bootstrap(args: Args, json: Bool) async throws -> Int32 {
+        let helpLong = args.flag("--help")
+        let helpShort = args.flag("-h")
+        if helpLong || helpShort {
+            print(bootstrapHelpText)
+            return 0
+        }
+        let skipImage = args.flag("--skip-image")
+        let image = try stringOption(args, ["--image"], label: "--image")
+        let proxy = try stringOption(args, ["--proxy"], label: "--proxy")
+        let mirror = try stringOption(args, ["--mirror"], label: "--mirror")
+        let sdkRoot = try stringOption(args, ["--sdk-root"], label: "--sdk-root")
+        let assetsRaw = try stringOption(args, ["--assets"], label: "--assets")
+        let planOnlyFlag = args.flag("--plan-only")
+        let dryRunFlag = args.flag("--dry-run")
+        let planOnly = planOnlyFlag || dryRunFlag
+        let force = args.flag("--force")
+        let yes = args.flag("--yes")
+        try args.ensureEmpty("bootstrap")
+        if skipImage, image != nil {
+            throw CLIError.usage("Use either --skip-image or --image <pkg>, not both.")
+        }
+        let assetIDs = try parseAssetIDs(assetsRaw, allowNone: true)
+
+        var options = BootstrapOptions()
+        options.sdkRootOverride = sdkRoot
+        options.includeSystemImage = !skipImage
+        if let image { options.systemImagePackage = image }
+        options.proxyURL = proxy
+        options.mirrorBaseURL = mirror
+        options.forceReinstall = force
+
+        let service = NexusDroidService()
+        let plan = await service.auditBootstrap(options: options)
+
+        if planOnly {
+            if json {
+                try Output.json(plan)
+            } else {
+                print(planSummary(plan))
+                if !assetIDs.isEmpty {
+                    print("  Managed assets to fetch: \(assetIDs.map(\.rawValue).joined(separator: ", "))")
+                }
+            }
+            return 0
+        }
+
+        let needsDownload = !assetIDs.isEmpty
+            || plan.items.contains { $0.action == BootstrapPlanItem.actionInstall }
+        if needsDownload {
+            try confirmBootstrap(plan: plan, yes: yes, json: json, context: "bootstrap", assetIDs: assetIDs)
+        }
+
+        let throttle = ProgressThrottle()
+        let result = try await runBootstrapStreaming(
+            service: service,
+            options: options,
+            assetIDs: assetIDs,
+            assetMirror: mirror,
+            json: json,
+            streamProgress: true,
+            throttle: throttle
+        )
+        if json {
+            Output.ndjson(event: "result", data: result)
+        } else {
+            printBootstrapSummary(result)
+        }
+        return result.finalPhase == .ready ? 0 : 1
+    }
+
+    /// Runs the service bootstrap with live progress and Ctrl-C → graceful cancellation.
+    private static func runBootstrapStreaming(
+        service: NexusDroidService,
+        options: BootstrapOptions,
+        assetIDs: [ManagedAssetID],
+        assetMirror: String?,
+        json: Bool,
+        streamProgress: Bool,
+        throttle: ProgressThrottle
+    ) async throws -> BootstrapResult {
+        signal(SIGINT, SIG_IGN)
+        let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        interrupt.setEventHandler {
+            Output.error("Interrupt received — cancelling bootstrap…")
+            Task { await service.cancelBootstrap() }
+        }
+        interrupt.resume()
+        defer {
+            interrupt.cancel()
+            signal(SIGINT, SIG_DFL)
+        }
+
+        var handler: BootstrapProgressHandler?
+        if streamProgress {
+            handler = { @Sendable event in
+                Output.bootstrapProgress(event, json: json, throttle: throttle)
+            }
+        }
+        do {
+            return try await service.runBootstrap(
+                options: options,
+                assetIDs: assetIDs,
+                customAssetMirrorPrefix: assetMirror,
+                onProgress: handler
+            )
+        } catch {
+            let message = error is CancellationError ? "Bootstrap cancelled." : error.localizedDescription
+            let safe = SecretRedactor.redact(message)
+            if json {
+                Output.ndjson(event: "error", data: BootstrapErrorPayload(message: safe))
+            }
+            throw CLIError.failure(safe)
+        }
+    }
+
+    private static func planSummary(_ plan: BootstrapPlan) -> String {
+        var lines: [String] = ["Nexus Droid Bootstrap Plan"]
+        lines.append("  SDK root:   \(plan.sdkRoot)")
+        lines.append("  Java home:  \(plan.javaHome ?? "(none — a private Temurin JRE will be installed)")")
+        if let proxy = plan.detectedProxy {
+            lines.append("  Proxy:      \(SecretRedactor.redact(proxy))")
+        }
+        lines.append(
+            "  Disk:       \(Output.humanBytes(plan.availableDiskBytes)) available, "
+                + "\(plan.minimumRequiredDiskBytes > 0 ? Output.humanBytes(plan.minimumRequiredDiskBytes) : "no minimum") required "
+                + "(\(plan.diskSpaceSufficient ? "sufficient" : "INSUFFICIENT"))"
+        )
+        lines.append("  Items:")
+        for item in plan.items {
+            let marker: String
+            switch item.action {
+            case BootstrapPlanItem.actionInstall: marker = "↓ install"
+            case BootstrapPlanItem.actionReuse: marker = "✓ reuse  "
+            default: marker = "· skip   "
+            }
+            let size = item.estimatedMB > 0 ? " ~\(item.estimatedMB) MB" : ""
+            lines.append("    \(marker) \(Output.padded(item.id, 18)) \(item.title)\(size)")
+        }
+        lines.append("  Missing required components: \(plan.missingRequiredCount)")
+        lines.append("  Estimated download: ~\(plan.totalEstimatedDownloadMB) MB")
+        return lines.joined(separator: "\n")
+    }
+
+    /// Shows the plan and asks for confirmation on a TTY; scripts must pass `--yes`.
+    private static func confirmBootstrap(
+        plan: BootstrapPlan,
+        yes: Bool,
+        json: Bool,
+        context: String,
+        assetIDs: [ManagedAssetID] = []
+    ) throws {
+        if yes {
+            if !json {
+                Output.error(planSummary(plan))
+            }
+            return
+        }
+        guard isatty(STDIN_FILENO) != 0 else {
+            throw CLIError.usage(
+                "'nexus-droid \(context)' downloads software and needs confirmation: re-run with --yes "
+                    + "(or preview with --plan-only)."
+            )
+        }
+        var summary = planSummary(plan)
+        if !assetIDs.isEmpty {
+            summary += "\n  Managed assets to fetch: \(assetIDs.map(\.rawValue).joined(separator: ", "))"
+        }
+        FileHandle.standardError.write(Data((summary + "\nProceed? [y/N] ").utf8))
+        let answer = readLine(strippingNewline: true)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard answer == "y" || answer == "yes" else {
+            throw CLIError.failure("Aborted by user.")
+        }
+    }
+
+    private static func printBootstrapSummary(_ result: BootstrapResult) {
+        print("")
+        print("Bootstrap result: \(result.finalPhase.rawValue)")
+        print("  \(Output.padded("sdkReady", 22)) \(result.doctorReport.sdkReady ? "yes" : "no")")
+        print("  \(Output.padded("jbrDetected", 22)) \(result.doctorReport.jbrDetected ? "yes" : "no")")
+        print("  \(Output.padded("installedComponents", 22)) \(result.installedComponents.isEmpty ? "(none)" : result.installedComponents.joined(separator: ", "))")
+        print("  \(Output.padded("reusedComponents", 22)) \(result.reusedComponents.isEmpty ? "(none)" : result.reusedComponents.joined(separator: ", "))")
+        print("  \(Output.padded("sdkRoot", 22)) \(result.sdkRoot)")
+        print("  \(Output.padded("javaHome", 22)) \(result.javaHome ?? "(none)")")
+        if let message = result.errorMessage {
+            print("  \(Output.padded("error", 22)) \(SecretRedactor.redact(message))")
+        }
+    }
+
+    // MARK: Managed assets
+
+    private static let assetsHelpText = """
+        nexus-droid assets — Manage SHA-256 pinned helper assets (Magisk, rootAVD, CMFA, ADBKeyboard)
+
+        USAGE:
+          nexus-droid assets list [--json]
+          nexus-droid assets fetch <id|all|id1,id2> [--mirror <https-url>] [--json]
+          nexus-droid assets verify [--json]
+          nexus-droid assets import <id> <file-path> [--allow-unverified] [--json]
+          nexus-droid assets remove <id> [--json]
+
+        IDS:
+          magisk  rootAVD  cmfa  adbkeyboard
+
+        NOTES:
+          list      Show id, version, installed, source, checksumValid, size and local path
+          fetch     Download and SHA-256 verify the asset(s) into the managed assets directory
+          verify    Re-hash every installed asset; exit 0 only if all are valid, otherwise 1
+          import    Install a local offline file (rejected on checksum mismatch unless --allow-unverified)
+          remove    Delete a managed asset (the legacy staging directory is never touched)
+          -h, --help  Show this help
+        """
+
+    private static func assets(args: Args, json: Bool) async throws -> Int32 {
+        if args.flag("--help", "-h") {
+            print(assetsHelpText)
+            return 0
+        }
+        guard let subcommand = args.next() else {
+            throw CLIError.usage("Missing assets subcommand. Choose from: list, fetch, verify, import, remove.")
+        }
+        let service = NexusDroidService()
+        switch subcommand {
+        case "list":
+            try args.ensureEmpty("assets list")
+            let statuses = await service.listManagedAssets()
+            try emitAssetStatuses(statuses, json: json)
+            return 0
+
+        case "verify":
+            try args.ensureEmpty("assets verify")
+            let statuses = await service.verifyManagedAssets()
+            try emitAssetStatuses(statuses, json: json)
+            let managedInstalled = statuses.filter { $0.installed && $0.source == "managed" }
+            let allManagedValid = managedInstalled.allSatisfy(\.checksumValid)
+            if !json {
+                let legacyMismatches = statuses.filter { $0.installed && $0.source == "stagingFallback" && !$0.checksumValid }
+                if !legacyMismatches.isEmpty {
+                    let ids = legacyMismatches.map(\.id.rawValue).joined(separator: ", ")
+                    print("Note: legacy staging fallback assets (\(ids)) differ from pinned upstream SHA-256; run 'nexus-droid assets fetch \(ids)' to install verified managed copies.")
+                }
+                if !allManagedValid {
+                    Output.error("One or more installed managed assets failed SHA-256 verification.")
+                }
+            }
+            return allManagedValid ? 0 : 1
+
+        case "fetch":
+            let mirror = try stringOption(args, ["--mirror"], label: "--mirror")
+            let target = try args.requireNext("asset id (or 'all')")
+            try args.ensureEmpty("assets fetch")
+            let ids = try parseAssetIDs(target, allowNone: false)
+            let throttle = ProgressThrottle()
+            var progress: (@Sendable (ManagedAssetID, Double, Int64, Int64) -> Void)?
+            if !json {
+                progress = { @Sendable id, fraction, received, total in
+                    Output.assetProgress(id: id, fraction: fraction, received: received, total: total, throttle: throttle)
+                }
+            }
+            let statuses = try await service.fetchManagedAssets(
+                ids,
+                customMirrorPrefix: mirror,
+                onProgress: progress
+            )
+            try emitAssetStatuses(statuses, json: json)
+            return statuses.allSatisfy(\.checksumValid) ? 0 : 1
+
+        case "import":
+            let allowUnverified = args.flag("--allow-unverified")
+            let rawID = try args.requireNext("asset id")
+            let file = try args.requireNext("file path")
+            try args.ensureEmpty("assets import")
+            guard let id = ManagedAssetID.allCases.first(where: { $0.rawValue.lowercased() == rawID.lowercased() }) else {
+                throw CLIError.usage("Unknown asset '\(rawID)'. Choose from: \(assetIDList).")
+            }
+            let status = try await service.importManagedAsset(
+                id,
+                from: expandPath(file),
+                allowUnverifiedChecksum: allowUnverified
+            )
+            if json {
+                try Output.json(status)
+            } else {
+                print("Imported \(status.id.rawValue) → \(status.localPath ?? "(unknown)")")
+                print("  checksumValid: \(status.checksumValid ? "yes" : "NO (unverified local import)")")
+            }
+            return 0
+
+        case "remove":
+            let rawID = try args.requireNext("asset id")
+            try args.ensureEmpty("assets remove")
+            guard let id = ManagedAssetID.allCases.first(where: { $0.rawValue.lowercased() == rawID.lowercased() }) else {
+                throw CLIError.usage("Unknown asset '\(rawID)'. Choose from: \(assetIDList).")
+            }
+            try await service.removeManagedAsset(id)
+            if json {
+                try Output.json(AssetRemoveReport(id: id.rawValue, removed: true))
+            } else {
+                print("Removed managed asset \(id.rawValue).")
+            }
+            return 0
+
+        default:
+            throw CLIError.usage(
+                "Unknown assets subcommand '\(subcommand)'. Choose from: list, fetch, verify, import, remove."
+            )
+        }
+    }
+
+    private static var assetIDList: String {
+        ManagedAssetID.allCases.map(\.rawValue).joined(separator: ", ")
+    }
+
+    private static func emitAssetStatuses(_ statuses: [ManagedAssetStatus], json: Bool) throws {
+        if json {
+            try Output.json(statuses)
+            return
+        }
+        print(
+            [
+                Output.padded("ID", 12), Output.padded("VERSION", 12), Output.padded("INSTALLED", 10),
+                Output.padded("SOURCE", 16), Output.padded("CHECKSUM", 9), Output.padded("SIZE", 10), "PATH"
+            ].joined(separator: " ")
+        )
+        for status in statuses {
+            let checksum = status.installed ? (status.checksumValid ? "valid" : "INVALID") : "-"
+            print(
+                [
+                    Output.padded(status.id.rawValue, 12),
+                    Output.padded(status.version, 12),
+                    Output.padded(status.installed ? "yes" : "no", 10),
+                    Output.padded(status.source, 16),
+                    Output.padded(checksum, 9),
+                    Output.padded(Output.humanBytes(status.expectedSizeBytes), 10),
+                    status.localPath ?? "-"
+                ].joined(separator: " ")
+            )
+        }
+    }
+
+    /// `all`, `none` (when allowed), a single id, or a comma-separated id list (case-insensitive, de-duplicated).
+    private static func parseAssetIDs(_ raw: String?, allowNone: Bool) throws -> [ManagedAssetID] {
+        guard let raw else { return [] }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch normalized.lowercased() {
+        case "all":
+            return ManagedAssetID.allCases
+        case "none", "":
+            guard allowNone else {
+                throw CLIError.usage("Provide an asset id, a comma-separated list, or 'all' (ids: \(assetIDList)).")
+            }
+            return []
+        default:
+            var result: [ManagedAssetID] = []
+            for part in normalized.split(separator: ",", omittingEmptySubsequences: true) {
+                let token = part.trimmingCharacters(in: .whitespaces).lowercased()
+                guard let id = ManagedAssetID.allCases.first(where: { $0.rawValue.lowercased() == token }) else {
+                    throw CLIError.usage("Unknown asset '\(part)'. Choose from: \(assetIDList), all.")
+                }
+                if !result.contains(id) { result.append(id) }
+            }
+            return result
+        }
+    }
+
+    /// Reads a required-value string option, rejecting a dangling flag with an empty value.
+    private static func stringOption(_ args: Args, _ names: [String], label: String) throws -> String? {
+        guard let value = args.option(names) else { return nil }
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CLIError.usage("Option \(label) requires a value.")
+        }
+        return value
     }
 
     // MARK: Listing
@@ -1833,6 +2405,14 @@ enum CLI {
 
             COMMANDS:
               doctor                 Check Android SDK tooling and system images
+                  --fix [--skip-image] [--image <pkg>] [--proxy <url>] [--sdk-root <dir>] [--yes]
+                                     Install only missing required Java/SDK components
+              bootstrap              Provision a private Java runtime + Android SDK (no Android Studio)
+                  --skip-image --image <pkg> --proxy <url> --mirror <https-url> --sdk-root <dir>
+                  --assets all|none|<id1,id2> --plan-only|--dry-run --force --yes
+              assets <subcommand>    Manage SHA-256 pinned helper assets (magisk, rootAVD, cmfa, adbkeyboard)
+                  list | fetch <id|all> [--mirror <url>] | verify | import <id> <file> [--allow-unverified]
+                  | remove <id>
               list                   List AVD instances
               create <name>          Create an AVD
                   --preset <id>      lightweight-google | packet-capture | minimal-automation | custom

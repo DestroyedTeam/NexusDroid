@@ -1530,13 +1530,27 @@ struct SettingsDoctorSheet: View {
                     // SDK Doctor Checks Card
                     LiquidGlassCard(padding: 14) {
                         VStack(alignment: .leading, spacing: 10) {
+                            let needsBootstrapFix = !(viewModel.doctorReport?.sdkReady ?? true)
+                                || !(viewModel.doctorReport?.jbrDetected ?? true)
                             NexusSectionHeader(
                                 s.doctorTitle,
                                 subtitle: (viewModel.doctorReport?.allCriticalOK ?? false) ? s.doctorAllCriticalOK : s.doctorIssuesFound,
                                 systemImage: "checkmark.seal.fill"
                             ) {
-                                NexusActionButton(s.doctorOpenSDKFolder, systemImage: "folder", variant: .secondary, size: .mini) {
-                                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: viewModel.service.paths.sdkRoot.path)
+                                HStack(spacing: 6) {
+                                    NexusActionButton(
+                                        needsBootstrapFix
+                                            ? localization.tr("一键补齐缺失项", "Fix Missing")
+                                            : localization.tr("环境引导", "Bootstrap"),
+                                        systemImage: needsBootstrapFix ? "wand.and.stars" : "arrow.triangle.2.circlepath",
+                                        variant: needsBootstrapFix ? .subtleWarning : .secondary,
+                                        size: .mini
+                                    ) {
+                                        openBootstrapWizard()
+                                    }
+                                    NexusActionButton(s.doctorOpenSDKFolder, systemImage: "folder", variant: .secondary, size: .mini) {
+                                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: viewModel.service.paths.sdkRoot.path)
+                                    }
                                 }
                             }
 
@@ -1637,6 +1651,9 @@ struct SettingsDoctorSheet: View {
                         }
                     }
 
+                    // Managed Assets Card (On-Demand Third-Party Tools)
+                    managedAssetsCard
+
                     // Protected AVDs Card (RELEASE-P2-02)
                     LiquidGlassCard(padding: 14) {
                         VStack(alignment: .leading, spacing: 10) {
@@ -1732,6 +1749,9 @@ struct SettingsDoctorSheet: View {
         .onAppear {
             viewModel.refreshDoctor()
         }
+        .task {
+            await viewModel.refreshManagedAssets()
+        }
         .alert(
             localization.tr("确认解锁受保护 AVD？", "Unlock Protected AVD?"),
             isPresented: Binding(
@@ -1756,5 +1776,178 @@ struct SettingsDoctorSheet: View {
                 )
             )
         }
+    }
+
+    // MARK: - Managed Assets Card & Helpers
+
+    private var managedAssetsCard: some View {
+        LiquidGlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                NexusSectionHeader(
+                    localization.tr("按需工具资产 (Managed Assets)", "Managed Assets"),
+                    subtitle: localization.tr(
+                        "公开上游按需拉取 + 硬编码 SHA-256 校验，无需本地 staging 目录。",
+                        "On-demand upstream downloads with pinned SHA-256 verification."
+                    ),
+                    systemImage: "shippingbox.fill"
+                ) {
+                    NexusActionButton(
+                        localization.tr("校验全部", "Verify All"),
+                        systemImage: "checkmark.shield",
+                        variant: .secondary,
+                        size: .mini
+                    ) {
+                        Task { await viewModel.verifyManagedAssets() }
+                    }
+                    .disabled(!viewModel.busyAssetIDs.isEmpty)
+                }
+
+                if viewModel.managedAssets.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(localization.tr("正在检查按需工具资产状态…", "Checking managed asset status…"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    VStack(spacing: 8) {
+                        ForEach(viewModel.managedAssets) { asset in
+                            managedAssetRow(asset)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func managedAssetRow(_ asset: ManagedAssetStatus) -> some View {
+        let isBusy = viewModel.busyAssetIDs.contains(asset.id)
+        let progress = viewModel.assetDownloadProgress[asset.id] ?? 0
+
+        let sourceLabel: String
+        let sourceTint: Color
+        switch asset.source {
+        case "managed":
+            sourceLabel = localization.tr("已托管", "Managed")
+            sourceTint = NexusTokens.liveForeground(for: colorScheme)
+        case "stagingFallback":
+            sourceLabel = localization.tr("本地回落", "Staging")
+            sourceTint = NexusTokens.warningForeground(for: colorScheme)
+        default:
+            sourceLabel = localization.tr("未安装", "Missing")
+            sourceTint = .secondary
+        }
+
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(asset.displayName)
+                        .font(.system(size: 12.5, weight: .semibold))
+                    NexusBadgePill(
+                        text: asset.version,
+                        tint: NexusTokens.accentForeground(for: colorScheme)
+                    )
+                    NexusBadgePill(
+                        text: asset.licenseName,
+                        tint: .secondary
+                    )
+                    NexusBadgePill(
+                        text: sourceLabel,
+                        tint: sourceTint
+                    )
+                }
+
+                HStack(spacing: 8) {
+                    if asset.installed {
+                        if asset.checksumValid {
+                            let shortHash = String((asset.verifiedSHA256 ?? asset.expectedSHA256).prefix(12))
+                            Label(
+                                "SHA-256 ✓ \(shortHash)…",
+                                systemImage: "checkmark.seal.fill"
+                            )
+                            .font(NexusTokens.monoCaption)
+                            .foregroundStyle(NexusTokens.liveForeground(for: colorScheme))
+                        } else {
+                            let actualPrefix = asset.verifiedSHA256.map { String($0.prefix(10)) } ?? "unverified"
+                            Label(
+                                localization.tr("校验不匹配 (\(actualPrefix))", "Mismatch (\(actualPrefix))"),
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(NexusTokens.monoCaption)
+                            .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                        }
+                    } else {
+                        Text(
+                            "\(formatAssetSize(asset.expectedSizeBytes)) · SHA-256 \(String(asset.expectedSHA256.prefix(12)))…"
+                        )
+                        .font(NexusTokens.monoCaption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if isBusy {
+                HStack(spacing: 6) {
+                    ProgressView(value: min(max(progress, 0), 1))
+                        .progressViewStyle(.linear)
+                        .frame(width: 64)
+                        .tint(NexusTokens.brandPrimary)
+                    Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))%")
+                        .font(NexusTokens.monoCaption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(width: 30, alignment: .trailing)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    NexusActionButton(
+                        asset.installed
+                            ? localization.tr("重新下载", "Re-download")
+                            : localization.tr("下载", "Download"),
+                        systemImage: "arrow.down.circle",
+                        variant: asset.installed ? .secondary : .primary,
+                        size: .mini
+                    ) {
+                        Task { await viewModel.fetchManagedAsset(asset.id) }
+                    }
+
+                    if asset.source == "managed" {
+                        NexusActionButton(
+                            localization.tr("移除", "Remove"),
+                            systemImage: "trash",
+                            variant: .destructive,
+                            size: .mini
+                        ) {
+                            Task { await viewModel.removeManagedAsset(asset.id) }
+                        }
+                        .help(localization.tr("移除托管缓存", "Remove Managed Cache"))
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: NexusTokens.radiusTile, style: .continuous)
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.035))
+        )
+    }
+
+    private func openBootstrapWizard() {
+        viewModel.showSettingsDoctor = false
+        DispatchQueue.main.async {
+            viewModel.showBootstrapWizard = true
+        }
+    }
+
+    private func formatAssetSize(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 B" }
+        if bytes >= 1_048_576 {
+            return String(format: "%.1f MB", Double(bytes) / 1_048_576.0)
+        }
+        return String(format: "%.0f KB", Double(bytes) / 1024.0)
     }
 }

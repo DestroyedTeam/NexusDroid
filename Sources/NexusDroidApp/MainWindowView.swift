@@ -130,6 +130,10 @@ struct MainWindowView: View {
             SettingsDoctorSheet(viewModel: viewModel, localization: localization)
                 .preferredColorScheme(viewModel.appearance.colorScheme)
         }
+        .sheet(isPresented: $viewModel.showBootstrapWizard) {
+            BootstrapWizardSheet(viewModel: viewModel, localization: localization)
+                .preferredColorScheme(viewModel.appearance.colorScheme)
+        }
     }
 
     // MARK: - Background
