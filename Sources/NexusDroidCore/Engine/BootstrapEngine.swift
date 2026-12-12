@@ -1203,12 +1203,14 @@ final class ChildProcessControl: Sendable {
         var run: RunState = .idle
         var cancelled = false
         var timedOut = false
+        var idleTimedOut = false
     }
 
     private let state = Mutex(State())
 
     var isCancelled: Bool { state.withLock { $0.cancelled } }
     var didTimeOut: Bool { state.withLock { $0.timedOut } }
+    var didIdleTimeOut: Bool { state.withLock { $0.idleTimedOut } }
     var shouldStop: Bool { state.withLock { $0.cancelled || $0.timedOut } }
 
     /// Records the running pid; returns `false` if a stop was requested before launch completed.
@@ -1223,9 +1225,14 @@ final class ChildProcessControl: Sendable {
         state.withLock { $0.run = .exited }
     }
 
-    func stop(timedOut: Bool = false) {
+    func stop(timedOut: Bool = false, idle: Bool = false) {
         let pid: pid_t? = state.withLock { s in
-            if timedOut { s.timedOut = true } else { s.cancelled = true }
+            if timedOut {
+                if !s.timedOut { s.idleTimedOut = idle }
+                s.timedOut = true
+            } else {
+                s.cancelled = true
+            }
             if case .running(let p) = s.run { return p }
             return nil
         }
@@ -1297,6 +1304,7 @@ struct StreamingProcessOutcome: Sendable {
     let outputTail: String
     let cancelled: Bool
     let timedOut: Bool
+    let idleTimedOut: Bool
 }
 
 final class BootstrapEventSequence: Sendable {
@@ -1528,32 +1536,71 @@ enum BootstrapIO {
         onLine: @Sendable (String) -> Void
     ) throws -> StreamingProcessOutcome {
         if control.shouldStop {
-            return StreamingProcessOutcome(exitCode: -1, outputTail: "", cancelled: control.isCancelled, timedOut: control.didTimeOut)
-        }
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.environment = environment
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = outputPipe
-        let inputPipe: Pipe? = stdinData == nil ? nil : Pipe()
-        if let inputPipe {
-            process.standardInput = inputPipe
-        } else {
-            process.standardInput = FileHandle.nullDevice
-        }
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in
-            control.markExited()
-            exited.signal()
+            return StreamingProcessOutcome(
+                exitCode: -1,
+                outputTail: "",
+                cancelled: control.isCancelled,
+                timedOut: control.didTimeOut,
+                idleTimedOut: control.didIdleTimeOut
+            )
         }
 
-        try process.run()
-        let childPID = process.processIdentifier
-        _ = setpgid(childPID, childPID)
+        // R13-P2-02: Use posix_spawn + POSIX_SPAWN_SETPGROUP so the child atomically becomes its own
+        // process-group leader (pgid == childPID) BEFORE exec; kill(-childPID, ...) then reliably terminates
+        // grandchildren (e.g. JVM spawned by sdkmanager) without macOS post-exec setpgid EACCES.
+        let outputPipe = Pipe()
+        let inputPipe: Pipe? = stdinData == nil ? nil : Pipe()
+
+        let outReadFD = outputPipe.fileHandleForReading.fileDescriptor
+        let outWriteFD = outputPipe.fileHandleForWriting.fileDescriptor
+        _ = fcntl(outReadFD, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(outWriteFD, F_SETFD, FD_CLOEXEC)
+        if let inputPipe {
+            _ = fcntl(inputPipe.fileHandleForReading.fileDescriptor, F_SETFD, FD_CLOEXEC)
+            _ = fcntl(inputPipe.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC)
+        }
+
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+        if let inputPipe {
+            posix_spawn_file_actions_adddup2(&fileActions, inputPipe.fileHandleForReading.fileDescriptor, STDIN_FILENO)
+        } else {
+            posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        }
+        posix_spawn_file_actions_adddup2(&fileActions, outWriteFD, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, outWriteFD, STDERR_FILENO)
+
+        var spawnAttr: posix_spawnattr_t?
+        posix_spawnattr_init(&spawnAttr)
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setpgroup(&spawnAttr, 0)
+
+        var cArgs: [UnsafeMutablePointer<CChar>?] = ([executable.path] + arguments).map { strdup($0) }
+        cArgs.append(nil)
+        defer { for ptr in cArgs { free(ptr) } }
+
+        var cEnv: [UnsafeMutablePointer<CChar>?] = environment.map { strdup("\($0.key)=\($0.value)") }
+        cEnv.append(nil)
+        defer { for ptr in cEnv { free(ptr) } }
+
+        var childPID: pid_t = 0
+        let spawnRC = posix_spawn(&childPID, executable.path, &fileActions, &spawnAttr, &cArgs, &cEnv)
+        try? outputPipe.fileHandleForWriting.close()
+        try? inputPipe?.fileHandleForReading.close()
+        guard spawnRC == 0, childPID > 0 else {
+            try? outputPipe.fileHandleForReading.close()
+            try? inputPipe?.fileHandleForWriting.close()
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(spawnRC),
+                userInfo: [NSLocalizedDescriptionKey: "posix_spawn failed for \(executable.lastPathComponent): \(String(cString: strerror(spawnRC)))"]
+            )
+        }
+
         if !control.markRunning(childPID) {
-            control.stop(timedOut: control.didTimeOut)
+            control.stop(timedOut: control.didTimeOut, idle: control.didIdleTimeOut)
         }
 
         if let inputPipe, let stdinData {
@@ -1574,13 +1621,42 @@ enum BootstrapIO {
                     let now = DispatchTime.now().uptimeNanoseconds
                     let last = lastActivityNs.load(ordering: .relaxed)
                     if now >= last, (now - last) >= limitNs {
-                        control.stop(timedOut: true)
+                        control.stop(timedOut: true, idle: true)
                         break
                     }
                 }
             }
         }
         defer { watchdogStop.store(true, ordering: .relaxed) }
+
+        func decodeExitCode(_ status: Int32) -> Int32 {
+            let sig = status & 0x7F
+            if sig == 0 {
+                return (status >> 8) & 0xFF
+            }
+            if sig != 0x7F {
+                return 128 + sig
+            }
+            return -1
+        }
+
+        var childExited = false
+        var childExitStatus: Int32 = 0
+        func pollChildExited() -> Bool {
+            if childExited { return true }
+            var st: Int32 = 0
+            let wp = waitpid(childPID, &st, WNOHANG)
+            if wp == childPID {
+                childExited = true
+                childExitStatus = st
+                return true
+            }
+            if wp < 0 && errno == ECHILD {
+                childExited = true
+                return true
+            }
+            return false
+        }
 
         let reader = outputPipe.fileHandleForReading
         var pending = Data()
@@ -1597,29 +1673,33 @@ enum BootstrapIO {
                 pending.removeAll()
             }
         }
-        // Drain pipe on background queue with poll so lingering grandchildren holding FDs after exit cannot deadlock.
+        // Drain pipe with poll + non-buffering POSIX read() so line callbacks & idle watchdog fire immediately
+        // on every chunk (FileHandle.read(upToCount:) blocks until full buffer or EOF!) and lingering grandchildren
+        // holding FDs after exit cannot deadlock.
         let fd = reader.fileDescriptor
+        var readBuf = [UInt8](repeating: 0, count: 65_536)
         while true {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let pollRC = poll(&pfd, 1, 500)
+            let pollRC = poll(&pfd, 1, 250)
             if pollRC > 0 {
-                let chunk: Data?
-                do {
-                    chunk = try reader.read(upToCount: 65_536)
-                } catch {
+                let n = readBuf.withUnsafeMutableBytes { rawBuf -> ssize_t in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return Darwin.read(fd, base, rawBuf.count)
+                }
+                if n < 0 {
+                    if errno == EINTR { continue }
                     break
                 }
-                guard let chunk, !chunk.isEmpty else { break }
+                if n == 0 { break }
+                let chunk = Data(readBuf[0..<n])
                 lastActivityNs.store(DispatchTime.now().uptimeNanoseconds, ordering: .relaxed)
                 tail.append(chunk)
                 if tail.count > 32_768 { tail = Data(tail.suffix(16_384)) }
                 pending.append(chunk)
                 flushLines(final: false)
             } else if pollRC == 0 {
-                if !process.isRunning || control.shouldStop {
-                    if !process.isRunning {
-                        break
-                    }
+                if control.shouldStop || pollChildExited() {
+                    break
                 }
             } else {
                 if errno == EINTR { continue }
@@ -1628,13 +1708,48 @@ enum BootstrapIO {
         }
         flushLines(final: true)
         try? reader.close()
-        _ = exited.wait(timeout: .now() + 10)
+
+        // Ensure process group cleanup & reap BEFORE releasing childPID so PGID cannot be recycled.
+        if control.shouldStop {
+            _ = kill(-childPID, SIGTERM)
+            _ = kill(childPID, SIGTERM)
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline {
+                let leaderDone = pollChildExited()
+                let groupAlive = (kill(-childPID, 0) == 0 || errno == EPERM)
+                if leaderDone && !groupAlive { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if !childExited || kill(-childPID, 0) == 0 || errno == EPERM {
+                _ = kill(-childPID, SIGKILL)
+                _ = kill(childPID, SIGKILL)
+            }
+        }
+
+        if !childExited {
+            let waitDeadline = Date().addingTimeInterval(10.0)
+            while Date() < waitDeadline {
+                if pollChildExited() { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if !childExited {
+                _ = kill(-childPID, SIGKILL)
+                _ = kill(childPID, SIGKILL)
+                var st: Int32 = 0
+                if waitpid(childPID, &st, 0) == childPID {
+                    childExited = true
+                    childExitStatus = st
+                }
+            }
+        }
+        control.markExited()
 
         return StreamingProcessOutcome(
-            exitCode: process.isRunning ? -1 : process.terminationStatus,
+            exitCode: childExited ? decodeExitCode(childExitStatus) : -1,
             outputTail: String(decoding: tail, as: UTF8.self),
             cancelled: control.isCancelled,
-            timedOut: control.didTimeOut
+            timedOut: control.didTimeOut,
+            idleTimedOut: control.didIdleTimeOut
         )
     }
 }
@@ -2373,7 +2488,10 @@ public actor BootstrapCoordinatorActor {
         )
         let command = ([sdkmanager.path] + arguments).joined(separator: " ")
         if outcome.cancelled { throw CancellationError() }
-        if outcome.timedOut { throw BootstrapError.processTimedOut(command: command, seconds: Int(totalTimeout)) }
+        if outcome.timedOut {
+            let reportedSeconds = Int(outcome.idleTimedOut ? idleTimeout : totalTimeout)
+            throw BootstrapError.processTimedOut(command: command, seconds: reportedSeconds)
+        }
         guard outcome.exitCode == 0 else {
             throw BootstrapError.processFailed(
                 command: command,

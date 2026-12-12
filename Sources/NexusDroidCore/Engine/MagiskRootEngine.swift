@@ -290,21 +290,28 @@ public final class MagiskRootEngine: @unchecked Sendable {
             cachedRamdisk = targetCacheURL
         }
 
-        if fm.fileExists(atPath: paths.magiskAPKURL.path) {
-            try await adb.installAPK(serial: serial, paths: [paths.magiskAPKURL])
+        if fm.fileExists(atPath: paths.magiskAPKURL.path) || (try? fm.attributesOfItem(atPath: paths.magiskAPKURL.path)) != nil {
+            let verifiedMagiskAPK = try AssetBootstrapEngine.verifyAssetBeforeExecution(
+                .magisk,
+                paths: paths,
+                allowUnverified: allowUnverifiedAsset
+            )
+            try await adb.installAPK(serial: serial, paths: [verifiedMagiskAPK])
         }
         return cachedRamdisk
     }
 
-    internal func grantShellPermanentRoot(serial: String) async throws {
+    internal func grantShellPermanentRoot(serial: String, allowUnverifiedAsset: Bool = false) async throws {
         let quickCheck = try? await adb.runRootScript(serial: serial, script: "id", timeout: 10)
         if quickCheck?.stdout.contains("uid=0") != true {
             let installed = try await adb.listThirdPartyPackages(serial: serial).contains { $0.packageName == "com.topjohnwu.magisk" }
             if !installed {
-                guard FileManager.default.fileExists(atPath: paths.magiskAPKURL.path) else {
-                    throw NexusDroidError.assetMissing(paths.magiskAPKURL.path)
-                }
-                try await adb.installAPK(serial: serial, paths: [paths.magiskAPKURL])
+                let verifiedMagiskAPK = try AssetBootstrapEngine.verifyAssetBeforeExecution(
+                    .magisk,
+                    paths: paths,
+                    allowUnverified: allowUnverifiedAsset
+                )
+                try await adb.installAPK(serial: serial, paths: [verifiedMagiskAPK])
             }
             _ = try? await adb.runADB(["-s", serial, "shell", "pm", "grant", "com.topjohnwu.magisk", "android.permission.POST_NOTIFICATIONS"], timeout: 15)
             _ = try await adb.runADB(["-s", serial, "shell", "am", "start", "-n", "com.topjohnwu.magisk/.ui.MainActivity"], timeout: 20)

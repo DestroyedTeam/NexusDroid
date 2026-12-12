@@ -518,8 +518,12 @@ final class DroidViewModel {
         let capturedRunID = bootstrapRunID
         let sequence = Atomic<UInt64>(0)
 
-        let task = Task { [weak self] in
-            defer { Task { @MainActor [weak self] in self?.activeBootstrapTask = nil } }
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.bootstrapRunID == capturedRunID {
+                    self.activeBootstrapTask = nil
+                }
+            }
             guard let self = self else { return }
             do {
                 let result = try await self.service.runBootstrap(

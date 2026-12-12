@@ -1,5 +1,7 @@
 import CryptoKit
+import Darwin
 import Foundation
+import Synchronization
 import XCTest
 @testable import NexusDroidCore
 
@@ -1215,24 +1217,380 @@ final class BootstrapAndAssetTests: XCTestCase {
         try createExecutableScript(at: sandbox.paths.adbURL)
         try createExecutableScript(at: sandbox.paths.emulatorURL)
 
+        // R13-P2-05: Bind a real local blocking TCP listener on 127.0.0.1:0 that accepts and holds
+        // the proxy connection open without replying so cancelBootstrap() genuinely cancels the live in-flight request.
+        let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0, "Failed to create test TCP socket")
+        var reuse: Int32 = 1
+        setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bindRC, 0, "bind failed")
+        XCTAssertEqual(Darwin.listen(listenFD, 4), 0, "listen failed")
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let sockNameRC = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listenFD, $0, &boundLen)
+            }
+        }
+        XCTAssertEqual(sockNameRC, 0)
+        let port = Int(UInt16(bigEndian: boundAddr.sin_port))
+        XCTAssertGreaterThan(port, 0)
+
+        let connectedSem = DispatchSemaphore(value: 0)
+        let acceptedFDs = Mutex<[Int32]>([])
+        let acceptQueue = DispatchQueue(label: "test.blocking.proxy.accept")
+        acceptQueue.async {
+            while true {
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                if clientFD < 0 { break }
+                acceptedFDs.withLock { $0.append(clientFD) }
+                connectedSem.signal()
+            }
+        }
+        defer {
+            Darwin.shutdown(listenFD, SHUT_RDWR)
+            Darwin.close(listenFD)
+            acceptedFDs.withLock { fds in
+                for fd in fds { Darwin.close(fd) }
+                fds.removeAll()
+            }
+        }
+
         let service = NexusDroidService(paths: sandbox.paths)
-        // Point asset proxy to unreachable local blackhole so download hangs briefly until cancelled
         var opts = BootstrapOptions(includeSystemImage: false)
-        opts.proxyURL = "http://127.0.0.1:1"
+        opts.proxyURL = "http://127.0.0.1:\(port)"
 
         let runTask = Task {
             try await service.runBootstrap(options: opts, assetIDs: [.adbkeyboard])
         }
-        try await Task.sleep(for: .milliseconds(50))
+
+        // Wait until URLSession actually connects to our blocking proxy listener before cancelling
+        let gotConnection = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: connectedSem.wait(timeout: .now() + 10) == .success)
+            }
+        }
+        XCTAssertTrue(gotConnection, "Expected asset download to connect to local blocking proxy listener")
+
         await service.cancelBootstrap()
         do {
             _ = try await runTask.value
-            XCTFail("Expected composite bootstrap with unreachable proxy / cancel to fail or cancel")
+            XCTFail("Expected composite bootstrap cancellation to throw CancellationError or URLError.cancelled")
+        } catch is CancellationError {
+            // Expected explicit Swift cancellation
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            // Expected URLSession cancellation
         } catch {
-            // CancellationError or transport failure is acceptable; critical invariant is clean exit & not stuck running
-            let stillRunning = await service.bootstrapCoordinator.isRunning
-            XCTAssertFalse(stillRunning)
+            XCTFail("Expected CancellationError or URLError.cancelled, got: \(error)")
         }
+        let stillRunning = await service.bootstrapCoordinator.isRunning
+        XCTAssertFalse(stillRunning)
+    }
+
+    func testR13P101MagiskAPKInstallGateBlocksTamperedAndUnverified() async throws {
+        final class SpyRunner: ProcessRunning, Sendable {
+            private let calls = Mutex<[[String]]>([])
+            func run(
+                executable: String,
+                arguments: [String],
+                environment: [String: String],
+                workingDirectory: URL?,
+                stdinData: Data?,
+                timeout: TimeInterval
+            ) async throws -> ProcessResult {
+                calls.withLock { $0.append([executable] + arguments) }
+                let joined = arguments.joined(separator: " ")
+                if joined.contains("shell su") {
+                    return ProcessResult(exitCode: 1, stdout: "", stderr: "not rooted")
+                }
+                if joined.contains("pm list packages") {
+                    return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+            var installCallCount: Int {
+                calls.withLock { $0.filter { $0.contains("install") }.count }
+            }
+        }
+
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+        let hardware = HardwareSpec()
+
+        // Create minimal system image + pre-verified cached patched ramdisk so rootAVD proceeds straight to magisk.apk install
+        let imageDir = sandbox.paths.sdkRoot.appendingPathComponent(hardware.relativeSystemImageDir, isDirectory: true)
+        try fm.createDirectory(at: imageDir, withIntermediateDirectories: true)
+        let origData = Data("pristine-ramdisk-bytes".utf8)
+        let ramdiskURL = imageDir.appendingPathComponent("ramdisk.img")
+        let origURL = imageDir.appendingPathComponent("ramdisk.img.orig")
+        try origData.write(to: ramdiskURL)
+        try origData.write(to: origURL)
+        let origSHA = try ProtectedAVDGuard.sha256Hex(of: origURL)
+
+        let runner = SpyRunner()
+        let adb = ADBController(paths: sandbox.paths, runner: runner)
+        let magiskEngine = MagiskRootEngine(paths: sandbox.paths, adb: adb, runner: runner)
+        try fm.createDirectory(at: magiskEngine.ramdiskCacheDirectory, withIntermediateDirectories: true)
+        let cachedURL = magiskEngine.cachedRamdiskURL(for: hardware, sourceSHA256: origSHA)
+        let patchedData = Data("patched-ramdisk-bytes".utf8)
+        try patchedData.write(to: cachedURL)
+        let patchedSHA = try ProtectedAVDGuard.sha256Hex(of: cachedURL)
+        let manifest = RamdiskCacheManifest(
+            apiLevel: hardware.apiLevel,
+            imageTag: hardware.imageTag.rawValue,
+            abi: hardware.abi,
+            sourceRamdiskSHA256: origSHA,
+            patchedRamdiskSHA256: patchedSHA,
+            magiskVersion: "28.1",
+            patchedFileName: cachedURL.lastPathComponent
+        )
+        try JSONEncoder().encode(manifest).write(to: magiskEngine.manifestURL(for: hardware))
+
+        // Import an unverified / tampered magisk.apk into managed assets
+        let fakeMagisk = sandbox.root.appendingPathComponent("tampered-magisk.apk")
+        try Data("not-real-magisk-apk".utf8).write(to: fakeMagisk)
+        let assetEngine = AssetBootstrapEngine(paths: sandbox.paths)
+        _ = try await assetEngine.importLocalAsset(.magisk, from: fakeMagisk, allowUnverifiedChecksum: true)
+
+        // 1) rootAVD must refuse unverified/tampered magisk.apk BEFORE calling adb install
+        do {
+            _ = try await magiskEngine.rootAVD(avdName: "test_avd", serial: "emulator-5554", hardware: hardware)
+            XCTFail("Expected rootAVD to reject unverified/tampered magisk.apk")
+        } catch let error as NexusDroidError {
+            if case .verificationFailed = error {
+                // expected
+            } else {
+                XCTFail("Expected verificationFailed, got: \(error)")
+            }
+        }
+        XCTAssertEqual(runner.installCallCount, 0, "adb install must NEVER be called for tampered/unverified magisk.apk")
+
+        // 2) grantShellPermanentRoot must ALSO refuse unverified/tampered magisk.apk BEFORE calling adb install
+        do {
+            try await magiskEngine.grantShellPermanentRoot(serial: "emulator-5554")
+            XCTFail("Expected grantShellPermanentRoot to reject unverified/tampered magisk.apk")
+        } catch let error as NexusDroidError {
+            if case .verificationFailed = error {
+                // expected
+            } else {
+                XCTFail("Expected verificationFailed, got: \(error)")
+            }
+        }
+        XCTAssertEqual(runner.installCallCount, 0, "grantShellPermanentRoot must NEVER invoke adb install for unverified magisk.apk")
+    }
+
+    func testR13P102CLINegativeCoordinatesAndDoctorFixValidation() throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        // Locate built `nexus-droid` CLI adjacent to the test bundle
+        let bundleURL = Bundle(for: BootstrapAndAssetTests.self).bundleURL
+        let cliURL = bundleURL.deletingLastPathComponent().appendingPathComponent("nexus-droid")
+        guard FileManager.default.isExecutableFile(atPath: cliURL.path) else {
+            XCTFail("Expected nexus-droid executable at \(cliURL.path)")
+            return
+        }
+
+        func runCLI(_ args: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+            let p = Process()
+            p.executableURL = cliURL
+            p.arguments = args
+            p.environment = sandbox.isolatedEnvironment
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            p.standardOutput = outPipe
+            p.standardError = errPipe
+            try p.run()
+            p.waitUntilExit()
+            let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            return (p.terminationStatus, out, err)
+        }
+
+        // 1) Negative latitude & longitude must NOT trigger exit 2 usage error
+        let gpsRes = try runCLI(["gps", "set", "Pixel_NoSuchAVD", "--lat", "-33.8688", "--lon", "-122.4194"])
+        XCTAssertNotEqual(gpsRes.status, 2, "Negative coordinates must be accepted by Args.option; stderr: \(gpsRes.stderr)")
+        XCTAssertFalse(gpsRes.stderr.contains("Unexpected argument"), "stderr: \(gpsRes.stderr)")
+        XCTAssertFalse(gpsRes.stderr.contains("Invalid coordinates"), "stderr: \(gpsRes.stderr)")
+
+        // 2) Dangling flag swallowing another flag must still exit 2
+        let swallowRes = try runCLI(["bootstrap", "--sdk-root", "--plan-only"])
+        XCTAssertEqual(swallowRes.status, 2, "Expected exit 2 for --sdk-root --plan-only; stderr: \(swallowRes.stderr)")
+
+        // 3) doctor --fix must validate options BEFORE early-return-0 (even when all required SDK tools exist)
+        let javaBin = sandbox.paths.managedJRESymlinkURL.appendingPathComponent("bin/java")
+        try createExecutableScript(at: javaBin, body: "#!/bin/sh\necho 'openjdk version \"21.0.13.1\"' >&2\nexit 0\n")
+        try createExecutableScript(at: sandbox.paths.sdkManagerURL)
+        try createExecutableScript(at: sandbox.paths.avdManagerURL)
+        try createExecutableScript(at: sandbox.paths.adbURL)
+        try createExecutableScript(at: sandbox.paths.emulatorURL)
+
+        let badRootRes = try runCLI(["doctor", "--fix", "--sdk-root", "relative/bad/path"])
+        XCTAssertEqual(badRootRes.status, 2, "Expected exit 2 for relative --sdk-root in doctor --fix; stderr: \(badRootRes.stderr)")
+
+        let badProxyRes = try runCLI(["doctor", "--fix", "--proxy", "http://bad:99999"])
+        XCTAssertEqual(badProxyRes.status, 1, "Expected non-zero error for invalid proxy in doctor --fix; stderr: \(badProxyRes.stderr)")
+    }
+
+    func testR13P201ImportRejectsSymlinkAndP204RemoveMagiskChecksSymlinks() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+        let fm = FileManager.default
+        let engine = AssetBootstrapEngine(paths: sandbox.paths)
+
+        // R13-P2-01: Symlink sourceURL must be rejected (never copied as symlink or followed)
+        let realFile = sandbox.root.appendingPathComponent("real-adbkeyboard.apk")
+        try Data("apk-payload".utf8).write(to: realFile)
+        let symlinkFile = sandbox.root.appendingPathComponent("link-adbkeyboard.apk")
+        try fm.createSymbolicLink(atPath: symlinkFile.path, withDestinationPath: realFile.path)
+
+        do {
+            _ = try await engine.importLocalAsset(.adbkeyboard, from: symlinkFile, allowUnverifiedChecksum: true)
+            XCTFail("Expected importLocalAsset to reject symlink sourceURL")
+        } catch {}
+
+        // R13-P2-04: removeAsset(.magisk) must fail closed when assets/rootAVD is a symlink
+        try fm.createDirectory(at: engine.assetsDir, withIntermediateDirectories: true)
+        let outsideDir = sandbox.root.appendingPathComponent("outside-rootavd", isDirectory: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        let rootAVDLink = engine.assetsDir.appendingPathComponent("rootAVD")
+        try fm.createSymbolicLink(atPath: rootAVDLink.path, withDestinationPath: outsideDir.path)
+
+        do {
+            try await engine.removeAsset(.magisk)
+            XCTFail("Expected removeAsset(.magisk) to throw when assets/rootAVD is a symlink")
+        } catch {}
+
+        // Replace assets/rootAVD with a real dir containing a symlinked Magisk.zip -> removeAsset(.magisk) must throw (not swallow)
+        try fm.removeItem(at: rootAVDLink)
+        try fm.createDirectory(at: rootAVDLink, withIntermediateDirectories: true)
+        let syncedZipLink = rootAVDLink.appendingPathComponent("Magisk.zip")
+        try fm.createSymbolicLink(atPath: syncedZipLink.path, withDestinationPath: realFile.path)
+
+        do {
+            try await engine.removeAsset(.magisk)
+            XCTFail("Expected removeAsset(.magisk) to throw when assets/rootAVD/Magisk.zip is a symlink")
+        } catch {}
+        XCTAssertTrue(fm.fileExists(atPath: realFile.path), "Target outside assetsDir must never be touched")
+    }
+
+    func testR13P202PosixSpawnProcessGroupKillsGrandchildAndIdleTimeoutFlag() async throws {
+        let sandbox = try makeSandbox()
+        defer { try? FileManager.default.removeItem(at: sandbox.root) }
+
+        // 1) Process-group termination: parent shell spawns a sleeping grandchild and prints its PID
+        let scriptURL = sandbox.root.appendingPathComponent("spawn-grandchild.sh")
+        try createExecutableScript(
+            at: scriptURL,
+            body: """
+            #!/bin/sh
+            /bin/sleep 30 &
+            echo "GRANDCHILD_PID=$!"
+            wait
+            """
+        )
+
+        final class PIDBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var pid: pid_t = 0
+            let sem = DispatchSemaphore(value: 0)
+            func record(_ p: pid_t) {
+                lock.lock()
+                let first = (pid == 0)
+                if first { pid = p }
+                lock.unlock()
+                if first { sem.signal() }
+            }
+            func load() -> pid_t {
+                lock.lock()
+                defer { lock.unlock() }
+                return pid
+            }
+        }
+        let pidBox = PIDBox()
+        let runTask = Task {
+            try await BootstrapIO.runStreaming(
+                executable: scriptURL,
+                arguments: [],
+                environment: sandbox.isolatedEnvironment,
+                stdinData: nil,
+                timeout: 30,
+                idleTimeout: nil,
+                onLine: { line in
+                    if line.hasPrefix("GRANDCHILD_PID="),
+                       let parsed = pid_t(line.dropFirst("GRANDCHILD_PID=".count)) {
+                        pidBox.record(parsed)
+                    }
+                }
+            )
+        }
+
+        let gotPID = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: pidBox.sem.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        XCTAssertTrue(gotPID, "Expected script to print grandchild PID")
+        let grandchildPID = pidBox.load()
+        XCTAssertGreaterThan(grandchildPID, 0)
+
+        runTask.cancel()
+        let outcome = try await runTask.value
+        XCTAssertTrue(outcome.cancelled)
+
+        // Wait briefly for OS reaping, then verify grandchild process is completely dead (ESRCH)
+        var grandchildDead = false
+        for _ in 0..<20 {
+            if kill(grandchildPID, 0) != 0 && errno == ESRCH {
+                grandchildDead = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        if !grandchildDead {
+            _ = kill(grandchildPID, SIGKILL)
+        }
+        XCTAssertTrue(grandchildDead, "Expected posix_spawn process group kill(-pid) to terminate grandchild PID \(grandchildPID)")
+
+        // 2) R13-P3-02: Idle stall timeout sets idleTimedOut = true distinctly from totalTimeout
+        let stallScript = sandbox.root.appendingPathComponent("stall.sh")
+        try createExecutableScript(at: stallScript, body: "#!/bin/sh\n/bin/sleep 20\n")
+        let idleOutcome = try await BootstrapIO.runStreaming(
+            executable: stallScript,
+            arguments: [],
+            environment: sandbox.isolatedEnvironment,
+            stdinData: nil,
+            timeout: 30,
+            idleTimeout: 1.0,
+            onLine: { _ in }
+        )
+        XCTAssertTrue(idleOutcome.timedOut)
+        XCTAssertTrue(idleOutcome.idleTimedOut)
+    }
+
+    func testR13P301SecretRedactorEmptyUserURLCredentials() {
+        let emptyUser = SecretRedactor.redact("Proxy failed at https://:secretpass@host.example.com:8443/path")
+        XCTAssertFalse(emptyUser.contains("secretpass"), "Redacted output leaked password: \(emptyUser)")
+        XCTAssertTrue(emptyUser.contains("https://<REDACTED>:<REDACTED>@host.example.com:8443/path"), "Got: \(emptyUser)")
+
+        let emptyPass = SecretRedactor.redact("Mirror https://alice:@host.example.com/file.zip")
+        XCTAssertFalse(emptyPass.contains("alice"), "Redacted output leaked username: \(emptyPass)")
+        XCTAssertTrue(emptyPass.contains("https://<REDACTED>:<REDACTED>@host.example.com/file.zip"), "Got: \(emptyPass)")
+
+        let normalURL = "https://example.com:8080/a@b/file"
+        XCTAssertEqual(SecretRedactor.redact(normalURL), normalURL)
     }
 
     private func runHostTool(_ executable: String, _ arguments: [String], workingDirectory: URL? = nil) throws {

@@ -153,7 +153,7 @@ final class Args: @unchecked Sendable {
                 }
                 guard index < tokens.count else { return "" }
                 let value = tokens[index]
-                if value.hasPrefix("-") { return "" }
+                if value.hasPrefix("-"), !(Double(value)?.isFinite ?? false) { return "" }
                 tokens.remove(at: index)
                 return value
             }
@@ -553,6 +553,7 @@ enum CLI {
         options.proxyURL = proxy
         options.includeSystemImage = (image != nil)
         if let image { options.systemImagePackage = image }
+        try BootstrapCoordinatorActor.validate(options: options)
 
         let service = NexusDroidService()
         let plan = await service.auditBootstrap(options: options)
@@ -1022,37 +1023,6 @@ enum CLI {
             throw CLIError.usage("Option \(label) requires a non-empty value and cannot consume another flag.")
         }
         return value
-    }
-
-    /// Early CLI validation so invalid option combinations fail before planning, prompts, or audit output.
-    private static func validateBootstrapOptions(_ options: BootstrapOptions) throws {
-        func validateControlCharacters(_ raw: String, label: String) throws {
-            guard !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
-                throw CLIError.usage("\(label) contains control characters.")
-            }
-        }
-
-        if let sdkRoot = options.sdkRootOverride,
-           !sdkRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try validateControlCharacters(sdkRoot, label: "--sdk-root")
-            let expanded = (sdkRoot as NSString).expandingTildeInPath
-            guard expanded.hasPrefix("/") else {
-                throw CLIError.usage("--sdk-root must be an absolute path.")
-            }
-        }
-        if let proxy = options.proxyURL {
-            try validateControlCharacters(proxy, label: "--proxy")
-            _ = try BootstrapProxyConfig.parse(proxy)
-        }
-        if let mirror = options.mirrorBaseURL {
-            try validateControlCharacters(mirror, label: "--mirror")
-            guard let url = URL(string: mirror), url.scheme?.lowercased() == "https" else {
-                throw CLIError.usage("--mirror requires an HTTPS URL.")
-            }
-        }
-        guard options.minimumFreeBytesForImage >= 0 else {
-            throw CLIError.usage("--minimum-free-bytes must be >= 0.")
-        }
     }
 
     // MARK: Listing
@@ -2604,6 +2574,15 @@ do {
         exitCode = 2
     case .failure(let message):
         Output.error(message)
+        exitCode = 1
+    }
+} catch let error as BootstrapError {
+    if case .invalidOption(let message) = error {
+        Output.error(message)
+        Output.error("Run 'nexus-droid --help' for usage.")
+        exitCode = 2
+    } else {
+        Output.error(error.localizedDescription)
         exitCode = 1
     }
 } catch {

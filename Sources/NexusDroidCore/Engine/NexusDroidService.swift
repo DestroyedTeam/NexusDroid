@@ -587,12 +587,22 @@ public final class NexusDroidService: @unchecked Sendable {
     }
 
     @discardableResult
-    public func rootInstance(avdName: String, serial: String? = nil, hardware: HardwareSpec) async throws -> URL {
+    public func rootInstance(
+        avdName: String,
+        serial: String? = nil,
+        hardware: HardwareSpec,
+        allowUnverifiedAsset: Bool = false
+    ) async throws -> URL {
         try assertJournalHealthy()
         try assertMutable(avdName)
         let verified = try await verifiedSerial(for: avdName, expectedSerial: serial)
         return try await withProtectedBaselineGate {
-            let url = try await magisk.rootAVD(avdName: avdName, serial: verified, hardware: hardware)
+            let url = try await magisk.rootAVD(
+                avdName: avdName,
+                serial: verified,
+                hardware: hardware,
+                allowUnverifiedAsset: allowUnverifiedAsset
+            )
             var meta = metadataStore.load(avdName: avdName)
             meta.rootEnabled = true
             try metadataStore.save(meta)
@@ -600,10 +610,10 @@ public final class NexusDroidService: @unchecked Sendable {
         }
     }
 
-    public func grantShellPermanentRoot(avdName: String) async throws {
+    public func grantShellPermanentRoot(avdName: String, allowUnverifiedAsset: Bool = false) async throws {
         try assertMutable(avdName)
         let serial = try await runningSerial(for: avdName)
-        try await magisk.grantShellPermanentRoot(serial: serial)
+        try await magisk.grantShellPermanentRoot(serial: serial, allowUnverifiedAsset: allowUnverifiedAsset)
     }
 
     public func setZygiskEnabled(avdName: String, enabled: Bool) async throws {

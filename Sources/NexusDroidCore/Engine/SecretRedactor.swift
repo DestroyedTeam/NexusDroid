@@ -44,7 +44,7 @@ public enum SecretRedactor {
     )
 
     private static let urlAuthRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?i)([a-z][a-z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@"#,
+        pattern: #"(?i)([a-z][a-z0-9+.-]*://)(?!<REDACTED>:<REDACTED>@)([^:@/\s]*):([^@/\s]*)@"#,
         options: []
     )
 

@@ -974,6 +974,7 @@ public actor AssetBootstrapEngine {
         allowUnverifiedChecksum: Bool = false
     ) throws -> ManagedAssetStatus {
         let fm = FileManager.default
+        try Self.assertPathNotSymlink(sourceURL)
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
             throw NexusDroidError.assetMissing(sourceURL.path)
@@ -984,10 +985,10 @@ public actor AssetBootstrapEngine {
         let tempDir = try createPrivateTempDir()
         defer { try? fm.removeItem(at: tempDir) }
 
-        // R12-P1-01: Copy external sourceURL into private 0700 tempDir FIRST to eliminate TOCTOU races.
+        // R12-P1-01 / R13-P2-01: Stream raw bytes via O_NOFOLLOW into a fresh 0600 file inside private 0700 tempDir
+        // so symlink sourceURLs are rejected and TOCTOU races are eliminated.
         let stagedInput = tempDir.appendingPathComponent("import-input-\(UUID().uuidString)")
-        try fm.copyItem(at: sourceURL, to: stagedInput)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stagedInput.path)
+        try Self.copyRegularFileBytesNoFollow(from: sourceURL, to: stagedInput)
 
         let actualSHA256 = try AssetVerificationHelpers.sha256Hex(of: stagedInput)
         let matchesExpected = (actualSHA256 == spec.expectedSHA256.lowercased())
@@ -1024,12 +1025,16 @@ public actor AssetBootstrapEngine {
             if fm.fileExists(atPath: safeTarget.path) {
                 try fm.removeItem(at: safeTarget)
             }
-            // R12-P0-01: Removing magisk.apk must also clean synced assets/rootAVD/Magisk.zip.
+            // R12-P0-01 / R13-P2-04: Removing magisk.apk must verify rootAVD dir & Magisk.zip are not symlinks (without swallowing errors).
             if id == .magisk {
-                let syncedMagiskZip = assetsDir.appendingPathComponent("rootAVD/Magisk.zip")
-                if fm.fileExists(atPath: syncedMagiskZip.path) {
-                    try? Self.assertPathNotSymlink(syncedMagiskZip)
-                    try? fm.removeItem(at: syncedMagiskZip)
+                let rootAVDDir = assetsDir.appendingPathComponent("rootAVD", isDirectory: true)
+                if Self.pathEntryExists(rootAVDDir) {
+                    try Self.assertPathNotSymlink(rootAVDDir)
+                    let syncedMagiskZip = rootAVDDir.appendingPathComponent("Magisk.zip")
+                    if Self.pathEntryExists(syncedMagiskZip) {
+                        try Self.assertPathNotSymlink(syncedMagiskZip)
+                        try fm.removeItem(at: syncedMagiskZip)
+                    }
                 }
             }
         }
@@ -1509,6 +1514,81 @@ public actor AssetBootstrapEngine {
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: safeLockURL.path)
     }
 
+    private static func pathEntryExists(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0
+    }
+
+    private static func copyRegularFileBytesNoFollow(from sourceURL: URL, to destinationURL: URL) throws {
+        let srcFD = open(sourceURL.path, O_RDONLY | O_NOFOLLOW)
+        if srcFD < 0 {
+            let err = errno
+            if err == ELOOP {
+                throw NexusDroidError.verificationFailed("Refusing symlinked import source '\(sourceURL.path)'.")
+            }
+            if err == ENOENT {
+                throw NexusDroidError.assetMissing(sourceURL.path)
+            }
+            throw NexusDroidError.commandFailed(
+                command: "import-read \(sourceURL.lastPathComponent)",
+                exitCode: err,
+                stderr: String(cString: strerror(err))
+            )
+        }
+        defer { _ = close(srcFD) }
+
+        var st = stat()
+        guard fstat(srcFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw NexusDroidError.verificationFailed("Import source '\(sourceURL.path)' is not a regular file.")
+        }
+
+        let dstFD = open(destinationURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        if dstFD < 0 {
+            let err = errno
+            throw NexusDroidError.commandFailed(
+                command: "import-stage \(destinationURL.lastPathComponent)",
+                exitCode: err,
+                stderr: String(cString: strerror(err))
+            )
+        }
+        defer { _ = close(dstFD) }
+
+        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        while true {
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> ssize_t in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return read(srcFD, base, rawBuf.count)
+            }
+            if bytesRead == 0 { break }
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                let err = errno
+                throw NexusDroidError.commandFailed(
+                    command: "import-read \(sourceURL.lastPathComponent)",
+                    exitCode: err,
+                    stderr: String(cString: strerror(err))
+                )
+            }
+            var offset = 0
+            while offset < bytesRead {
+                let written = buffer.withUnsafeBytes { rawBuf -> ssize_t in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return write(dstFD, base.advanced(by: offset), bytesRead - offset)
+                }
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    let err = errno
+                    throw NexusDroidError.commandFailed(
+                        command: "import-write \(destinationURL.lastPathComponent)",
+                        exitCode: err,
+                        stderr: String(cString: strerror(err))
+                    )
+                }
+                offset += written
+            }
+        }
+    }
+
     private static func nowISO8601() -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -1606,8 +1686,6 @@ public actor AssetBootstrapEngine {
 }
 
 private final class StreamingAssetDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private static let maxAllowedDownloadBytes: Int64 = 512 * 1024 * 1024 // 512 MiB DoS cap
-
     private let lock = NSLock()
     private let fileHandle: FileHandle
     private let allowedHosts: Set<String>
