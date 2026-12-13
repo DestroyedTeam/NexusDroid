@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 
 public struct EndToEndVerificationReport: Codable, Equatable, Sendable {
@@ -512,7 +513,8 @@ public final class NexusDroidService: @unchecked Sendable {
         headless: Bool = false,
         httpProxy: String? = nil,
         waitForBoot: Bool = true,
-        useIsolatedRamdisk: Bool = true
+        useIsolatedRamdisk: Bool = true,
+        displayMode: DisplayBackendMode? = nil
     ) async throws -> AVDInstance {
         try assertJournalHealthy()
         try assertMutable(avdName)
@@ -523,9 +525,52 @@ public final class NexusDroidService: @unchecked Sendable {
                 headless: headless,
                 httpProxy: httpProxy,
                 waitForBoot: waitForBoot,
-                useIsolatedRamdisk: useIsolatedRamdisk
+                useIsolatedRamdisk: useIsolatedRamdisk,
+                displayMode: displayMode
             )
         }
+    }
+
+    // MARK: - Native Mirroring Core (UX-07 Phase 1)
+
+    /// Creates a managed `ScrcpySession` bound to a running non-protected AVD.
+    /// Enforces `ProtectedAVDGuard` + journal health before allowing guest server push or input injection.
+    public func makeMirroringSession(
+        avdName: String,
+        config: MirroringSessionConfig = MirroringSessionConfig(),
+        displayLayer: AVSampleBufferDisplayLayer? = nil,
+        onStateChanged: ScrcpySession.StateHandler? = nil,
+        onDeviceClipboard: ScrcpySession.ClipboardHandler? = nil
+    ) async throws -> ScrcpySession {
+        try assertJournalHealthy()
+        try assertMutable(avdName)
+        let serial = try await runningSerial(for: avdName)
+        return ScrcpySession(
+            avdName: avdName,
+            serial: serial,
+            paths: effectivePaths(),
+            adb: adb,
+            config: config,
+            displayLayer: displayLayer,
+            onStateChanged: onStateChanged,
+            onDeviceClipboard: onDeviceClipboard
+        )
+    }
+
+    /// Fetches a single PNG framebuffer image via the emulator's local gRPC `getScreenshot` endpoint
+    /// (used for boot animation before `adbd` is ready and as the explicit `FLAG_SECURE` fallback).
+    public func fetchGRPCScreenshotPNG(avdName: String, timeout: TimeInterval = 5) async throws -> Data? {
+        try assertJournalHealthy()
+        try assertMutable(avdName)
+        let serial: String
+        if let online = try? await runningSerial(for: avdName) {
+            serial = online
+        } else if let tracked = await avdManager.trackedSerial(for: avdName) {
+            serial = tracked
+        } else {
+            throw NexusDroidError.avdNotRunning(avdName)
+        }
+        return await GRPCScreenshotFallback.fetchPNG(serial: serial, expectedAVDName: avdName, timeout: timeout)
     }
 
     public func stopInstance(avdName: String) async throws {

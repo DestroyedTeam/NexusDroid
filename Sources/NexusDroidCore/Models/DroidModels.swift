@@ -174,6 +174,22 @@ public enum ProtectedAVDGuard {
     }
 }
 
+// MARK: - Display Backend Mode (`UX-07` Native iPhone Mirroring Window Architecture)
+
+/// Controls how the Android Emulator backend renders and exposes display output (`RFC-V0.2.2-MIRRORING-WINDOW`).
+public enum DisplayBackendMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// Default preferred mode: headless QEMU (`-no-window -gpu host`, zero Qt/WebEngine, zero Dock icon)
+    /// rendered inside Nexus Droid's native AppKit `NSWindow` via VideoToolbox + scrcpy-server.
+    case nativeMirroring = "native_mirroring"
+    /// Automatic hot-fallback mode (`-qt-hide-window -gpu host`) when a legacy system image/snapshot
+    /// cannot initialize host GPU under `-no-window`.
+    case hiddenQtMirroring = "hidden_qt_mirroring"
+    /// Explicit debug fallback launching Google's classic external Qt emulator window.
+    case classicQtWindow = "classic_qt_window"
+
+    public var id: String { rawValue }
+}
+
 // MARK: - Scenario Presets
 
 public enum ScenarioPreset: String, Codable, CaseIterable, Identifiable, Sendable {

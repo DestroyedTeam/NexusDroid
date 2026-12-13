@@ -17,8 +17,12 @@ let package = Package(
             path: "Sources/NexusDroidCore",
             linkerSettings: [
                 .linkedFramework("AppKit"),
-                .linkedFramework("Foundation"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("Foundation"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("VideoToolbox"),
                 .linkedLibrary("sqlite3")
             ]
         ),
@@ -28,6 +32,7 @@ let package = Package(
             path: "Sources/NexusDroidApp",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("UniformTypeIdentifiers")

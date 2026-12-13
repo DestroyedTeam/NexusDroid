@@ -104,6 +104,11 @@ public struct SDKPaths: Sendable, Equatable {
         appSupportDir.appendingPathComponent("interop.sock")
     }
 
+    /// SHA-256 verified embedded `scrcpy-server` JAR managed by `AssetBootstrapEngine` (`UX-07`).
+    public var scrcpyServerURL: URL {
+        assetsDirURL.appendingPathComponent("scrcpy-server-5.1.jar")
+    }
+
     /// ADBKeyboard APK: managed `assets/adbkeyboard.apk` first; legacy `staging/ADBKeyboard.apk` only when the
     /// managed copy is absent and the staged copy exists.
     public var adbKeyboardAPKURL: URL {
