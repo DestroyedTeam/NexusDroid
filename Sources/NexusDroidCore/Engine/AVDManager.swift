@@ -27,7 +27,7 @@ public final class PortAllocator: @unchecked Sendable {
         if !fm.fileExists(atPath: parent.path) {
             try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
-        let fd = open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
+        let fd = open(lockFileURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw NexusDroidError.commandFailed(command: "open \(lockFileURL.path)", exitCode: errno, stderr: String(cString: strerror(errno)))
         }
@@ -87,23 +87,54 @@ public final class AVDManager: @unchecked Sendable {
 
     /// Returns the tracked console serial (`emulator-<port>`) for a booting or running AVD even before `adbd` is online.
     public func trackedSerial(for avdName: String) async -> String? {
-        if let serial = stateLock.withLock({ allocatedSerials[avdName] }) {
-            return serial
+        let (cachedSerial, isStarting): (String?, Bool) = stateLock.withLock {
+            (allocatedSerials[avdName], startingAVDs.contains(avdName))
+        }
+        if let cachedSerial {
+            if isStarting {
+                return cachedSerial
+            }
+            if await currentHostTelemetry()[avdName] != nil {
+                return cachedSerial
+            }
+            stateLock.withLock { _ = allocatedSerials.removeValue(forKey: avdName) }
+            return nil
         }
         if let telemetry = await currentHostTelemetry()[avdName] {
             let fm = FileManager.default
+            let myUID = getuid()
             for dir in [
                 fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TemporaryItems/avd/running", isDirectory: true),
                 URL(fileURLWithPath: "/tmp/android-\(NSUserName())/avd/running", isDirectory: true)
             ] {
                 let ini = dir.appendingPathComponent("pid_\(telemetry.pid).ini")
-                if let text = try? String(contentsOf: ini, encoding: .utf8) {
-                    for line in text.components(separatedBy: .newlines) where line.hasPrefix("port.serial=") {
-                        if let port = Int(line.dropFirst("port.serial=".count).trimmingCharacters(in: .whitespaces)),
-                           port >= 5554 {
-                            return "emulator-\(port)"
+                var st = stat()
+                guard lstat(ini.path, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFREG,
+                      st.st_uid == myUID,
+                      st.st_size > 0,
+                      st.st_size <= 65_536,
+                      let text = try? String(contentsOf: ini, encoding: .utf8) else {
+                    continue
+                }
+                var port: Int?
+                var iniAVDName: String?
+                for line in text.components(separatedBy: .newlines) {
+                    if let eq = line.firstIndex(of: "=") {
+                        let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+                        let v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                        if k == "port.serial", let p = Int(v), p >= 5554 {
+                            port = p
+                        } else if k == "avd.name" {
+                            iniAVDName = v
                         }
                     }
+                }
+                if let iniAVDName, iniAVDName != avdName {
+                    continue
+                }
+                if let port {
+                    return "emulator-\(port)"
                 }
             }
         }
@@ -142,15 +173,32 @@ public final class AVDManager: @unchecked Sendable {
         }
     }
 
-    private func ensureEmulatorExitedBeforeFallback(avdName: String) async -> Bool {
+    private func ensureEmulatorExitedBeforeFallback(avdName: String, launchedPID: Int32?) async -> Bool {
+        func isConfirmedExited() async -> Bool {
+            if let pid = launchedPID {
+                if !(Darwin.kill(pid, 0) != 0 && errno == ESRCH) {
+                    return false
+                }
+            }
+            guard let telemetry = await checkedCurrentHostTelemetry() else {
+                return false
+            }
+            return telemetry[avdName] == nil
+        }
+
         let deadline = Date().addingTimeInterval(3.0)
         while Date() < deadline {
-            if await currentHostTelemetry()[avdName] == nil {
+            if await isConfirmedExited() {
+                cleanupStalePIDFiles()
                 return true
             }
             try? await Task.sleep(for: .milliseconds(150))
         }
-        return await currentHostTelemetry()[avdName] == nil
+        if await isConfirmedExited() {
+            cleanupStalePIDFiles()
+            return true
+        }
+        return false
     }
 
     /// Internal seams for deterministic lifecycle unit tests (default to real Darwin/ps probes in production).
@@ -221,6 +269,9 @@ public final class AVDManager: @unchecked Sendable {
             } else {
                 // Test and injected ProcessRunning implementations cannot observe host QEMU PIDs.
                 state = runtime == nil ? .stopped : .running
+            }
+            if state == .stopped {
+                stateLock.withLock { _ = allocatedSerials.removeValue(forKey: name) }
             }
             let lastErrorSummary = state == .stopped ? recentFatalLogSummary(for: name) : nil
             instances.append(AVDInstance(
@@ -467,9 +518,8 @@ public final class AVDManager: @unchecked Sendable {
         case .hiddenQtMirroring:
             args.append("-qt-hide-window")
         case .classicQtWindow:
-            if hardware.headless {
-                args.append("-no-window")
-            }
+            // Classic Qt window mode explicitly requests a visible Qt emulator window and NEVER appends `-no-window`.
+            break
         }
         if coldBoot { args.append("-no-snapshot-load") }
         if let httpProxy, !httpProxy.isEmpty { args += ["-http-proxy", httpProxy] }
@@ -568,6 +618,7 @@ public final class AVDManager: @unchecked Sendable {
         let serial = "emulator-\(port)"
         stateLock.withLock { allocatedSerials[avdName] = serial }
         let log = try metadata.logFileURL(for: avdName)
+        var lastLaunchedPID: Int32?
 
         func launchAndOptionallyWait(mode: DisplayBackendMode) async throws {
             let args = Self.buildEmulatorLaunchArguments(
@@ -583,12 +634,14 @@ public final class AVDManager: @unchecked Sendable {
             )
 
             clearSeenRunning(avdName)
+            lastLaunchedPID = nil
             var launchedPID: Int32?
             if let systemRunner = runner as? SystemProcessRunner {
                 launchedPID = try systemRunner.launchDetached(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, logFileURL: log)
             } else {
                 _ = try await runner.run(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, stdinData: nil, timeout: 10)
             }
+            lastLaunchedPID = launchedPID
 
             if waitForBoot {
                 let aliveProbe: (@Sendable () async -> Bool)?
@@ -614,7 +667,7 @@ public final class AVDManager: @unchecked Sendable {
                 do {
                     try await adb.waitForBootCompleted(serial: serial, isProcessAlive: aliveProbe)
                 } catch {
-                    if let pid = launchedPID, mode == .nativeMirroring, !(error is CancellationError), !Task.isCancelled {
+                    if let pid = launchedPID, !(error is CancellationError), !Task.isCancelled {
                         await terminatePIDIfAlive(pid, avdName: avdName)
                     }
                     throw error
@@ -633,8 +686,13 @@ public final class AVDManager: @unchecked Sendable {
                resolvedDisplayMode == .nativeMirroring,
                let logText = try? String(contentsOf: log, encoding: .utf8),
                Self.shouldFallbackToHiddenQt(fromEmulatorLog: logText),
-               await ensureEmulatorExitedBeforeFallback(avdName: avdName) {
-                try await launchAndOptionallyWait(mode: .hiddenQtMirroring)
+               await ensureEmulatorExitedBeforeFallback(avdName: avdName, launchedPID: lastLaunchedPID) {
+                do {
+                    try await launchAndOptionallyWait(mode: .hiddenQtMirroring)
+                } catch {
+                    stateLock.withLock { _ = allocatedSerials.removeValue(forKey: avdName) }
+                    throw error
+                }
             } else {
                 stateLock.withLock { _ = allocatedSerials.removeValue(forKey: avdName) }
                 throw error
@@ -1154,8 +1212,11 @@ public final class AVDManager: @unchecked Sendable {
         return nil
     }
 
-    private func hostTelemetry() async -> [String: HostProcessTelemetry] {
-        guard let result = try? await runner.run(executable: "/bin/ps", arguments: ["-axo", "pid=,rss=,%cpu=,command="], environment: [:], timeout: 10) else { return [:] }
+    private func checkedHostTelemetry() async -> [String: HostProcessTelemetry]? {
+        guard let result = try? await runner.run(executable: "/bin/ps", arguments: ["-axo", "pid=,rss=,%cpu=,command="], environment: [:], timeout: 10),
+              result.succeeded else {
+            return nil
+        }
         var answer: [String: HostProcessTelemetry] = [:]
         for line in result.stdout.split(whereSeparator: \.isNewline) {
             let text = String(line)
@@ -1188,6 +1249,10 @@ public final class AVDManager: @unchecked Sendable {
         return answer
     }
 
+    private func hostTelemetry() async -> [String: HostProcessTelemetry] {
+        await checkedHostTelemetry() ?? [:]
+    }
+
     private func recentFatalLogSummary(for name: String) -> String? {
         let url = paths.appSupportDir.appendingPathComponent("logs", isDirectory: true).appendingPathComponent(name + ".log")
         let fm = FileManager.default
@@ -1208,6 +1273,7 @@ public final class AVDManager: @unchecked Sendable {
 
     private func cleanupStalePIDFiles() {
         let fm = FileManager.default
+        let myUID = getuid()
         let dirs = [
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TemporaryItems/avd/running", isDirectory: true),
             URL(fileURLWithPath: "/tmp/android-\(NSUserName())/avd/running", isDirectory: true)
@@ -1215,19 +1281,29 @@ public final class AVDManager: @unchecked Sendable {
         for dir in dirs {
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
             for file in files where file.lastPathComponent.hasPrefix("pid_") && file.pathExtension == "ini" {
+                var st = stat()
+                guard lstat(file.path, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFREG,
+                      st.st_uid == myUID else {
+                    continue
+                }
                 let stem = file.deletingPathExtension().lastPathComponent
                 let rawPID = String(stem.dropFirst("pid_".count))
-                guard let pid = Int32(rawPID), pid > 0, kill(pid, 0) != 0 && errno == ESRCH else { continue }
-                try? fm.removeItem(at: file)
+                guard let pid = Int32(rawPID), pid > 1, Darwin.kill(pid, 0) != 0 && errno == ESRCH else { continue }
+                _ = Darwin.unlink(file.path)
             }
         }
     }
 
-    private func currentHostTelemetry() async -> [String: HostProcessTelemetry] {
+    private func checkedCurrentHostTelemetry() async -> [String: HostProcessTelemetry]? {
         if let override = liveTelemetryOverride {
             return await override()
         }
-        return await hostTelemetry()
+        return await checkedHostTelemetry()
+    }
+
+    private func currentHostTelemetry() async -> [String: HostProcessTelemetry] {
+        await checkedCurrentHostTelemetry() ?? [:]
     }
 
     @discardableResult

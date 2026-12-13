@@ -151,25 +151,28 @@ stateDiagram-v2
     Active_Scrcpy --> [*]: 用户关闭窗口或停止实例
 ```
 
-#### `scrcpy-server` 纯 Swift 客户端协议核心规格（Zero-Dependency Wire Contract）
+#### `scrcpy-server v5.1` 纯 Swift 客户端协议核心规格（Zero-Dependency Wire Contract）
 
 1. **资产托管与校验**：
-   - 复用 `v0.2.0` 已落地的 `AssetBootstrapEngine`：新增受管资产项 `scrcpyServer`（固定官方 `Genymobile/scrcpy` Release 版本的独立 `scrcpy-server` 文件，~70 KB，Apache-2.0，**固定 SHA-256 哈希白名单**），存放在 `~/Library/Application Support/NexusDroid/assets/scrcpy-server-<version>.jar`。
-   - 每次启动校验哈希后通过 `adb -s <serial> push` 同步到 `/data/local/tmp/nexus-scrcpy-server.jar`（对比远端大小/哈希免重复推送）。
+   - 复用 `v0.2.0` 已落地的 `AssetBootstrapEngine`：新增受管资产项 `scrcpyServer`（固定官方 `Genymobile/scrcpy` `v5.1` Release 独立 `scrcpy-server-v5.1` 文件，734,514 字节，Apache-2.0，**固定 SHA-256 哈希白名单**），存放在 `~/Library/Application Support/NexusDroid/assets/scrcpy-server-5.1.jar`。
+   - 每次会话先进行 `lstat` 非符号链接 + SHA-256 校验，再通过 `adb -s <serial> push` 推送至**按会话隔离的远端 JAR 路径** `/data/local/tmp/nexus-scrcpy-server-<scid>.jar`（避免多会话并发覆写与 `cleanup=true` 竞态，会话退出时清理远端文件）。
 2. **安全本地隧道（Localhost-Only + 随机 `scid`）**：
    - 每个实例生成 31-bit 随机 `scid`（例如 `scid=3a7f1c09`），通过 `adb -s <serial> forward tcp:0 localabstract:scrcpy_<scid>` 绑定 OS 自动分配的 `127.0.0.1` 临时端口（规避多开端口冲突与外部网络暴露）。
-   - 启动参数：`CLASSPATH=/data/local/tmp/nexus-scrcpy-server.jar app_process / com.genymobile.scrcpy.Server <ver> scid=<hex> tunnel_forward=true video=true video_codec=h264 audio=true audio_codec=raw control=true send_device_meta=true send_codec_meta=true send_frame_meta=true max_fps=60 video_bit_rate=12000000 cleanup=true`
-   - *注*：高刷新率显示器或高性能场景允许用户在设置中选择 `60 / 90 / 120 fps` 与码率档位；多开 ≥ 3 台时支持后台非聚焦窗口自动降频或依赖 H.264 静止零帧率特性节流。
+   - `scrcpy-server v5.1` 启动参数：`CLASSPATH=/data/local/tmp/nexus-scrcpy-server-<scid>.jar app_process / com.genymobile.scrcpy.Server 5.1 scid=<hex> tunnel_forward=true video=true audio=true audio_codec=raw control=true video_codec=h264 max_fps=60 video_bit_rate=12000000 max_size=0 send_device_meta=true send_frame_meta=true send_stream_meta=true send_dummy_byte=true cleanup=true`
+   - *注*：`v5.1` 以 `send_stream_meta=true` 替代旧版 `send_codec_meta=true`；高刷新率显示器或高性能场景允许用户在设置中选择 `60 / 90 / 120 fps` 与码率档位；多开 ≥ 3 台时支持后台非聚焦窗口自动降频或依赖 H.264 静止零帧率特性节流。
 3. **纯 Swift VideoToolbox 硬解管线（`ScrcpyVideoDecoder`）**：
-   - **Handshake**：读取首字节哑元（`tunnel_forward=true`）+ 64 字节设备名 + 12 字节 Codec Meta（`codec_id = 0x68323634` `"h264"` + 初始 `width`/`height`）。
-   - **Packet Framing**：循环读取 12 字节大端头（`uint64 ptsAndFlags` + `uint32 packetSize`）：
-     - 若 Bit 63（`PACKET_FLAG_CONFIG`）置位：提取 Annex-B `0x00000001` 分隔的 SPS / PPS NAL 单元，通过 `CMVideoFormatDescriptionCreateFromH264ParameterSets` 重建 `CMFormatDescription`（完美支持屏幕旋转/分辨率热切换，无需重建窗口！）。
-     - 若为数据帧：将 Annex-B 起始码原地转换为 4 字节大端 AVCC 长度前缀，封装为 `CMBlockBuffer` + `CMSampleBuffer`（附带 `kCMSampleAttachmentKey_DisplayImmediately = true` 消除渲染缓冲队列延迟），直接投入 `AVSampleBufferDisplayLayer.sampleBufferRenderer.enqueue(_:)`，全程由 Apple Silicon 媒体引擎零拷贝硬解上屏。
+   - **Handshake（`v5.1` 流头格式）**：视频 Socket 先读取 1 字节哑元（`tunnel_forward=true` & `send_dummy_byte=true`）+ 64 字节 NUL 填充 UTF-8 设备名（`send_device_meta=true`）+ **4 字节大端视频 Codec 头**（`codec_id = 0x68323634` `"h264"`，`0` 表示禁用，`1` 表示错误；`v5.1` 不再在流头发送 12 字节宽/高 Codec Meta，分辨率改由 `PACKET_FLAG_SESSION` 包下发）。
+   - **12 字节 Packet Framing（`v5.1` `Streamer.java`）**：循环读取 12 字节大端头（`uint64 ptsAndFlags` + `uint32 packetSize`）：
+     - **Bit 63（`PACKET_FLAG_SESSION = 1 << 63`）**：12 字节会话元数据头（**无后续负载字节**），布局为 `uint32 flags`（Bit 0 为 `isClientResize`）+ `uint32 width` + `uint32 height`，用于通告初始画幅尺寸以及屏幕旋转/动态缩放后的分辨率变更（无需重建窗口）。
+     - **Bit 62（`PACKET_FLAG_CONFIG = 1 << 62`）**：编解码配置包，提取 Annex-B（`0x000001` / `0x00000001`）分隔的 SPS / PPS NAL 单元，通过 `CMVideoFormatDescriptionCreateFromH264ParameterSets` 重建 `CMFormatDescription`（完美支持屏幕旋转/分辨率热切换）。
+     - **Bit 61（`PACKET_FLAG_KEY_FRAME = 1 << 61`）**：关键帧（IDR）标志位；低 61 位为微秒级展示时间戳 `PTS`。
+     - 数据帧：将 Annex-B 起始码转换为 4 字节大端 AVCC 长度前缀，封装为 `CMBlockBuffer` + `CMSampleBuffer`（附带 `kCMSampleAttachmentKey_DisplayImmediately = true` 消除渲染缓冲队列延迟），直接投入 `AVSampleBufferDisplayLayer.sampleBufferRenderer.enqueue(_:)`，全程由 Apple Silicon 媒体引擎零拷贝硬解上屏。
 4. **纯 Swift 原始 PCM 音频管线（`ScrcpyAudioPlayer`）**：
-   - 使用 `audio_codec=raw`（48 kHz, 2 ch, 16-bit Signed Int PCM），无需任何第三方 Opus/FFmpeg 解码器，直接填充 `AVAudioPCMBuffer` 喂入 `AVAudioPlayerNode`（挂载于每窗口独立 `AVAudioEngine`），原生实现**按窗口静音/调节音量**与低延迟播放（< 40ms 缓冲水位防欠载）。
-   - 若系统版本 < Android 11（无音频捕获），服务端返回 `codec_id = 0`（Disabled），客户端静默禁用音频按钮不报错。
+   - 音频 Socket 异步读取 **4 字节大端音频 Codec 头**（`codec_id = 0x00726177` `"\0raw"`，`0` = 禁用，`1` = 采集错误；避免音频初始化阻塞视频首帧），随后按相同 12 字节大端头帧格式接收 `audio_codec=raw`（48 kHz, 2 ch, 16-bit Signed Int PCM）数据，无需任何第三方 Opus/FFmpeg 解码器，直接填充 `AVAudioPCMBuffer` 喂入 `AVAudioPlayerNode`（挂载于每窗口独立 `AVAudioEngine`），原生实现**按窗口静音/调节音量**与低延迟播放（< 40ms 缓冲水位防欠载）。
+   - 若系统版本 < Android 11（无音频捕获），服务端返回 `codec_id = 0`（Disabled）或 `1`（Error），客户端静默禁用音频按钮不报错。
 5. **Control Socket 双向输入与剪贴板**：
-   - **触控 / 手势**：将 `NSView` 点坐标按当前画幅比例（含旋转角度）映射为精确设备像素坐标，发送 `INJECT_TOUCH_EVENT`（`ACTION_DOWN`/`MOVE`/`UP`），双指触控板滚动映射为 `INJECT_SCROLL_EVENT`（支持平滑滚动），`Option + 拖动` 模拟双指捏合缩放（Pinch-to-Zoom，与 Apple `iPhone Mirroring` / Android Studio 习惯一致）。
+   - **触控 / 手势**：将 `NSView` 点坐标按当前画幅比例（含旋转角度）映射为精确设备像素坐标，发送 `INJECT_TOUCH_EVENT`（`ACTION_DOWN`/`MOVE`/`UP`），双指触控板滚动映射为 `INJECT_SCROLL_EVENT`（支持平滑滚动，过滤零增量滚动事件），`Option + 拖动` 模拟双指捏合缩放（Pinch-to-Zoom，与 Apple `iPhone Mirroring` / Android Studio 习惯一致）。
+   - **剪贴板长度边界（`v5.1`）**：遵循 `scrcpy-server v5.1` `SET_CLIPBOARD` 上限 **`CLIPBOARD_TEXT_MAX_LENGTH = 262_130`** 字节（256 KiB 控制消息缓冲扣除 14 字节包头；设备回推 `TYPE_CLIPBOARD` 总消息上限 `256 KiB`），并叠加 `ClipboardPrivacyFilter` 对称隐私过滤与 UTF-8 边界安全截断。
    - **物理键盘与中英文 IME**：
      - 英文/数字/方向键/回车/退格/Tab：直接由 `NSView.keyDown` 映射为 `INJECT_KEYCODE`（含 `SHIFT`/`ALT`/`CTRL`/`META` metaState）。
      - **中文 / 日韩文 / Emoji 输入法（关键 UX 亮点）**：让 `VideoSurfaceView` 实现 AppKit `NSTextInputClient` 协议！当用户在 macOS 原生搜狗/系统拼音输入法中打字组合并按空格上屏时，`insertText(_:replacementRange:)` 直接捕获最终 UTF-8 字符串，经 `SET_CLIPBOARD(paste=true)` 或 `INJECT_TEXT`（纯 ASCII）毫秒级直出到 Android 光标处——**彻底解决原生 Qt 模拟器长期无法直接用 Mac 拼音输入法打中文的顽疾**，且无需弹出额外输入小框！

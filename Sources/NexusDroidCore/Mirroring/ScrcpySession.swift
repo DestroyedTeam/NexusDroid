@@ -34,7 +34,7 @@ public struct MirroringSessionConfig: Equatable, Sendable {
     }
 }
 
-/// Manages one live `scrcpy-server v5.1` mirroring session (SHA-256 verified JAR push, random 31-bit `scid`,
+/// Manages one live `scrcpy-server v5.1` mirroring session (SHA-256 verified per-session JAR push, random 31-bit `scid`,
 /// localhost-only `adb forward tcp:0`, VideoToolbox H.264 decoder, async RAW PCM audio player, and non-blocking Control socket).
 public final class ScrcpySession: @unchecked Sendable {
     public typealias StateHandler = @Sendable (MirroringSessionState) -> Void
@@ -49,9 +49,86 @@ public final class ScrcpySession: @unchecked Sendable {
     public let videoDecoder: ScrcpyVideoDecoder
     public let audioPlayer: ScrcpyAudioPlayer
 
+    /// Reference-counted POSIX file descriptor owner preventing close-while-in-use FD number reuse races (`R18-P1-01`).
+    private final class ManagedFD: @unchecked Sendable {
+        private struct FDState: Sendable {
+            var fd: Int32
+            var owners: Int
+            var shutDown: Bool = false
+            var closed: Bool = false
+        }
+
+        private let state: Mutex<FDState>
+
+        init(fd: Int32, initialOwners: Int = 1) {
+            self.state = Mutex(FDState(fd: fd, owners: max(1, initialOwners)))
+        }
+
+        deinit {
+            let rawFD: Int32 = state.withLock { s in
+                guard !s.closed, s.fd >= 0 else { return -1 }
+                s.closed = true
+                let toClose = s.fd
+                s.fd = -1
+                return toClose
+            }
+            if rawFD >= 0 {
+                Darwin.shutdown(rawFD, SHUT_RDWR)
+                Darwin.close(rawFD)
+            }
+        }
+
+        /// Wakes any blocked `read`/`write` on this socket WITHOUT closing the FD number.
+        func shutdown() {
+            let rawFD: Int32 = state.withLock { s in
+                guard !s.closed, !s.shutDown, s.fd >= 0 else { return -1 }
+                s.shutDown = true
+                return s.fd
+            }
+            if rawFD >= 0 {
+                Darwin.shutdown(rawFD, SHUT_RDWR)
+            }
+        }
+
+        /// Acquires an active owner reference for an I/O call; returns `nil` if already shut down or closed.
+        func retainOwner() -> Int32? {
+            state.withLock { s in
+                guard !s.closed, !s.shutDown, s.fd >= 0 else { return nil }
+                s.owners += 1
+                return s.fd
+            }
+        }
+
+        /// Releases one owner reference and closes the underlying POSIX FD ONLY when the last owner exits.
+        func releaseOwner() {
+            let rawFD: Int32 = state.withLock { s in
+                if s.owners > 0 {
+                    s.owners -= 1
+                }
+                guard s.owners == 0, !s.closed, s.fd >= 0 else { return -1 }
+                s.closed = true
+                let toClose = s.fd
+                s.fd = -1
+                return toClose
+            }
+            if rawFD >= 0 {
+                Darwin.close(rawFD)
+            }
+        }
+
+        /// Unchecked FD peek for setup calls made by the initial sole owner before spawning loops.
+        var rawDescriptorForSetup: Int32 {
+            state.withLock { $0.fd }
+        }
+    }
+
+    private struct QueuedControl: Sendable {
+        let payload: Data
+        let isTouchMove: Bool
+    }
+
     private struct ControlQueueState: Sendable {
-        var queue: [Data] = []
-        var coalescedMove: Data?
+        var queue: [QueuedControl] = []
         var draining = false
         static let maxQueuedMessages = 64
     }
@@ -62,9 +139,9 @@ public final class ScrcpySession: @unchecked Sendable {
         var scid: String?
         var forwardedLocalPort: Int?
         var serverChildPID: pid_t = 0
-        var videoFD: Int32 = -1
-        var audioFD: Int32 = -1
-        var controlFD: Int32 = -1
+        var videoHandle: ManagedFD?
+        var audioHandle: ManagedFD?
+        var controlHandle: ManagedFD?
         var audioEnabled = false
         var deviceName = ""
         var stopping = false
@@ -96,6 +173,13 @@ public final class ScrcpySession: @unchecked Sendable {
         }
     }
 
+    private struct CleanupResult: Sendable {
+        let didCleanup: Bool
+        let targetGeneration: UInt64
+        let forwardPort: Int?
+        let failureHandler: ForwardCleanupFailureHandler?
+    }
+
     private let state = Mutex(RuntimeState())
     private let controlQueueState = Mutex(ControlQueueState())
     private let ioQueue = DispatchQueue(label: "dev.nexus.droid.scrcpy.io", qos: .userInteractive, attributes: .concurrent)
@@ -125,17 +209,20 @@ public final class ScrcpySession: @unchecked Sendable {
             s.clipboardHandler = onDeviceClipboard
             s.forwardFailureHandler = onForwardCleanupFailed
         }
+        self.videoDecoder.setCallbacks(onKeyFrameNeeded: { [weak self] in
+            _ = self?.sendControl(.resetVideo)
+        })
     }
 
     deinit {
-        let (forwardPort, failureHandler) = stopSyncCleanup(invalidateGeneration: true)
-        if let port = forwardPort {
+        let cleanup = stopSyncCleanup(invalidateGeneration: true)
+        if let port = cleanup.forwardPort {
             Self.detachForwardRemoval(
                 adbURL: paths.adbURL,
                 env: paths.baseEnvironment,
                 serial: serial,
                 localPort: port,
-                onFailure: failureHandler
+                onFailure: cleanup.failureHandler
             )
         }
     }
@@ -157,15 +244,26 @@ public final class ScrcpySession: @unchecked Sendable {
     }
 
     /// Starts the full managed session against an Android emulator:
-    /// 1) Verifies `scrcpy-server` SHA-256 via `AssetBootstrapEngine.verifyAssetBeforeExecution(.scrcpyServer)`.
-    /// 2) Pushes JAR to `/data/local/tmp/nexus-scrcpy-server.jar` if missing or hash differs.
-    /// 3) Sets up localhost-only `adb forward tcp:0 localabstract:scrcpy_<random31bitScid>`.
-    /// 4) Spawns `app_process ... com.genymobile.scrcpy.Server 5.1` in its own process group.
-    /// 5) Connects Video, Audio, and Control TCP streams on `127.0.0.1:<localPort>`.
+    /// 1) Enforces `ProtectedAVDGuard` & verifies `serial` actually belongs to `avdName` (`R18-P1-03`).
+    /// 2) Verifies `scrcpy-server` SHA-256 via `AssetBootstrapEngine.verifyAssetBeforeExecution(.scrcpyServer)` and no-follow snapshot.
+    /// 3) Pushes JAR to per-session `/data/local/tmp/nexus-scrcpy-server-<scid>.jar` (`R18-P2-02`).
+    /// 4) Sets up localhost-only `adb forward tcp:0 localabstract:scrcpy_<random31bitScid>`.
+    /// 5) Spawns `app_process ... com.genymobile.scrcpy.Server 5.1` in its own process group.
+    /// 6) Connects Video, Audio, and Control TCP streams on `127.0.0.1:<localPort>`.
     public func start(allowUnverifiedAsset: Bool = false) async throws {
+        // 0. Fail-closed ProtectedAVDGuard + serial ownership verification before touching guest
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        let metadataStore = MetadataStore(baseDirectory: paths.appSupportDir, avdHome: paths.avdHome)
+        guard !metadataStore.isProtected(avdName, avdHome: paths.avdHome) else {
+            throw NexusDroidError.protectedAVD(avdName)
+        }
+        guard let running = try await adb.mapRunningAVDs()[avdName], running.serial == serial else {
+            throw NexusDroidError.invalidConfig("Serial '\(serial)' does not belong to running AVD '\(avdName)'")
+        }
+
         // Tear down any previous generation cleanly before starting a new one.
-        let (prevPort, _) = stopSyncCleanup(invalidateGeneration: true)
-        if let prevPort {
+        let prevCleanup = stopSyncCleanup(invalidateGeneration: true)
+        if let prevPort = prevCleanup.forwardPort {
             await removeADBForward(localPort: prevPort)
         }
 
@@ -185,12 +283,16 @@ public final class ScrcpySession: @unchecked Sendable {
             )
             try assertActiveGeneration(myGen)
 
-            // 2. Push JAR only when missing or SHA-256 differs on device
-            try await ensureServerJarOnDevice(localURL: serverJarURL)
+            // 2. Random 31-bit scid + per-session TOCTOU-safe JAR snapshot & push (`R18-P2-02`)
+            let scid = ScrcpyProtocol.generateRandomSCID()
+            let remoteJarPath = try await ensureServerJarOnDevice(
+                localURL: serverJarURL,
+                scid: scid,
+                allowUnverifiedAsset: allowUnverifiedAsset
+            )
             try assertActiveGeneration(myGen)
 
-            // 3. Random 31-bit scid + localhost-only ephemeral port forward (`tcp:0`)
-            let scid = ScrcpyProtocol.generateRandomSCID()
+            // 3. Localhost-only ephemeral port forward (`tcp:0`)
             let forwardRes = try await adb.runADB(
                 ["-s", serial, "forward", "tcp:0", "localabstract:scrcpy_\(scid)"],
                 timeout: 15
@@ -212,7 +314,7 @@ public final class ScrcpySession: @unchecked Sendable {
             }
 
             // 4. Spawn scrcpy-server v5.1 via `adb shell` in a dedicated process group
-            let childPID = try spawnServerProcess(scid: scid)
+            let childPID = try spawnServerProcess(scid: scid, remoteJarPath: remoteJarPath)
             let publishedChild: Bool = state.withLock { s in
                 guard s.generation == myGen, !s.stopping else { return false }
                 s.serverChildPID = childPID
@@ -224,7 +326,7 @@ public final class ScrcpySession: @unchecked Sendable {
                 throw CancellationError()
             }
 
-            // 5. Connect to `127.0.0.1:<localPort>` with bounded retry window (server needs ~150-800ms to bind abstract socket)
+            // 5. Connect to `127.0.0.1:<localPort>` with bounded retry window
             var lastError: Error?
             for _ in 0..<25 {
                 try assertActiveGeneration(myGen)
@@ -241,12 +343,12 @@ public final class ScrcpySession: @unchecked Sendable {
             throw lastError ?? NexusDroidError.verificationFailed("Timed out connecting to scrcpy-server v5.1")
         } catch {
             let wasStopped = state.withLock { $0.generation != myGen || $0.stopping }
-            let (portToRemove, _) = stopSyncCleanup(onlyIfGeneration: myGen)
-            if let portToRemove {
+            let cleanup = stopSyncCleanup(onlyIfGeneration: myGen)
+            if let portToRemove = cleanup.forwardPort {
                 await removeADBForward(localPort: portToRemove)
             }
-            if !wasStopped && !(error is CancellationError) {
-                transition(to: .failed(SecretRedactor.redact(error.localizedDescription)), ifGeneration: myGen)
+            if cleanup.didCleanup && !wasStopped && !(error is CancellationError) {
+                transition(to: .failed(SecretRedactor.redact(error.localizedDescription)), ifGeneration: cleanup.targetGeneration)
             }
             throw error
         }
@@ -280,35 +382,31 @@ public final class ScrcpySession: @unchecked Sendable {
     ) throws {
         try assertActiveGeneration(myGen)
 
-        var vfd: Int32 = -1
-        var afd: Int32 = -1
-        var cfd: Int32 = -1
+        var videoHandle: ManagedFD?
+        var audioHandle: ManagedFD?
+        var controlHandle: ManagedFD?
 
-        func cleanupAttemptFDs() {
-            let toClose: [Int32] = state.withLock { s in
-                var fds: [Int32] = []
+        func cleanupAttemptHandles() {
+            state.withLock { s in
                 if s.generation == myGen {
-                    if vfd >= 0 && s.videoFD == vfd { s.videoFD = -1 }
-                    if afd >= 0 && s.audioFD == afd { s.audioFD = -1 }
-                    if cfd >= 0 && s.controlFD == cfd { s.controlFD = -1 }
+                    if let vh = videoHandle, s.videoHandle === vh { s.videoHandle = nil }
+                    if let ah = audioHandle, s.audioHandle === ah { s.audioHandle = nil }
+                    if let ch = controlHandle, s.controlHandle === ch { s.controlHandle = nil }
                 }
-                if vfd >= 0 { fds.append(vfd); vfd = -1 }
-                if afd >= 0 { fds.append(afd); afd = -1 }
-                if cfd >= 0 { fds.append(cfd); cfd = -1 }
-                return fds
             }
-            for fd in toClose {
-                Darwin.shutdown(fd, SHUT_RDWR)
-                Darwin.close(fd)
-            }
+            if let vh = videoHandle { vh.shutdown(); vh.releaseOwner(); videoHandle = nil }
+            if let ah = audioHandle { ah.shutdown(); ah.releaseOwner(); audioHandle = nil }
+            if let ch = controlHandle { ch.shutdown(); ch.releaseOwner(); controlHandle = nil }
         }
 
         do {
             // 1. Video socket (first socket carries dummy byte + 64B device name + 4B video codec ID)
-            vfd = try Self.connectLoopbackSocket(port: port, recvTimeoutSeconds: handshakeTimeoutSeconds)
-            try publishPendingFD(vfd, slot: .video, generation: myGen)
+            let vfd = try Self.connectLoopbackSocket(port: port, recvTimeoutSeconds: handshakeTimeoutSeconds)
+            let vh = ManagedFD(fd: vfd, initialOwners: 1)
+            videoHandle = vh
+            try publishPendingHandle(vh, slot: .video, generation: myGen)
 
-            // Wait for 1-byte dummy byte confirming server accepted localabstract socket (not just adb forward)
+            // Wait for 1-byte dummy byte confirming server accepted localabstract socket
             let dummy = try Self.readExact(fd: vfd, count: 1)
             guard dummy.first == 0x00 else {
                 throw NexusDroidError.verificationFailed("Unexpected scrcpy dummy byte: \(dummy.first.map(String.init) ?? "eof")")
@@ -316,28 +414,30 @@ public final class ScrcpySession: @unchecked Sendable {
 
             // 2. Audio socket (when requested) + 3. Control socket
             if enableAudio {
-                afd = try Self.connectLoopbackSocket(port: port, recvTimeoutSeconds: handshakeTimeoutSeconds)
-                try publishPendingFD(afd, slot: .audio, generation: myGen)
+                let afd = try Self.connectLoopbackSocket(port: port, recvTimeoutSeconds: handshakeTimeoutSeconds)
+                let ah = ManagedFD(fd: afd, initialOwners: 1)
+                audioHandle = ah
+                try publishPendingHandle(ah, slot: .audio, generation: myGen)
             }
-            cfd = try Self.connectLoopbackSocket(port: port, recvTimeoutSeconds: handshakeTimeoutSeconds)
-            try publishPendingFD(cfd, slot: .control, generation: myGen)
+            let cfd = try Self.connectLoopbackSocket(port: port, recvTimeoutSeconds: handshakeTimeoutSeconds)
+            let ch = ManagedFD(fd: cfd, initialOwners: 1)
+            controlHandle = ch
+            try publishPendingHandle(ch, slot: .control, generation: myGen)
 
             // 4. Device metadata (64-byte UTF-8 null-padded name on first socket)
             let nameBytes = try Self.readExact(fd: vfd, count: ScrcpyProtocol.deviceNameFieldBytes)
             let deviceName = ScrcpyProtocol.decodeDeviceName(nameBytes)
 
             // 5. Video stream codec metadata (4 bytes in scrcpy v5.1: "h264").
-            // Note: Audio's 4-byte codec header is read asynchronously inside `runAudioLoop` because Android's
-            // `AudioRawRecorder` initializes capture on its own thread and must never stall video startup.
+            // Audio's 4-byte codec header is read asynchronously inside `runAudioLoop` with `SO_RCVTIMEO` still active (`R18-P2-03`).
             let videoCodecBytes = try Self.readExact(fd: vfd, count: 4)
             let videoCodec = readBigEndianUInt32(videoCodecBytes, offset: 0)
             guard videoCodec == ScrcpyProtocol.videoCodecH264 else {
                 throw NexusDroidError.verificationFailed(String(format: "Unsupported scrcpy video codec 0x%08x", videoCodec))
             }
 
-            // Clear handshake recv timeout so steady-state idle screens never trigger false EAGAIN timeouts
+            // Clear handshake recv timeout on video & control; keep audio recv timeout until 4B audio codec header arrives (`R18-P2-03`).
             Self.setReceiveTimeout(fd: vfd, seconds: 0)
-            if afd >= 0 { Self.setReceiveTimeout(fd: afd, seconds: 0) }
             Self.setReceiveTimeout(fd: cfd, seconds: 0)
 
             let context: ReaderContext? = state.withLock { s in
@@ -353,39 +453,50 @@ public final class ScrcpySession: @unchecked Sendable {
                 )
             }
             guard let context else {
-                cleanupAttemptFDs()
+                cleanupAttemptHandles()
                 throw CancellationError()
             }
 
             let stats = videoDecoder.stats
             transition(to: .streaming(deviceName: deviceName, width: stats.width, height: stats.height), ifGeneration: myGen)
 
-            let videoFDForLoop = vfd
-            let audioFDForLoop = afd
-            let controlFDForLoop = cfd
+            // Transfer initial owner references cleanly to each reader loop (`R18-P1-01`).
+            let handedVideo = vh
+            let handedAudio = audioHandle
+            let handedControl = ch
+            videoHandle = nil
+            audioHandle = nil
+            controlHandle = nil
 
             ioQueue.async {
-                Self.runVideoLoop(fd: videoFDForLoop, context: context)
+                Self.runVideoLoop(handle: handedVideo, context: context)
             }
-            if enableAudio && audioFDForLoop >= 0 {
+            if enableAudio, let handedAudio {
                 ioQueue.async {
-                    Self.runAudioLoop(fd: audioFDForLoop, context: context)
+                    Self.runAudioLoop(handle: handedAudio, context: context)
                 }
             }
             ioQueue.async {
-                Self.runControlReaderLoop(fd: controlFDForLoop, context: context)
+                Self.runControlReaderLoop(handle: handedControl, context: context)
             }
         } catch {
-            cleanupAttemptFDs()
+            cleanupAttemptHandles()
             throw error
         }
     }
 
     /// Enqueues a host-to-device control message onto a bounded serial background queue (never blocks the main thread).
-    /// High-frequency `.move` touch events are coalesced to the latest position while preserving all press/release/key/scroll events.
+    /// High-frequency `.move` touch events coalesce IN-PLACE at the tail of the FIFO queue so `DOWN -> MOVE -> UP` order is strictly preserved (`R18-P1-05`).
+    /// Outbound `.setClipboard` payloads are filtered through `ClipboardPrivacyFilter` (`R18-P1-05`).
     @discardableResult
     public func sendControl(_ message: ScrcpyControlMessage) -> Bool {
-        let canSend = state.withLock { !$0.stopping && $0.controlFD >= 0 }
+        if case .setClipboard(_, let text, _) = message {
+            guard ClipboardPrivacyFilter.isAndroidOriginTextAllowed(text, allowEmpty: false) else {
+                return false
+            }
+        }
+
+        let canSend = state.withLock { !$0.stopping && $0.controlHandle != nil }
         guard canSend else { return false }
 
         let payload = message.encode()
@@ -397,13 +508,13 @@ public final class ScrcpySession: @unchecked Sendable {
         }
 
         let shouldSchedule: Bool = controlQueueState.withLock { q in
-            if isTouchMove {
-                q.coalescedMove = payload
+            if isTouchMove, q.queue.last?.isTouchMove == true {
+                q.queue[q.queue.count - 1] = QueuedControl(payload: payload, isTouchMove: true)
             } else {
                 if q.queue.count >= ControlQueueState.maxQueuedMessages {
                     q.queue.removeFirst()
                 }
-                q.queue.append(payload)
+                q.queue.append(QueuedControl(payload: payload, isTouchMove: isTouchMove))
             }
             if q.draining {
                 return false
@@ -422,32 +533,36 @@ public final class ScrcpySession: @unchecked Sendable {
 
     private func drainControlWriteQueue() {
         while true {
-            let nextPayload: Data? = controlQueueState.withLock { q in
+            let nextItem: QueuedControl? = controlQueueState.withLock { q in
                 if !q.queue.isEmpty {
                     return q.queue.removeFirst()
-                }
-                if let move = q.coalescedMove {
-                    q.coalescedMove = nil
-                    return move
                 }
                 q.draining = false
                 return nil
             }
-            guard let payload = nextPayload else { return }
-            let fd = state.withLock { $0.stopping ? Int32(-1) : $0.controlFD }
-            guard fd >= 0 else {
+            guard let item = nextItem else { return }
+
+            // Atomically snapshot `(controlHandle, generation)` in one lock (`R18-P1-02`).
+            let (handle, gen): (ManagedFD?, UInt64) = state.withLock { s in
+                (s.stopping ? nil : s.controlHandle, s.generation)
+            }
+            guard let handle, let fd = handle.retainOwner() else {
                 controlQueueState.withLock {
                     $0.queue.removeAll()
-                    $0.coalescedMove = nil
                     $0.draining = false
                 }
                 return
             }
-            if !Self.writeAll(fd: fd, data: payload) {
-                let gen = state.withLock { $0.generation }
+
+            let wroteOK: Bool
+            do {
+                defer { handle.releaseOwner() }
+                wroteOK = Self.writeAll(fd: fd, data: item.payload)
+            }
+
+            if !wroteOK {
                 controlQueueState.withLock {
                     $0.queue.removeAll()
-                    $0.coalescedMove = nil
                     $0.draining = false
                 }
                 handleStreamTerminated(generation: gen, reason: "scrcpy control socket write failed")
@@ -456,30 +571,33 @@ public final class ScrcpySession: @unchecked Sendable {
         }
     }
 
-    /// Gracefully stops the session, terminates the server process group, closes all FDs, and removes the ADB forward.
+    /// Gracefully stops the session, shuts down all sockets safely, terminates the server process group, and removes the ADB forward.
     public func stop() async {
-        let (forwardPort, _) = stopSyncCleanup(invalidateGeneration: true)
-        if let port = forwardPort {
+        let cleanup = stopSyncCleanup(invalidateGeneration: true)
+        if let port = cleanup.forwardPort {
             await removeADBForward(localPort: port)
         }
-        transition(to: .stopped, ifGeneration: nil)
+        if cleanup.didCleanup {
+            transition(to: .stopped, ifGeneration: cleanup.targetGeneration)
+        }
     }
 
     private func handleStreamTerminated(generation: UInt64, reason: String?) {
-        let (forwardPort, failureHandler) = stopSyncCleanup(onlyIfGeneration: generation)
-        if let port = forwardPort {
+        let cleanup = stopSyncCleanup(onlyIfGeneration: generation)
+        guard cleanup.didCleanup else { return }
+        if let port = cleanup.forwardPort {
             Self.detachForwardRemoval(
                 adbURL: paths.adbURL,
                 env: paths.baseEnvironment,
                 serial: serial,
                 localPort: port,
-                onFailure: failureHandler
+                onFailure: cleanup.failureHandler
             )
         }
         if let reason, !reason.isEmpty {
-            transition(to: .failed(SecretRedactor.redact(reason)), ifGeneration: nil)
+            transition(to: .failed(SecretRedactor.redact(reason)), ifGeneration: cleanup.targetGeneration)
         } else {
-            transition(to: .stopped, ifGeneration: nil)
+            transition(to: .stopped, ifGeneration: cleanup.targetGeneration)
         }
     }
 
@@ -487,35 +605,38 @@ public final class ScrcpySession: @unchecked Sendable {
     private func stopSyncCleanup(
         invalidateGeneration: Bool = false,
         onlyIfGeneration: UInt64? = nil
-    ) -> (forwardPort: Int?, failureHandler: ForwardCleanupFailureHandler?) {
-        let (fds, childPID, forwardPort, failureHandler): ([Int32], pid_t, Int?, ForwardCleanupFailureHandler?) = state.withLock { s in
+    ) -> CleanupResult {
+        let (didCleanup, targetGen, handles, childPID, forwardPort, failureHandler): (Bool, UInt64, [ManagedFD], pid_t, Int?, ForwardCleanupFailureHandler?) = state.withLock { s in
             if let onlyIfGeneration, s.generation != onlyIfGeneration {
-                return ([], 0, nil, nil)
+                return (false, s.generation, [], 0, nil, nil)
             }
             if invalidateGeneration {
                 s.generation &+= 1
             }
             s.stopping = true
-            let toClose = [s.videoFD, s.audioFD, s.controlFD].filter { $0 >= 0 }
-            s.videoFD = -1
-            s.audioFD = -1
-            s.controlFD = -1
+            var active: [ManagedFD] = []
+            if let vh = s.videoHandle { active.append(vh); s.videoHandle = nil }
+            if let ah = s.audioHandle { active.append(ah); s.audioHandle = nil }
+            if let ch = s.controlHandle { active.append(ch); s.controlHandle = nil }
             let pid = s.serverChildPID
             s.serverChildPID = 0
             let port = s.forwardedLocalPort
             s.forwardedLocalPort = nil
             s.scid = nil
-            return (toClose, pid, port, s.forwardFailureHandler)
+            return (true, s.generation, active, pid, port, s.forwardFailureHandler)
+        }
+
+        guard didCleanup else {
+            return CleanupResult(didCleanup: false, targetGeneration: targetGen, forwardPort: nil, failureHandler: nil)
         }
 
         controlQueueState.withLock { q in
             q.queue.removeAll()
-            q.coalescedMove = nil
         }
 
-        for fd in fds {
-            Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
+        // Only `shutdown()` here so blocked reader/writer threads wake up cleanly and close their FDs on `defer` (`R18-P1-01`).
+        for handle in handles {
+            handle.shutdown()
         }
 
         audioPlayer.stop()
@@ -524,12 +645,21 @@ public final class ScrcpySession: @unchecked Sendable {
         if childPID > 0 {
             reapServerProcess(childPID)
         }
-        return (forwardPort, failureHandler)
+        return CleanupResult(
+            didCleanup: true,
+            targetGeneration: targetGen,
+            forwardPort: forwardPort,
+            failureHandler: failureHandler
+        )
     }
 
-    // MARK: - Private Stream Reader Loops (Static, Zero Strong-Self Retain)
+    // MARK: - Private Stream Reader Loops (Static, Zero Strong-Self Retain, Owns FD Close)
 
-    private static func runVideoLoop(fd: Int32, context: ReaderContext) {
+    private static func runVideoLoop(handle: ManagedFD, context: ReaderContext) {
+        defer { handle.releaseOwner() }
+        let fd = handle.rawDescriptorForSetup
+        guard fd >= 0 else { return }
+
         var headerBuf = Data(count: ScrcpyProtocol.packetHeaderBytes)
         var exitReason: String?
         while true {
@@ -571,16 +701,22 @@ public final class ScrcpySession: @unchecked Sendable {
         }
     }
 
-    private static func runAudioLoop(fd: Int32, context: ReaderContext) {
-        // Read 4-byte audio codec header asynchronously so audio init never delays video startup.
+    private static func runAudioLoop(handle: ManagedFD, context: ReaderContext) {
+        defer { handle.releaseOwner() }
+        let fd = handle.rawDescriptorForSetup
+        guard fd >= 0 else { return }
+
+        // Read 4-byte audio codec header while handshake `SO_RCVTIMEO` is still active (`R18-P2-03`).
         guard let codecBytes = try? readExact(fd: fd, count: 4) else {
             return
         }
         let audioCodec = readBigEndianUInt32(codecBytes, offset: 0)
         guard audioCodec == ScrcpyProtocol.audioCodecRAW else {
-            // 0 = cleanly disabled by device; 1 = audio capture error; either way keep video streaming.
+            // 0 = cleanly disabled by device; 1 = audio capture error; keep video streaming.
             return
         }
+        // Clear receive timeout only after audio codec handshake succeeds (`R18-P2-03`).
+        setReceiveTimeout(fd: fd, seconds: 0)
         try? context.audioPlayer.start()
 
         var headerBuf = Data(count: ScrcpyProtocol.packetHeaderBytes)
@@ -606,7 +742,11 @@ public final class ScrcpySession: @unchecked Sendable {
         }
     }
 
-    private static func runControlReaderLoop(fd: Int32, context: ReaderContext) {
+    private static func runControlReaderLoop(handle: ManagedFD, context: ReaderContext) {
+        defer { handle.releaseOwner() }
+        let fd = handle.rawDescriptorForSetup
+        guard fd >= 0 else { return }
+
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
@@ -623,9 +763,13 @@ public final class ScrcpySession: @unchecked Sendable {
                     }
                     buffer.removeFirst(consumed)
                     if buffer.isEmpty {
-                        buffer = Data() // Reset slice startIndex to 0 cleanly
+                        buffer = Data()
                     }
                     if case .clipboard(let text) = msg {
+                        // Enforce symmetric clipboard privacy filter on inbound Android clipboard (`R18-P1-05`).
+                        guard ClipboardPrivacyFilter.isAndroidOriginTextAllowed(text, allowEmpty: false) else {
+                            continue
+                        }
                         context.clipboardHandler?(text)
                     }
                 } catch {
@@ -642,13 +786,13 @@ public final class ScrcpySession: @unchecked Sendable {
 
     private enum FDSlot { case video, audio, control }
 
-    private func publishPendingFD(_ fd: Int32, slot: FDSlot, generation: UInt64) throws {
+    private func publishPendingHandle(_ handle: ManagedFD, slot: FDSlot, generation: UInt64) throws {
         let accepted: Bool = state.withLock { s in
             guard s.generation == generation, !s.stopping else { return false }
             switch slot {
-            case .video: s.videoFD = fd
-            case .audio: s.audioFD = fd
-            case .control: s.controlFD = fd
+            case .video: s.videoHandle = handle
+            case .audio: s.audioHandle = handle
+            case .control: s.controlHandle = handle
             }
             return true
         }
@@ -667,22 +811,92 @@ public final class ScrcpySession: @unchecked Sendable {
         }
     }
 
-    private func ensureServerJarOnDevice(localURL: URL) async throws {
-        let localHash = try AssetVerificationHelpers.sha256Hex(of: localURL)
-        let remotePath = ScrcpyProtocol.remoteServerPath
-        let checkRes = try? await adb.runADB(
-            ["-s", serial, "shell", "sha256sum \(remotePath) 2>/dev/null || true"],
-            timeout: 10
-        )
-        let remoteHash = checkRes?.stdout
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: " ")
-            .first
-            .map { String($0).lowercased() }
-        if remoteHash == localHash {
-            return
+    /// Reads the local `scrcpy-server` JAR via `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` into an isolated `0600` temp snapshot,
+    /// verifies its SHA-256 on the exact copied bytes (eliminating TOCTOU), and pushes to a per-session remote path
+    /// `/data/local/tmp/nexus-scrcpy-server-<scid>.jar` so concurrent sessions with `cleanup=true` never race (`R18-P2-02`).
+    private func ensureServerJarOnDevice(
+        localURL: URL,
+        scid: String,
+        allowUnverifiedAsset: Bool
+    ) async throws -> String {
+        let srcFD = Darwin.open(localURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else {
+            throw NexusDroidError.commandFailed(
+                command: "open scrcpy-server (O_NOFOLLOW)",
+                exitCode: errno,
+                stderr: String(cString: strerror(errno))
+            )
         }
-        let pushRes = try await adb.runADB(["-s", serial, "push", localURL.path, remotePath], timeout: 30)
+        defer { Darwin.close(srcFD) }
+
+        var st = stat()
+        guard Darwin.fstat(srcFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw NexusDroidError.verificationFailed("scrcpy-server asset must be a regular non-symlink file")
+        }
+
+        let snapshotURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nexus-scrcpy-snapshot-\(scid)-\(UUID().uuidString).jar")
+        let dstFD = Darwin.open(snapshotURL.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        guard dstFD >= 0 else {
+            throw NexusDroidError.commandFailed(
+                command: "create scrcpy snapshot",
+                exitCode: errno,
+                stderr: String(cString: strerror(errno))
+            )
+        }
+        defer { try? FileManager.default.removeItem(at: snapshotURL) }
+
+        var hasher = SHA256()
+        var totalBytes: Int64 = 0
+        var ioBuf = [UInt8](repeating: 0, count: 64 * 1024)
+        var copyOK = true
+        while true {
+            let n = Darwin.read(srcFD, &ioBuf, ioBuf.count)
+            if n == 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                copyOK = false
+                break
+            }
+            totalBytes += Int64(n)
+            if totalBytes > 16 * 1024 * 1024 {
+                copyOK = false
+                break
+            }
+            hasher.update(data: ioBuf[0..<n])
+            var written = 0
+            while written < n {
+                let w = ioBuf.withUnsafeBytes { raw in
+                    Darwin.write(dstFD, raw.baseAddress!.advanced(by: written), n - written)
+                }
+                if w > 0 {
+                    written += w
+                } else if w < 0 && errno == EINTR {
+                    continue
+                } else {
+                    copyOK = false
+                    break
+                }
+            }
+            if !copyOK { break }
+        }
+        Darwin.close(dstFD)
+        guard copyOK, totalBytes > 0 else {
+            throw NexusDroidError.verificationFailed("Failed to snapshot scrcpy-server JAR safely")
+        }
+
+        let actualSHA256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        if !allowUnverifiedAsset {
+            let expectedSHA256 = BuiltInAssetCatalog.spec(for: .scrcpyServer).expectedSHA256.lowercased()
+            guard actualSHA256 == expectedSHA256 else {
+                throw NexusDroidError.verificationFailed(
+                    "scrcpy-server snapshot SHA-256 mismatch (expected \(expectedSHA256), got \(actualSHA256))"
+                )
+            }
+        }
+
+        let remotePath = "/data/local/tmp/nexus-scrcpy-server-\(scid).jar"
+        let pushRes = try await adb.runADB(["-s", serial, "push", snapshotURL.path, remotePath], timeout: 30)
         guard pushRes.succeeded else {
             throw NexusDroidError.commandFailed(
                 command: "adb push scrcpy-server",
@@ -690,11 +904,12 @@ public final class ScrcpySession: @unchecked Sendable {
                 stderr: SecretRedactor.redact(pushRes.stderr)
             )
         }
+        return remotePath
     }
 
-    private func spawnServerProcess(scid: String) throws -> pid_t {
+    private func spawnServerProcess(scid: String, remoteJarPath: String) throws -> pid_t {
         let serverCmd = [
-            "CLASSPATH=\(ScrcpyProtocol.remoteServerPath)",
+            "CLASSPATH=\(remoteJarPath)",
             "app_process", "/", "com.genymobile.scrcpy.Server", ScrcpyProtocol.serverVersion,
             "scid=\(scid)",
             "tunnel_forward=true",
@@ -726,7 +941,8 @@ public final class ScrcpySession: @unchecked Sendable {
         var attrs: posix_spawnattr_t?
         posix_spawnattr_init(&attrs)
         defer { posix_spawnattr_destroy(&attrs) }
-        posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_SETPGROUP))
+        // Isolate process group AND close unrelated host FDs in child (`R18-P2-01`).
+        posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
         posix_spawnattr_setpgroup(&attrs, 0)
 
         var fileActions: posix_spawn_file_actions_t?
@@ -738,7 +954,7 @@ public final class ScrcpySession: @unchecked Sendable {
 
         var pid: pid_t = 0
         let rc = posix_spawn(&pid, paths.adbURL.path, &fileActions, &attrs, &cArgs, &cEnv)
-        guard rc == 0, pid > 0 else {
+        guard rc == 0, pid > 1 else {
             throw NexusDroidError.commandFailed(
                 command: "posix_spawn scrcpy-server",
                 exitCode: rc,
@@ -749,10 +965,11 @@ public final class ScrcpySession: @unchecked Sendable {
     }
 
     private func reapServerProcess(_ pid: pid_t) {
+        // Guard against pid <= 1 so kill(-pid, ...) can never broadcast to init/own pgrp (`R18-P2-01`).
+        guard pid > 1 else { return }
         _ = Darwin.kill(-pid, SIGTERM)
         reapQueue.async {
             var status: Int32 = 0
-            // Wait up to 400ms for graceful exit before escalating to SIGKILL
             for _ in 0..<8 {
                 let r = Darwin.waitpid(pid, &status, WNOHANG)
                 if r == pid || (r < 0 && errno == ECHILD) {
@@ -761,7 +978,6 @@ public final class ScrcpySession: @unchecked Sendable {
                 usleep(50_000)
             }
             _ = Darwin.kill(-pid, SIGKILL)
-            // Definitive blocking reap loop handling EINTR so zero zombie child survives
             while true {
                 let r = Darwin.waitpid(pid, &status, 0)
                 if r == pid || (r < 0 && errno != EINTR) {
@@ -829,6 +1045,9 @@ public final class ScrcpySession: @unchecked Sendable {
         guard fd >= 0 else {
             throw NexusDroidError.commandFailed(command: "socket", exitCode: errno, stderr: String(cString: strerror(errno)))
         }
+
+        // Prevent child processes from inheriting mirroring sockets (`R18-P2-01`).
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
 
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -937,10 +1156,12 @@ public enum GRPCScreenshotFallback {
     }
 
     /// Extracts field 5 (`bytes image`) from an `Image` protobuf wrapped in a 5-byte gRPC response frame.
+    /// Overflow-safe against malformed varint lengths and out-of-bounds fixed fields (`R18-P1-04`).
     public static func decodeScreenshotPNG(fromGRPCFrame frame: Data) -> Data? {
         guard frame.count >= 5, frame[frame.startIndex] == 0x00 else { return nil }
-        let msgLen = Int(readBigEndianUInt32(frame, offset: 1))
-        guard frame.count >= 5 + msgLen else { return nil }
+        let msgLenU32 = readBigEndianUInt32(frame, offset: 1)
+        guard UInt64(msgLenU32) <= UInt64(frame.count - 5) else { return nil }
+        let msgLen = Int(msgLenU32)
         let payload = frame.subdata(in: (frame.startIndex + 5)..<(frame.startIndex + 5 + msgLen))
 
         var idx = 0
@@ -954,16 +1175,18 @@ public enum GRPCScreenshotFallback {
                 guard let (_, nextIdx) = EmulatorGRPCClipCodec.decodeVarint(payload, from: idx) else { return nil }
                 idx = nextIdx
             case 1: // 64-bit
+                guard idx <= payload.count, payload.count - idx >= 8 else { return nil }
                 idx += 8
             case 2: // length-delimited
                 guard let (fieldLen, start) = EmulatorGRPCClipCodec.decodeVarint(payload, from: idx) else { return nil }
+                guard start <= payload.count, fieldLen <= UInt64(payload.count - start) else { return nil }
                 let end = start + Int(fieldLen)
-                guard end <= payload.count else { return nil }
                 if fieldNumber == 5 {
                     return payload.subdata(in: start..<end)
                 }
                 idx = end
             case 5: // 32-bit
+                guard idx <= payload.count, payload.count - idx >= 4 else { return nil }
                 idx += 4
             default:
                 return nil
@@ -973,25 +1196,61 @@ public enum GRPCScreenshotFallback {
     }
 
     /// Fetches a single PNG screenshot frame via the emulator's local authenticated gRPC endpoint.
+    /// Passes Bearer auth via an atomic `0600` temp header file (never exposing tokens in `curl` `argv` — `R18-P1-04`).
     public static func fetchPNG(
         serial: String,
+        expectedAVDName: String? = nil,
         runner: any ProcessRunning = SystemProcessRunner.shared,
         timeout: TimeInterval = 5
     ) async -> Data? {
-        guard let endpoint = EmulatorGRPCClipCodec.discoverGRPCEndpoint(forSerial: serial) else {
+        guard let endpoint = EmulatorGRPCClipCodec.discoverGRPCEndpoint(
+            forSerial: serial,
+            expectedAVDName: expectedAVDName
+        ) else {
             return nil
         }
         let reqFrame = encodeGetScreenshotRequestFrame()
+        let maxTimeSecs = max(1, Int(timeout.rounded(.up)))
         var args = [
-            "--http2-prior-knowledge", "-sS", "-X", "POST",
+            "--http2-prior-knowledge", "-sS",
+            "--connect-timeout", "2",
+            "--max-time", "\(maxTimeSecs)",
+            "-X", "POST",
             "http://127.0.0.1:\(endpoint.port)/android.emulation.control.EmulatorController/getScreenshot",
             "-H", "content-type: application/grpc",
             "-H", "te: trailers",
             "--data-binary", "@-"
         ]
-        if let token = endpoint.token, !token.isEmpty {
-            args += ["-H", "authorization: Bearer \(token)"]
+
+        var headerFileURL: URL?
+        defer {
+            if let headerFileURL {
+                try? FileManager.default.removeItem(at: headerFileURL)
+            }
         }
+        if let token = endpoint.token, !token.isEmpty {
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("nexus-grpc-hdr-\(UUID().uuidString).txt")
+            let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return nil }
+            headerFileURL = tempURL
+            let headerData = Data("authorization: Bearer \(token)\n".utf8)
+            let wroteOK = headerData.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return true }
+                var written = 0
+                while written < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if n > 0 { written += n }
+                    else if n < 0 && errno == EINTR { continue }
+                    else { return false }
+                }
+                return true
+            }
+            Darwin.close(fd)
+            guard wroteOK else { return nil }
+            args += ["-H", "@\(tempURL.path)"]
+        }
+
         guard let res = try? await runner.run(
             executable: "/usr/bin/curl",
             arguments: args,

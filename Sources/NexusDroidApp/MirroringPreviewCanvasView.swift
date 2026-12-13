@@ -12,10 +12,25 @@ final class MirroringVideoNSView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
         layer = displayLayer
+        wantsLayer = true
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = NSColor.black.cgColor
+        syncBackingScale()
+    }
+
+    private func syncBackingScale() {
+        displayLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncBackingScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScale()
     }
 
     @available(*, unavailable)
@@ -55,6 +70,7 @@ final class MirroringVideoNSView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 else { return }
         guard let pt = mapEventPoint(event) else { return }
         let dx = Float(event.scrollingDeltaX) * (event.hasPreciseScrollingDeltas ? 0.05 : 1.0)
         let dy = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.05 : 1.0)
@@ -82,6 +98,7 @@ struct MirroringPreviewCanvasView: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: MirroringVideoNSView, coordinator: ()) {
         nsView.session?.videoDecoder.attachDisplayLayer(nil)
+        nsView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         nsView.session = nil
     }
 }

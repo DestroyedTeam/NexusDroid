@@ -836,8 +836,13 @@ public actor AssetBootstrapEngine {
             }
         }
 
-        // Check read-only legacy staging fallback
+        // Check read-only legacy staging fallback (strictly rejecting symlinks at staging dir, fallback path, or rootAVD.sh)
         if let fallbackURL = resolveStagingFallbackURL(for: id, stagingAssetsDir: paths.stagingAssetsDir) {
+            try assertPathNotSymlink(paths.stagingAssetsDir)
+            try assertPathNotSymlink(fallbackURL)
+            if id == .rootAVD {
+                try assertPathNotSymlink(fallbackURL.appendingPathComponent("rootAVD.sh"))
+            }
             if allowUnverified {
                 if spec.isTarGzArchive {
                     try AssetVerificationHelpers.verifyExtractedTreeContainment(in: fallbackURL)
@@ -1166,7 +1171,9 @@ public actor AssetBootstrapEngine {
             }
         }
 
-        if let fallbackURL = Self.resolveStagingFallbackURL(for: spec.id, stagingAssetsDir: paths.stagingAssetsDir) {
+        if let fallbackURL = Self.resolveStagingFallbackURL(for: spec.id, stagingAssetsDir: paths.stagingAssetsDir),
+           (try? Self.assertPathNotSymlink(paths.stagingAssetsDir)) != nil,
+           (try? Self.assertPathNotSymlink(fallbackURL)) != nil {
             let fallbackSHA: String?
             let fallbackValid: Bool
             if spec.isTarGzArchive {
@@ -1210,27 +1217,24 @@ public actor AssetBootstrapEngine {
         )
     }
 
-    /// Strictly read-only fallback probe into `stagingAssetsDir` (never mutates staging).
+    /// Strictly read-only fallback probe into `stagingAssetsDir` (never mutates staging and rejects any symlink via `lstat`).
     private static func resolveStagingFallbackURL(for id: ManagedAssetID, stagingAssetsDir: URL) -> URL? {
-        let fm = FileManager.default
+        guard isNonSymlinkDirectory(stagingAssetsDir) else { return nil }
         switch id {
         case .magisk:
             let url = stagingAssetsDir.appendingPathComponent("magisk.apk")
-            var isDir: ObjCBool = false
-            return (fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue) ? url : nil
+            return isRegularNonSymlinkFile(url) ? url : nil
         case .rootAVD:
             let dir = stagingAssetsDir.appendingPathComponent("rootAVD", isDirectory: true)
             let script = dir.appendingPathComponent("rootAVD.sh")
-            return fm.fileExists(atPath: script.path) ? dir : nil
+            return (isNonSymlinkDirectory(dir) && isRegularNonSymlinkFile(script)) ? dir : nil
         case .cmfa:
             let url = stagingAssetsDir.appendingPathComponent("cmfa.apk")
-            var isDir: ObjCBool = false
-            return (fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue) ? url : nil
+            return isRegularNonSymlinkFile(url) ? url : nil
         case .adbkeyboard:
             for candidateName in ["ADBKeyboard.apk", "adbkeyboard.apk"] {
                 let url = stagingAssetsDir.appendingPathComponent(candidateName)
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+                if isRegularNonSymlinkFile(url) {
                     return url
                 }
             }
@@ -1238,8 +1242,7 @@ public actor AssetBootstrapEngine {
         case .scrcpyServer:
             for candidateName in ["scrcpy-server-5.1.jar", "scrcpy-server-v5.1", "scrcpy-server"] {
                 let url = stagingAssetsDir.appendingPathComponent(candidateName)
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+                if isRegularNonSymlinkFile(url) {
                     return url
                 }
             }
@@ -1247,9 +1250,29 @@ public actor AssetBootstrapEngine {
         }
     }
 
+    private static func normalizedLstatPath(_ url: URL) -> String {
+        var p = url.path
+        while p.count > 1 && p.hasSuffix("/") {
+            p.removeLast()
+        }
+        return p
+    }
+
+    private static func isRegularNonSymlinkFile(_ url: URL) -> Bool {
+        var st = stat()
+        guard lstat(normalizedLstatPath(url), &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private static func isNonSymlinkDirectory(_ url: URL) -> Bool {
+        var st = stat()
+        guard lstat(normalizedLstatPath(url), &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
     private static func assertPathNotSymlink(_ url: URL) throws {
         var st = stat()
-        if lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+        if lstat(normalizedLstatPath(url), &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
             throw NexusDroidError.pathTraversal("Refusing symbolic link at '\(url.path)'.")
         }
     }

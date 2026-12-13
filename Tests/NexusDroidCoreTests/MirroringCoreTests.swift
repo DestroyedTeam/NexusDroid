@@ -516,4 +516,296 @@ final class MirroringCoreTests: XCTestCase {
         XCTAssertThrowsError(try session.connectToLoopbackServer(port: port, enableAudio: false, handshakeTimeoutSeconds: 1))
         XCTAssertLessThan(Date().timeIntervalSince(started), 4.0, "Handshake read must fail fast on timeout")
     }
+
+    // MARK: - 7. R18 Regression Tests (P0 + P1 + P2 Boundary Coverage)
+
+    func testR18P001FixedPointOverflowNaNAndNonFiniteCoordinates() {
+        // Near-1.0 normalized scroll (15.99984 / 16.0 = 0.99999 -> * 32768 = 32767.67 -> rounded 32768) must clamp to Int16.max without crashing
+        let nearOneScroll = ScrcpyControlMessage.injectScroll(
+            position: AndroidDevicePoint(x: 100, y: 200, screenWidth: 720, screenHeight: 1600),
+            horizontalScroll: 15.99984,
+            verticalScroll: Float.nan
+        ).encode()
+        XCTAssertEqual(nearOneScroll.count, 21)
+        let hFixed = Int16(bitPattern: readBigEndianUInt16(nearOneScroll, offset: 13))
+        let vFixed = Int16(bitPattern: readBigEndianUInt16(nearOneScroll, offset: 15))
+        XCTAssertEqual(hFixed, Int16.max)
+        XCTAssertEqual(vFixed, 0)
+
+        // NaN / +/-inf pressure in touch event must never trap
+        let nanTouch = ScrcpyControlMessage.injectTouch(
+            action: .down,
+            position: AndroidDevicePoint(x: 10, y: 20, screenWidth: 720, screenHeight: 1600),
+            pressure: Float.nan,
+            actionButton: 1,
+            buttons: 1
+        ).encode()
+        XCTAssertEqual(readBigEndianUInt16(nanTouch, offset: 22), 0)
+
+        let infTouch = ScrcpyControlMessage.injectTouch(
+            action: .down,
+            position: AndroidDevicePoint(x: 10, y: 20, screenWidth: 720, screenHeight: 1600),
+            pressure: Float.infinity,
+            actionButton: 1,
+            buttons: 1
+        ).encode()
+        XCTAssertEqual(readBigEndianUInt16(infTouch, offset: 22), UInt16.max)
+
+        // Non-finite viewPoint / viewSize must cleanly return nil
+        XCTAssertNil(MirroringCoordinateMapper.mapToDevice(
+            viewPoint: CGPoint(x: Double.nan, y: 100),
+            viewSize: CGSize(width: 360, height: 800),
+            isFlipped: false,
+            deviceWidth: 720,
+            deviceHeight: 1600
+        ))
+        XCTAssertNil(MirroringCoordinateMapper.mapToDevice(
+            viewPoint: CGPoint(x: 100, y: 100),
+            viewSize: CGSize(width: Double.infinity, height: 800),
+            isFlipped: false,
+            deviceWidth: 720,
+            deviceHeight: 1600
+        ))
+    }
+
+    func testR18P105UTF8ScalarTruncationLimitsAndFIFOMoveOrdering() async throws {
+        // Multi-byte UTF-8 (CJK + 4-byte emoji) must truncate strictly on scalar boundaries
+        let cjkEmoji = "你好世界🚀End"
+        let trunc5 = ScrcpyProtocol.truncateUTF8(cjkEmoji, maxBytes: 5)
+        XCTAssertEqual(trunc5.count, 3)
+        XCTAssertEqual(String(data: trunc5, encoding: .utf8), "你")
+
+        let trunc14 = ScrcpyProtocol.truncateUTF8(cjkEmoji, maxBytes: 14) // 12 bytes CJK + 2 bytes of emoji -> must stop at 12
+        XCTAssertEqual(trunc14.count, 12)
+        XCTAssertEqual(String(data: trunc14, encoding: .utf8), "你好世界")
+
+        // Verify scrcpy v5.1 exact limits: injectText=300, setClipboard=262_130, scanFile=256
+        XCTAssertEqual(ScrcpyProtocol.maxInjectTextBytes, 300)
+        XCTAssertEqual(ScrcpyProtocol.maxClipboardTextBytes, 262_130)
+        XCTAssertEqual(ScrcpyProtocol.maxScanFileBytes, 256)
+
+        let longText = String(repeating: "a", count: 400)
+        let injectEncoded = ScrcpyControlMessage.injectText(longText).encode()
+        XCTAssertEqual(Int(readBigEndianUInt32(injectEncoded, offset: 1)), 300)
+
+        let longClip = String(repeating: "b", count: 270_000)
+        let clipEncoded = ScrcpyControlMessage.setClipboard(sequence: 1, text: longClip, paste: false).encode()
+        XCTAssertEqual(Int(readBigEndianUInt32(clipEncoded, offset: 10)), 262_130)
+
+        let longPath = String(repeating: "c", count: 300)
+        let scanEncoded = ScrcpyControlMessage.scanFile(path: longPath).encode()
+        XCTAssertEqual(Int(readBigEndianUInt32(scanEncoded, offset: 1)), 256)
+
+        // Verify loopback control ordering preserves DOWN -> MOVE -> UP (never DOWN -> UP -> MOVE)
+        // AND outbound secret clipboard is blocked by ClipboardPrivacyFilter!
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        var reuse: Int32 = 1
+        setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        _ = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(Darwin.listen(listenFD, 4), 0)
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(listenFD, $0, &boundLen)
+            }
+        }
+        let port = Int(UInt16(bigEndian: boundAddr.sin_port))
+        let rxControl = Mutex<Data>(Data())
+        let doneSem = DispatchSemaphore(value: 0)
+        let serverFDs = Mutex<[Int32]>([])
+        defer {
+            Darwin.close(listenFD)
+            for fd in serverFDs.withLock({ $0 }) { Darwin.close(fd) }
+        }
+
+        DispatchQueue(label: "test.r18.fifo.server").async {
+            let vfd = Darwin.accept(listenFD, nil, nil)
+            guard vfd >= 0 else { return }
+            serverFDs.withLock { $0.append(vfd) }
+            _ = Data([0x00]).withUnsafeBytes { Darwin.write(vfd, $0.baseAddress!, 1) }
+            let cfd = Darwin.accept(listenFD, nil, nil)
+            guard cfd >= 0 else { return }
+            serverFDs.withLock { $0.append(cfd) }
+
+            var hdr = Data("Pixel_FIFO".utf8)
+            hdr.append(Data(repeating: 0, count: 64 - hdr.count))
+            appendBigEndian(ScrcpyProtocol.videoCodecH264, to: &hdr)
+            _ = hdr.withUnsafeBytes { Darwin.write(vfd, $0.baseAddress!, hdr.count) }
+
+            // Read 3 touch packets (32 bytes each = 96 bytes)
+            var acc = Data()
+            var buf = [UInt8](repeating: 0, count: 256)
+            while acc.count < 96 {
+                let n = Darwin.read(cfd, &buf, buf.count)
+                if n <= 0 { break }
+                acc.append(contentsOf: buf[0..<n])
+            }
+            rxControl.withLock { $0 = acc }
+            doneSem.signal()
+        }
+
+        let session = ScrcpySession(avdName: "AVD_FIFO", serial: "emulator-5568")
+        try session.connectToLoopbackServer(port: port, enableAudio: false)
+
+        // Outbound secret clipboard must be blocked by ClipboardPrivacyFilter
+        XCTAssertFalse(session.sendControl(.setClipboard(sequence: 1, text: "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz", paste: true)))
+
+        let pt = AndroidDevicePoint(x: 100, y: 200, screenWidth: 720, screenHeight: 1600)
+        XCTAssertTrue(session.sendControl(.injectTouch(action: .down, position: pt, pressure: 1, actionButton: 1, buttons: 1)))
+        XCTAssertTrue(session.sendControl(.injectTouch(action: .move, position: pt, pressure: 1, actionButton: 0, buttons: 1)))
+        XCTAssertTrue(session.sendControl(.injectTouch(action: .up, position: pt, pressure: 0, actionButton: 1, buttons: 0)))
+
+        let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global().async { cont.resume(returning: doneSem.wait(timeout: .now() + 5) == .success) }
+        }
+        XCTAssertTrue(ok)
+        let bytes = rxControl.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(bytes.count, 96)
+        // Byte 1 of each 32-byte touch packet is AndroidMotionAction (0=DOWN, 2=MOVE, 1=UP)
+        XCTAssertEqual(bytes[1], 0)
+        XCTAssertEqual(bytes[33], 2)
+        XCTAssertEqual(bytes[65], 1)
+
+        await session.stop()
+    }
+
+    func testR18P106AudioUnalignedSliceAndInvalidFormatGuards() throws {
+        let stereoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)!
+        // Build an odd-offset Data slice (prefix 1 dummy byte then dropFirst(1)) -> must NOT trap on unaligned load!
+        var padded = Data([0xFF])
+        var sL: Int16 = Int16(8192).littleEndian
+        var sR: Int16 = Int16(-8192).littleEndian
+        withUnsafeBytes(of: &sL) { padded.append(contentsOf: $0) }
+        withUnsafeBytes(of: &sR) { padded.append(contentsOf: $0) }
+        let oddSlice = padded.dropFirst(1)
+        let buf = try XCTUnwrap(ScrcpyAudioPlayer.convertInt16StereoToFloatBuffer(oddSlice, frameCount: 1, format: stereoFmt))
+        XCTAssertEqual(buf.floatChannelData![0][0], 0.25, accuracy: 0.001)
+        XCTAssertEqual(buf.floatChannelData![1][0], -0.25, accuracy: 0.001)
+
+        // Mono and interleaved formats must safely return nil instead of OOB UB
+        let monoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+        XCTAssertNil(ScrcpyAudioPlayer.convertInt16StereoToFloatBuffer(oddSlice, frameCount: 1, format: monoFmt))
+        let interleavedFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: true)!
+        XCTAssertNil(ScrcpyAudioPlayer.convertInt16StereoToFloatBuffer(oddSlice, frameCount: 1, format: interleavedFmt))
+        XCTAssertNil(ScrcpyAudioPlayer.convertInt16StereoToFloatBuffer(Data([0x00, 0x01]), frameCount: 1, format: stereoFmt))
+    }
+
+    func testR18P107P108DecoderSafetyCapsKeyFrameGateAndLeadingZeroNAL() throws {
+        // R18-P1-07: empty parameter sets & oversized lists rejected cleanly
+        XCTAssertThrowsError(try ScrcpyVideoDecoder.makeH264FormatDescription(spsList: [Data()], ppsList: [Data([0x68])]))
+        XCTAssertThrowsError(try ScrcpyVideoDecoder.makeH264FormatDescription(
+            spsList: Array(repeating: Data([0x67, 0x42]), count: 32),
+            ppsList: [Data([0x68, 0xCE])]
+        ))
+
+        // R18-P2-05: 5-byte start code 00 00 00 00 01 must not leave trailing 0x00 on previous NAL
+        let annexB = Data([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE])
+        let nals = H264AnnexBConverter.splitNALUnits(annexB)
+        XCTAssertEqual(nals.count, 2)
+        XCTAssertEqual(nals[0], Data([0x67, 0x42]))
+        XCTAssertEqual(nals[1], Data([0x68, 0xCE]))
+
+        // R18-P1-08: non-IDR P-frame skipped while needsKeyFrame == true and fires onKeyFrameNeeded
+        let keyframeRequests = Mutex<Int>(0)
+        let decoder = ScrcpyVideoDecoder(onKeyFrameNeeded: {
+            keyframeRequests.withLock { $0 += 1 }
+        })
+        let validSPS = Data([0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x00, 0xB4, 0x35, 0xF9, 0x70, 0x11, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x3C, 0x8F, 0x16, 0x2E, 0x48])
+        let validPPS = Data([0x68, 0xCE, 0x3C, 0x80])
+        var cfg = Data([0x00, 0x00, 0x00, 0x01])
+        cfg.append(validSPS)
+        cfg.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        cfg.append(validPPS)
+        _ = try decoder.decodeAnnexBPacket(cfg, ptsUs: 0, isConfig: true, isKeyFrame: false)
+
+        // Send a non-IDR slice (NAL type 1) -> must be skipped while needsKeyFrame is true
+        let nonIDR = Data([0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x01, 0x02])
+        let skipped = try decoder.decodeAnnexBPacket(nonIDR, ptsUs: 1000, isConfig: false, isKeyFrame: false)
+        XCTAssertNil(skipped)
+        XCTAssertEqual(keyframeRequests.withLock { $0 }, 1)
+
+        // Send an IDR slice (NAL type 5) -> clears needsKeyFrame and decodes cleanly
+        let idr = Data([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x10])
+        let decodedIDR = try decoder.decodeAnnexBPacket(idr, ptsUs: 2000, isConfig: false, isKeyFrame: true)
+        XCTAssertNotNil(decodedIDR)
+    }
+
+    func testR18P103P104P202GRPCVarintOverflowProtectedGatesAndStagingSymlink() async throws {
+        // R18-P1-04: Huge varint length (2^63) in gRPC protobuf must return nil without arithmetic overflow crash
+        var badProto = Data([0x2A]) // field 5, wireType 2
+        badProto.append(contentsOf: [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F])
+        let badFrame = EmulatorGRPCClipCodec.wrapGRPCFrame(badProto)
+        XCTAssertNil(GRPCScreenshotFallback.decodeScreenshotPNG(fromGRPCFrame: badFrame))
+
+        // Truncated wireType 1 (64-bit) & wireType 5 (32-bit) must return nil
+        XCTAssertNil(GRPCScreenshotFallback.decodeScreenshotPNG(fromGRPCFrame: EmulatorGRPCClipCodec.wrapGRPCFrame(Data([0x09, 0x01, 0x02]))))
+        XCTAssertNil(GRPCScreenshotFallback.decodeScreenshotPNG(fromGRPCFrame: EmulatorGRPCClipCodec.wrapGRPCFrame(Data([0x0D, 0x01]))))
+
+        // R18-P1-03: Isolated sandbox verifies BOTH service.fetchGRPCScreenshotPNG AND direct ScrcpySession.start() block protected AVDs
+        let sandboxRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nexus-droid-r18-guards-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandboxRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandboxRoot) }
+        let paths = SDKLocator.detect(environment: [
+            "HOME": sandboxRoot.path,
+            "ANDROID_HOME": sandboxRoot.appendingPathComponent("sdk").path,
+            "ANDROID_AVD_HOME": sandboxRoot.appendingPathComponent("avd").path,
+            "NEXUS_DROID_APP_SUPPORT": sandboxRoot.appendingPathComponent("app-support").path
+        ])
+        let service = NexusDroidService(paths: paths)
+        do {
+            _ = try await service.fetchGRPCScreenshotPNG(avdName: "Pixel_9_API_36_Daily")
+            XCTFail("Expected protectedAVD error for fetchGRPCScreenshotPNG")
+        } catch let error as NexusDroidError {
+            guard case .protectedAVD = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+
+        let directSession = ScrcpySession(avdName: "Pixel_9_API_36_Daily", serial: "emulator-5554", paths: paths)
+        do {
+            try await directSession.start()
+            XCTFail("Expected protectedAVD error for direct ScrcpySession.start()")
+        } catch let error as NexusDroidError {
+            guard case .protectedAVD = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+
+        // R18-P2-02: Symlink inside stagingAssetsDir must NOT be trusted as stagingFallback
+        try FileManager.default.createDirectory(at: paths.stagingAssetsDir, withIntermediateDirectories: true)
+        let targetFile = sandboxRoot.appendingPathComponent("decoy.jar")
+        try Data("decoy".utf8).write(to: targetFile)
+        let symlinkURL = paths.stagingAssetsDir.appendingPathComponent("scrcpy-server-5.1.jar")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetFile)
+        let assetEngine = AssetBootstrapEngine(paths: paths)
+        let statuses = await assetEngine.listStatuses()
+        let scrcpyStatus = try XCTUnwrap(statuses.first(where: { $0.id == .scrcpyServer }))
+        XCTAssertFalse(scrcpyStatus.installed)
+        XCTAssertEqual(scrcpyStatus.source, "missing")
+
+        // R18-P2-04: classicQtWindow must NEVER emit -no-window even if hardware.headless == true
+        var hw = HardwareSpec()
+        hw.headless = true
+        let classicArgs = AVDManager.buildEmulatorLaunchArguments(
+            avdName: "AVD_Classic",
+            port: 5560,
+            grpcPort: 8557,
+            hardware: hw,
+            displayMode: .classicQtWindow,
+            coldBoot: false,
+            httpProxy: nil,
+            timezone: nil,
+            ramdiskPath: nil
+        )
+        XCTAssertFalse(classicArgs.contains("-no-window"))
+        XCTAssertFalse(classicArgs.contains("-qt-hide-window"))
+    }
 }

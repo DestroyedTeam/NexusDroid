@@ -34,6 +34,9 @@ public struct MirroringVideoStats: Equatable, Sendable {
 public final class ScrcpyVideoDecoder: @unchecked Sendable {
     public typealias SampleBufferCallback = @Sendable (CMSampleBuffer) -> Void
     public typealias DimensionsCallback = @Sendable (Int, Int) -> Void
+    public typealias KeyFrameRequestCallback = @Sendable () -> Void
+
+    private static let keyFrameRequestCooldownSeconds: TimeInterval = 1.0
 
     private struct UncheckedBox<Value>: @unchecked Sendable {
         let value: Value
@@ -50,8 +53,12 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
         var configUpdates: UInt64 = 0
         var droppedBeforeConfig: UInt64 = 0
         var lastPTSUs: UInt64 = 0
+        var needsKeyFrame: Bool = true
+        var lastKeyFrameRequestTime: TimeInterval = 0
+        var dropEpoch: UInt64 = 0
         var sampleCallback: SampleBufferCallback?
         var dimensionsCallback: DimensionsCallback?
+        var keyFrameRequestCallback: KeyFrameRequestCallback?
     }
 
     private let state = Mutex(State())
@@ -59,20 +66,39 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
     public init(
         displayLayer: AVSampleBufferDisplayLayer? = nil,
         onSampleBuffer: SampleBufferCallback? = nil,
-        onDimensionsChanged: DimensionsCallback? = nil
+        onDimensionsChanged: DimensionsCallback? = nil,
+        onKeyFrameNeeded: KeyFrameRequestCallback? = nil
     ) {
         state.withLock { s in
             s.displayLayer = displayLayer
             s.sampleCallback = onSampleBuffer
             s.dimensionsCallback = onDimensionsChanged
+            s.keyFrameRequestCallback = onKeyFrameNeeded
+            s.needsKeyFrame = true
+        }
+    }
+
+    private static func runOnMainActor(_ work: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                work()
+            }
+        } else {
+            DispatchQueue.main.async {
+                work()
+            }
         }
     }
 
     public func attachDisplayLayer(_ layer: AVSampleBufferDisplayLayer?) {
-        state.withLock { $0.displayLayer = layer }
+        state.withLock { s in
+            s.displayLayer = layer
+            s.needsKeyFrame = true
+            s.dropEpoch &+= 1
+        }
         if let layer {
             let box = UncheckedBox(value: layer)
-            DispatchQueue.main.async {
+            Self.runOnMainActor {
                 box.value.sampleBufferRenderer.flush()
             }
         }
@@ -80,11 +106,13 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
 
     public func setCallbacks(
         onSampleBuffer: SampleBufferCallback? = nil,
-        onDimensionsChanged: DimensionsCallback? = nil
+        onDimensionsChanged: DimensionsCallback? = nil,
+        onKeyFrameNeeded: KeyFrameRequestCallback? = nil
     ) {
         state.withLock { s in
             if let onSampleBuffer { s.sampleCallback = onSampleBuffer }
             if let onDimensionsChanged { s.dimensionsCallback = onDimensionsChanged }
+            if let onKeyFrameNeeded { s.keyFrameRequestCallback = onKeyFrameNeeded }
         }
     }
 
@@ -119,17 +147,37 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
             s.formatDescription = nil
             s.cachedSPS.removeAll()
             s.cachedPPS.removeAll()
+            s.needsKeyFrame = true
+            s.lastKeyFrameRequestTime = 0
+            s.dropEpoch &+= 1
             return s.displayLayer.map(UncheckedBox.init(value:))
         }
         if let layerBox {
-            DispatchQueue.main.async {
+            Self.runOnMainActor {
                 layerBox.value.sampleBufferRenderer.flush()
             }
         }
     }
 
+    private func markNeedsKeyFrameAndRequestIfAllowed(bumpDropEpoch: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let callback: KeyFrameRequestCallback? = state.withLock { s in
+            s.needsKeyFrame = true
+            if bumpDropEpoch {
+                s.dropEpoch &+= 1
+            }
+            guard let cb = s.keyFrameRequestCallback else { return nil }
+            if s.lastKeyFrameRequestTime == 0 || (now - s.lastKeyFrameRequestTime) >= Self.keyFrameRequestCooldownSeconds {
+                s.lastKeyFrameRequestTime = now
+                return cb
+            }
+            return nil
+        }
+        callback?()
+    }
+
     /// Processes a single H.264 Annex-B packet received from `scrcpy-server`.
-    /// Returns the created `CMSampleBuffer` if media frame data was produced (nil for config-only packets).
+    /// Returns the created `CMSampleBuffer` if media frame data was produced (nil for config-only or gated non-keyframe packets).
     @discardableResult
     public func decodeAnnexBPacket(
         _ payload: Data,
@@ -142,8 +190,16 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
         // Update CMVideoFormatDescription whenever SPS/PPS appear (config packet or inline with IDR)
         if !parsed.sps.isEmpty || !parsed.pps.isEmpty {
             let (spsList, ppsList): ([Data], [Data]) = state.withLock { s in
-                if !parsed.sps.isEmpty { s.cachedSPS = parsed.sps }
-                if !parsed.pps.isEmpty { s.cachedPPS = parsed.pps }
+                if !parsed.sps.isEmpty {
+                    s.cachedSPS = parsed.sps
+                    if parsed.pps.isEmpty {
+                        s.cachedPPS.removeAll()
+                        s.formatDescription = nil
+                    }
+                }
+                if !parsed.pps.isEmpty {
+                    s.cachedPPS = parsed.pps
+                }
                 return (s.cachedSPS, s.cachedPPS)
             }
             if !spsList.isEmpty && !ppsList.isEmpty {
@@ -171,33 +227,76 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
             return nil
         }
 
-        guard let formatDesc = state.withLock({ $0.formatDescription }) else {
-            state.withLock { $0.droppedBeforeConfig += 1 }
+        let effectiveIsKeyFrame = isKeyFrame || parsed.containsIDR
+
+        enum FrameGateDecision {
+            case missingConfig
+            case skipWaitingForKeyFrame(KeyFrameRequestCallback?)
+            case decode(CMVideoFormatDescription, UInt64)
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let decision: FrameGateDecision = state.withLock { s in
+            guard let formatDesc = s.formatDescription else {
+                s.droppedBeforeConfig += 1
+                return .missingConfig
+            }
+            if s.needsKeyFrame && !effectiveIsKeyFrame {
+                var cbToFire: KeyFrameRequestCallback?
+                if let cb = s.keyFrameRequestCallback,
+                   (s.lastKeyFrameRequestTime == 0 || (now - s.lastKeyFrameRequestTime) >= Self.keyFrameRequestCooldownSeconds) {
+                    s.lastKeyFrameRequestTime = now
+                    cbToFire = cb
+                }
+                return .skipWaitingForKeyFrame(cbToFire)
+            }
+            return .decode(formatDesc, s.dropEpoch)
+        }
+
+        let formatDesc: CMVideoFormatDescription
+        let decodeEpoch: UInt64
+        switch decision {
+        case .missingConfig:
             return nil
+        case .skipWaitingForKeyFrame(let cb):
+            cb?()
+            return nil
+        case .decode(let desc, let epoch):
+            formatDesc = desc
+            decodeEpoch = epoch
         }
 
         let sampleBuffer = try Self.makeSampleBuffer(
             avccData: parsed.avccFrameData,
             formatDescription: formatDesc,
             ptsUs: ptsUs,
-            isKeyFrame: isKeyFrame || parsed.containsIDR
+            isKeyFrame: effectiveIsKeyFrame
         )
 
-        let (callback, layerBox): (SampleBufferCallback?, UncheckedBox<AVSampleBufferDisplayLayer>?) = state.withLock { s in
+        let (callback, layerBox, enqueueEpoch): (SampleBufferCallback?, UncheckedBox<AVSampleBufferDisplayLayer>?, UInt64) = state.withLock { s in
+            if effectiveIsKeyFrame && s.dropEpoch == decodeEpoch {
+                s.needsKeyFrame = false
+            }
             s.decodedFrames += 1
-            s.lastPTSUs = ptsUs
-            return (s.sampleCallback, s.displayLayer.map(UncheckedBox.init(value:)))
+            s.lastPTSUs = ptsUs & ScrcpyProtocol.packetPTSMask
+            return (s.sampleCallback, s.displayLayer.map(UncheckedBox.init(value:)), s.dropEpoch)
         }
 
         if let layerBox {
             let sampleBox = UncheckedBox(value: sampleBuffer)
-            DispatchQueue.main.async {
+            Self.runOnMainActor { [weak self] in
+                guard let self else { return }
+                guard self.state.withLock({ $0.dropEpoch == enqueueEpoch }) else { return }
                 let renderer = layerBox.value.sampleBufferRenderer
                 if renderer.status == .failed {
                     renderer.flush()
+                    self.markNeedsKeyFrameAndRequestIfAllowed(bumpDropEpoch: true)
+                    return
                 }
                 if renderer.isReadyForMoreMediaData {
                     renderer.enqueue(sampleBox.value)
+                } else {
+                    self.markNeedsKeyFrameAndRequestIfAllowed(bumpDropEpoch: true)
                 }
             }
         }
@@ -208,14 +307,45 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
     // MARK: - CoreMedia Builders
 
     public static func makeH264FormatDescription(spsList: [Data], ppsList: [Data]) throws -> CMVideoFormatDescription {
+        guard !spsList.isEmpty, !ppsList.isEmpty else {
+            throw NexusDroidError.verificationFailed("Cannot build H.264 CMFormatDescription without both SPS and PPS")
+        }
+        guard spsList.count <= 31 else {
+            throw NexusDroidError.verificationFailed("H.264 SPS count (\(spsList.count)) exceeds maximum 31")
+        }
+        guard ppsList.count <= 255 else {
+            throw NexusDroidError.verificationFailed("H.264 PPS count (\(ppsList.count)) exceeds maximum 255")
+        }
+        guard !spsList.contains(where: \.isEmpty), !ppsList.contains(where: \.isEmpty) else {
+            throw NexusDroidError.verificationFailed("Cannot build H.264 CMFormatDescription with empty SPS/PPS parameter set")
+        }
+
         let paramSets = spsList + ppsList
-        guard !paramSets.isEmpty else {
-            throw NexusDroidError.verificationFailed("Cannot build H.264 CMFormatDescription without SPS/PPS")
+        let totalBytes = paramSets.reduce(0) { $0 + $1.count }
+        var flatBytes: [UInt8] = []
+        flatBytes.reserveCapacity(totalBytes)
+        var offsets: [Int] = []
+        var sizes: [Int] = []
+        offsets.reserveCapacity(paramSets.count)
+        sizes.reserveCapacity(paramSets.count)
+
+        for set in paramSets {
+            offsets.append(flatBytes.count)
+            sizes.append(set.count)
+            flatBytes.append(contentsOf: set)
         }
 
         var formatDesc: CMFormatDescription?
-        let status: OSStatus = paramSets.withUnsafeContiguousBytePointers { pointers, sizes in
-            CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        let status: OSStatus = try flatBytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else {
+                throw NexusDroidError.verificationFailed("Empty H.264 parameter set buffer")
+            }
+            var pointers: [UnsafePointer<UInt8>] = []
+            pointers.reserveCapacity(offsets.count)
+            for offset in offsets {
+                pointers.append(base.advanced(by: offset))
+            }
+            return CMVideoFormatDescriptionCreateFromH264ParameterSets(
                 allocator: kCFAllocatorDefault,
                 parameterSetCount: pointers.count,
                 parameterSetPointers: pointers,
@@ -284,7 +414,10 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
 
         var timing = CMSampleTimingInfo(
             duration: .invalid,
-            presentationTimeStamp: CMTime(value: CMTimeValue(ptsUs), timescale: 1_000_000),
+            presentationTimeStamp: CMTime(
+                value: CMTimeValue(ptsUs & ScrcpyProtocol.packetPTSMask),
+                timescale: 1_000_000
+            ),
             decodeTimeStamp: .invalid
         )
         var sampleSize = length
@@ -314,27 +447,5 @@ public final class ScrcpyVideoDecoder: @unchecked Sendable {
             dict[kCMSampleAttachmentKey_NotSync as String] = isKeyFrame ? kCFBooleanFalse : kCFBooleanTrue
         }
         return sampleBuffer
-    }
-}
-
-private extension Array where Element == Data {
-    func withUnsafeContiguousBytePointers<R>(_ body: ([UnsafePointer<UInt8>], [Int]) -> R) -> R {
-        var pointers: [UnsafePointer<UInt8>] = []
-        var sizes: [Int] = []
-        pointers.reserveCapacity(count)
-        sizes.reserveCapacity(count)
-
-        func recurse(index: Int) -> R {
-            if index == count {
-                return body(pointers, sizes)
-            }
-            return self[index].withUnsafeBytes { raw in
-                let ptr = raw.bindMemory(to: UInt8.self).baseAddress!
-                pointers.append(ptr)
-                sizes.append(raw.count)
-                return recurse(index: index + 1)
-            }
-        }
-        return recurse(index: 0)
     }
 }

@@ -560,7 +560,8 @@ public final class NexusDroidService: @unchecked Sendable {
     /// Fetches a single PNG framebuffer image via the emulator's local gRPC `getScreenshot` endpoint
     /// (used for boot animation before `adbd` is ready and as the explicit `FLAG_SECURE` fallback).
     public func fetchGRPCScreenshotPNG(avdName: String, timeout: TimeInterval = 5) async throws -> Data? {
-        try ProtectedAVDGuard.validateAVDName(avdName)
+        try assertJournalHealthy()
+        try assertMutable(avdName)
         let serial: String
         if let online = try? await runningSerial(for: avdName) {
             serial = online
@@ -569,7 +570,7 @@ public final class NexusDroidService: @unchecked Sendable {
         } else {
             throw NexusDroidError.avdNotRunning(avdName)
         }
-        return await GRPCScreenshotFallback.fetchPNG(serial: serial, timeout: timeout)
+        return await GRPCScreenshotFallback.fetchPNG(serial: serial, expectedAVDName: avdName, timeout: timeout)
     }
 
     public func stopInstance(avdName: String) async throws {

@@ -32,6 +32,7 @@ let package = Package(
             path: "Sources/NexusDroidApp",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("UniformTypeIdentifiers")

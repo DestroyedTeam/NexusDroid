@@ -19,12 +19,15 @@ public enum ScrcpyProtocol {
     public static let packetFlagKeyFrame: UInt64 = 1 << 61
     public static let packetPTSMask: UInt64 = ~(packetFlagSession | packetFlagConfig | packetFlagKeyFrame)
 
-    // Safety caps against corrupt or malicious framing
+    // Safety caps against corrupt or malicious framing (scrcpy-server-5.1.jar)
     public static let deviceNameFieldBytes = 64
     public static let packetHeaderBytes = 12
     public static let maxVideoPacketBytes = 16 * 1024 * 1024 // 16 MiB
     public static let maxAudioPacketBytes = 2 * 1024 * 1024  // 2 MiB
     public static let maxDeviceMessageBytes = 256 * 1024     // 256 KiB (DeviceMessageWriter.MESSAGE_MAX_SIZE)
+    public static let maxInjectTextBytes = 300               // ControlMessageReader.INJECT_TEXT_MAX_LENGTH
+    public static let maxClipboardTextBytes = 262_130        // 262_144 - 14 (ControlMessageReader.CLIPBOARD_TEXT_MAX_LENGTH)
+    public static let maxScanFileBytes = 256                 // ControlMessageReader scanFile path UTF-8 cap
 
     // RAW PCM audio parameters emitted by scrcpy-server `audio_codec=raw`
     public static let rawAudioSampleRate: Double = 48_000
@@ -45,6 +48,27 @@ public enum ScrcpyProtocol {
             return String(decoding: prefix[..<nulIdx], as: UTF8.self)
         }
         return String(decoding: prefix, as: UTF8.self)
+    }
+
+    /// Truncates `text` to at most `maxBytes` UTF-8 bytes strictly on `Unicode.Scalar` boundaries,
+    /// guaranteeing multi-byte CJK and Emoji scalars are never split mid-sequence.
+    public static func truncateUTF8(_ text: String, maxBytes: Int) -> Data {
+        guard maxBytes > 0, !text.isEmpty else { return Data() }
+        let fullUTF8 = text.utf8
+        if fullUTF8.count <= maxBytes {
+            return Data(fullUTF8)
+        }
+        var out = Data()
+        out.reserveCapacity(maxBytes)
+        for scalar in text.unicodeScalars {
+            let scalarUTF8 = scalar.utf8
+            let scalarLen = scalarUTF8.count
+            guard out.count + scalarLen <= maxBytes else {
+                break
+            }
+            out.append(contentsOf: scalarUTF8)
+        }
+        return out
     }
 }
 
@@ -124,45 +148,55 @@ public struct H264ParsedPacket: Equatable, Sendable {
 /// Converts H.264 Annex-B NAL streams (`0x000001` / `0x00000001`) emitted by Android MediaCodec
 /// into SPS/PPS parameter sets + 4-byte big-endian length-prefixed AVCC buffers for Apple VideoToolbox.
 public enum H264AnnexBConverter {
-    /// Splits an Annex-B byte buffer into raw NAL unit payloads (start codes stripped).
-    public static func splitNALUnits(from data: Data) -> [Data] {
-        let bytes = Array(data)
-        let count = bytes.count
-        guard count >= 4 else { return [] }
+    /// Splits an Annex-B byte buffer into raw NAL unit payloads (start codes and extra leading `0x00` bytes stripped).
+    public static func splitNALUnits(_ data: Data) -> [Data] {
+        data.withUnsafeBytes { raw -> [Data] in
+            let count = raw.count
+            guard count >= 4, let base = raw.baseAddress else { return [] }
+            let bytes = raw.bindMemory(to: UInt8.self)
 
-        var nalStarts: [(startCodeIndex: Int, payloadIndex: Int)] = []
-        var i = 0
-        while i + 2 < count {
-            if bytes[i] == 0x00 && bytes[i + 1] == 0x00 {
-                if bytes[i + 2] == 0x01 {
-                    nalStarts.append((i, i + 3))
-                    i += 3
-                    continue
-                } else if i + 3 < count && bytes[i + 2] == 0x00 && bytes[i + 3] == 0x01 {
-                    nalStarts.append((i, i + 4))
-                    i += 4
-                    continue
+            var nalStarts: [(startCodeIndex: Int, payloadIndex: Int)] = []
+            var i = 0
+            while i + 2 < count {
+                if bytes[i] == 0x00 {
+                    let zeroStart = i
+                    var j = i
+                    while j < count && bytes[j] == 0x00 {
+                        j += 1
+                    }
+                    if (j - zeroStart) >= 2 && j < count && bytes[j] == 0x01 {
+                        nalStarts.append((zeroStart, j + 1))
+                        i = j + 1
+                        continue
+                    }
+                    i = j + 1
+                } else {
+                    i += 1
                 }
             }
-            i += 1
-        }
 
-        guard !nalStarts.isEmpty else { return [] }
-        var units: [Data] = []
-        units.reserveCapacity(nalStarts.count)
-        for idx in 0..<nalStarts.count {
-            let start = nalStarts[idx].payloadIndex
-            let end = (idx + 1 < nalStarts.count) ? nalStarts[idx + 1].startCodeIndex : count
-            if end > start {
-                units.append(Data(bytes[start..<end]))
+            guard !nalStarts.isEmpty else { return [] }
+            var units: [Data] = []
+            units.reserveCapacity(nalStarts.count)
+            for idx in 0..<nalStarts.count {
+                let start = nalStarts[idx].payloadIndex
+                let end = (idx + 1 < nalStarts.count) ? nalStarts[idx + 1].startCodeIndex : count
+                if end > start {
+                    units.append(Data(bytes: base.advanced(by: start), count: end - start))
+                }
             }
+            return units
         }
-        return units
+    }
+
+    /// Labeled convenience overload forwarding to `splitNALUnits(_:)`.
+    public static func splitNALUnits(from data: Data) -> [Data] {
+        splitNALUnits(data)
     }
 
     /// Parses an Annex-B packet into SPS/PPS parameter sets and 4-byte length-prefixed AVCC data for VideoToolbox.
     public static func parsePacket(_ annexB: Data) -> H264ParsedPacket {
-        let units = splitNALUnits(from: annexB)
+        let units = splitNALUnits(annexB)
         var sps: [Data] = []
         var pps: [Data] = []
         var avcc = Data()
@@ -219,11 +253,14 @@ public struct AndroidDevicePoint: Equatable, Sendable {
 public enum MirroringCoordinateMapper {
     /// Computes the aspect-fit video rect inside `viewSize` for a video of `videoSize`.
     public static func aspectFitRect(videoSize: CGSize, in viewSize: CGSize) -> CGRect {
-        guard videoSize.width > 0, videoSize.height > 0,
+        guard videoSize.width.isFinite, videoSize.height.isFinite,
+              viewSize.width.isFinite, viewSize.height.isFinite,
+              videoSize.width > 0, videoSize.height > 0,
               viewSize.width > 0, viewSize.height > 0 else {
             return .zero
         }
         let scale = min(viewSize.width / videoSize.width, viewSize.height / videoSize.height)
+        guard scale.isFinite, scale > 0 else { return .zero }
         let w = videoSize.width * scale
         let h = videoSize.height * scale
         let x = (viewSize.width - w) * 0.5
@@ -247,6 +284,9 @@ public enum MirroringCoordinateMapper {
         deviceHeight: Int,
         extraClockwiseRotationDegrees: Int = 0
     ) -> AndroidDevicePoint? {
+        guard viewPoint.x.isFinite && viewPoint.y.isFinite && viewSize.width.isFinite && viewSize.height.isFinite else {
+            return nil
+        }
         guard deviceWidth > 0, deviceHeight > 0,
               deviceWidth <= Int(UInt16.max), deviceHeight <= Int(UInt16.max),
               viewSize.width > 0, viewSize.height > 0 else {
@@ -260,10 +300,14 @@ public enum MirroringCoordinateMapper {
 
         let topDownY = isFlipped ? viewPoint.y : (viewSize.height - viewPoint.y)
         let videoRect = aspectFitRect(videoSize: displaySize, in: viewSize)
-        guard videoRect.width > 0, videoRect.height > 0 else { return nil }
+        guard videoRect.width > 0, videoRect.height > 0,
+              videoRect.width.isFinite, videoRect.height.isFinite else { return nil }
 
-        let nx = min(max((viewPoint.x - videoRect.minX) / videoRect.width, 0.0), 1.0)
-        let ny = min(max((topDownY - videoRect.minY) / videoRect.height, 0.0), 1.0)
+        let rawNX = (viewPoint.x - videoRect.minX) / videoRect.width
+        let rawNY = (topDownY - videoRect.minY) / videoRect.height
+        guard !rawNX.isNaN, !rawNY.isNaN else { return nil }
+        let nx = min(max(Double(rawNX), 0.0), 1.0)
+        let ny = min(max(Double(rawNY), 0.0), 1.0)
 
         let devNormX: Double
         let devNormY: Double
@@ -354,7 +398,7 @@ public enum ScrcpyControlMessage: Equatable, Sendable {
             appendBigEndian(metaState, to: &out)
 
         case .injectText(let text):
-            let utf8 = Data(text.utf8.prefix(300))
+            let utf8 = ScrcpyProtocol.truncateUTF8(text, maxBytes: ScrcpyProtocol.maxInjectTextBytes)
             out.reserveCapacity(5 + utf8.count)
             out.append(1) // TYPE_INJECT_TEXT
             appendBigEndian(UInt32(utf8.count), to: &out)
@@ -394,7 +438,7 @@ public enum ScrcpyControlMessage: Equatable, Sendable {
             out.append(copyKey.rawValue)
 
         case .setClipboard(let sequence, let text, let paste):
-            let utf8 = Data(text.utf8.prefix(ClipboardPrivacyFilter.maxPayloadBytes))
+            let utf8 = ScrcpyProtocol.truncateUTF8(text, maxBytes: ScrcpyProtocol.maxClipboardTextBytes)
             out.reserveCapacity(14 + utf8.count)
             out.append(9) // TYPE_SET_CLIPBOARD
             appendBigEndian(sequence, to: &out)
@@ -413,7 +457,7 @@ public enum ScrcpyControlMessage: Equatable, Sendable {
             out.append(17) // TYPE_RESET_VIDEO
 
         case .scanFile(let path):
-            let utf8 = Data(path.utf8)
+            let utf8 = ScrcpyProtocol.truncateUTF8(path, maxBytes: ScrcpyProtocol.maxScanFileBytes)
             out.reserveCapacity(5 + utf8.count)
             out.append(22) // TYPE_SCAN_FILE
             appendBigEndian(UInt32(utf8.count), to: &out)
@@ -422,19 +466,22 @@ public enum ScrcpyControlMessage: Equatable, Sendable {
         return out
     }
 
-    /// Matches scrcpy `Binary.floatToU16FixedPoint`: maps `[0.0, 1.0]` -> `0...0xFFFF`.
+    /// Matches scrcpy `Binary.floatToU16FixedPoint`: maps `[0.0, 1.0]` -> `0...0xFFFF` (`NaN` -> `0`).
     public static func floatToU16FixedPoint(_ value: Float) -> UInt16 {
+        guard !value.isNaN else { return 0 }
         let clamped = min(max(value, 0.0), 1.0)
-        if clamped >= 1.0 { return 0xFFFF }
-        return UInt16(clamped * 65536.0)
+        let scaled = UInt32((Double(clamped) * 65535.0).rounded())
+        let bounded = min(max(scaled, 0), UInt32(UInt16.max))
+        return UInt16(bounded)
     }
 
-    /// Matches scrcpy `Binary.floatToI16FixedPoint`: maps `[-1.0, 1.0]` -> `-32768...32767`.
+    /// Matches scrcpy `Binary.floatToI16FixedPoint`: maps `[-1.0, 1.0]` -> `-32768...32767` (`NaN` -> `0`).
     public static func floatToI16FixedPoint(_ value: Float) -> Int16 {
+        guard !value.isNaN else { return 0 }
         let clamped = min(max(value, -1.0), 1.0)
-        if clamped >= 1.0 { return Int16.max }
-        if clamped <= -1.0 { return Int16.min }
-        return Int16((clamped * 32768.0).rounded())
+        let scaled = Int32((Double(clamped) * 32768.0).rounded())
+        let bounded = min(max(scaled, Int32(Int16.min)), Int32(Int16.max))
+        return Int16(bounded)
     }
 }
 

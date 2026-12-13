@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 public struct BidirectionalClipboardVerificationResult: Codable, Equatable, Sendable {
@@ -313,11 +314,15 @@ public enum EmulatorGRPCClipCodec {
         return ""
     }
 
-    public static func discoverGRPCEndpoint(forSerial serial: String) -> Endpoint? {
+    public static func discoverGRPCEndpoint(
+        forSerial serial: String,
+        expectedAVDName: String? = nil
+    ) -> Endpoint? {
         guard serial.hasPrefix("emulator-"), let consolePort = Int(serial.dropFirst("emulator-".count)) else {
             return nil
         }
         let fm = FileManager.default
+        let myUID = getuid()
         let runningDirs = [
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TemporaryItems/avd/running", isDirectory: true),
             URL(fileURLWithPath: "/tmp/android-\(NSUserName())/avd/running", isDirectory: true)
@@ -325,6 +330,21 @@ public enum EmulatorGRPCClipCodec {
         for dir in runningDirs {
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
             for file in files where file.lastPathComponent.hasPrefix("pid_") && file.lastPathComponent.hasSuffix(".ini") {
+                var st = stat()
+                guard lstat(file.path, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFREG,
+                      st.st_uid == myUID,
+                      st.st_size > 0,
+                      st.st_size <= 65_536 else {
+                    continue
+                }
+                let stem = file.deletingPathExtension().lastPathComponent
+                let rawPID = String(stem.dropFirst("pid_".count))
+                guard let pid = Int32(rawPID),
+                      pid > 1,
+                      (Darwin.kill(pid, 0) == 0 || errno == EPERM) else {
+                    continue
+                }
                 guard let content = try? String(contentsOf: file, encoding: .utf8) else { continue }
                 var map: [String: String] = [:]
                 for line in content.components(separatedBy: .newlines) {
@@ -332,6 +352,11 @@ public enum EmulatorGRPCClipCodec {
                         let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
                         let v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
                         map[k] = v
+                    }
+                }
+                if let expectedAVDName {
+                    guard map["avd.name"] == expectedAVDName || map["avd.id"] == expectedAVDName else {
+                        continue
                     }
                 }
                 if map["port.serial"] == String(consolePort), let grpcPortStr = map["grpc.port"], let grpcPort = Int(grpcPortStr) {
