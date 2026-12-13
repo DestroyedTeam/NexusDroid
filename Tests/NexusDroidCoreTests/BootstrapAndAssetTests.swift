@@ -1261,6 +1261,7 @@ final class BootstrapAndAssetTests: XCTestCase {
         defer {
             Darwin.shutdown(listenFD, SHUT_RDWR)
             Darwin.close(listenFD)
+            acceptQueue.sync {}
             acceptedFDs.withLock { fds in
                 for fd in fds { Darwin.close(fd) }
                 fds.removeAll()

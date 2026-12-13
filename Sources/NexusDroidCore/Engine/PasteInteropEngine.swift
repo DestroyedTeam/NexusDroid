@@ -1,0 +1,1664 @@
+import CoreGraphics
+import Darwin
+import Foundation
+import Synchronization
+
+// MARK: - Wire Protocol Models (`nexus.paste.interop.v1`)
+
+public enum PasteInteropKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case text
+    case image
+    case files
+    case composite
+}
+
+public enum PasteInteropAPKPolicy: String, Codable, Sendable, Equatable, CaseIterable {
+    case ask
+    case pushOnly = "push_only"
+    case autoInstall = "auto_install"
+}
+
+/// Wire-level request matching NemessixPaste `c516fb09:NexusDroidInterop.kt` (`schema: "nexus.paste.interop.v1"`).
+public struct PasteInteropRequest: Codable, Equatable, Sendable {
+    public static let expectedSchema = "nexus.paste.interop.v1"
+
+    public let schema: String
+    public let requestId: String
+    public let sourceApp: String
+    public let targetPid: Int64
+    public let explicitUserTrigger: Bool
+    public let kind: PasteInteropKind
+    public let text: String?
+    public let filePaths: [String]
+    public let apkInstallPolicy: PasteInteropAPKPolicy
+    public let clearGuestClipboardAfterSec: Int
+
+    public init(
+        schema: String = PasteInteropRequest.expectedSchema,
+        requestId: String,
+        sourceApp: String = "dev.nexus.paste",
+        targetPid: Int64,
+        explicitUserTrigger: Bool,
+        kind: PasteInteropKind,
+        text: String? = nil,
+        filePaths: [String] = [],
+        apkInstallPolicy: PasteInteropAPKPolicy = .ask,
+        clearGuestClipboardAfterSec: Int = 0
+    ) {
+        self.schema = schema
+        self.requestId = requestId
+        self.sourceApp = sourceApp
+        self.targetPid = targetPid
+        self.explicitUserTrigger = explicitUserTrigger
+        self.kind = kind
+        self.text = text
+        self.filePaths = filePaths
+        self.apkInstallPolicy = apkInstallPolicy
+        self.clearGuestClipboardAfterSec = clearGuestClipboardAfterSec
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schema
+        case requestId
+        case sourceApp
+        case targetPid
+        case explicitUserTrigger
+        case kind
+        case text
+        case filePaths
+        case apkInstallPolicy
+        case clearGuestClipboardAfterSec
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schema = try container.decode(String.self, forKey: .schema)
+        self.requestId = try container.decode(String.self, forKey: .requestId)
+        self.sourceApp = try container.decode(String.self, forKey: .sourceApp)
+        self.targetPid = try container.decode(Int64.self, forKey: .targetPid)
+        self.explicitUserTrigger = try container.decode(Bool.self, forKey: .explicitUserTrigger)
+        self.kind = try container.decode(PasteInteropKind.self, forKey: .kind)
+        self.text = try container.decodeIfPresent(String.self, forKey: .text)
+        self.filePaths = try container.decodeIfPresent([String].self, forKey: .filePaths) ?? []
+        self.apkInstallPolicy = try container.decodeIfPresent(PasteInteropAPKPolicy.self, forKey: .apkInstallPolicy) ?? .ask
+        self.clearGuestClipboardAfterSec = try container.decodeIfPresent(Int.self, forKey: .clearGuestClipboardAfterSec) ?? 0
+    }
+}
+
+/// Wire-level single-line JSON response (`<= 64 KiB` guaranteed).
+public struct PasteInteropResponse: Codable, Equatable, Sendable {
+    public static let maxResponseBytes = 64 * 1024
+
+    public let status: String
+    public let queued: Bool?
+    public let requestId: String?
+    public let avdName: String?
+    public let deliveredPaths: [String]?
+    public let apkPendingPaths: [String]?
+    public let reason: String?
+
+    public var isDelivered: Bool { status == "delivered" }
+
+    public init(
+        status: String,
+        queued: Bool? = nil,
+        requestId: String? = nil,
+        avdName: String? = nil,
+        deliveredPaths: [String]? = nil,
+        apkPendingPaths: [String]? = nil,
+        reason: String? = nil
+    ) {
+        self.status = status
+        self.queued = queued
+        self.requestId = requestId
+        self.avdName = avdName
+        self.deliveredPaths = deliveredPaths
+        self.apkPendingPaths = apkPendingPaths
+        self.reason = reason.map(SecretRedactor.redact)
+    }
+
+    public static func delivered(
+        requestId: String,
+        avdName: String,
+        queued: Bool? = nil,
+        deliveredPaths: [String]? = nil,
+        apkPendingPaths: [String]? = nil
+    ) -> PasteInteropResponse {
+        PasteInteropResponse(
+            status: "delivered",
+            queued: queued,
+            requestId: requestId,
+            avdName: avdName,
+            deliveredPaths: (deliveredPaths?.isEmpty == false) ? deliveredPaths : nil,
+            apkPendingPaths: (apkPendingPaths?.isEmpty == false) ? apkPendingPaths : nil,
+            reason: nil
+        )
+    }
+
+    public static func fallback(
+        requestId: String? = nil,
+        avdName: String? = nil,
+        reason: String
+    ) -> PasteInteropResponse {
+        PasteInteropResponse(
+            status: "fallback",
+            queued: nil,
+            requestId: requestId,
+            avdName: avdName,
+            deliveredPaths: nil,
+            apkPendingPaths: nil,
+            reason: SecretRedactor.redact(reason)
+        )
+    }
+
+    /// Encodes as compact single-line UTF-8 JSON + `\n`, strictly bounded to `<= 64 KiB`.
+    public func encodedLineData() -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        if var data = try? encoder.encode(self) {
+            data.append(0x0A)
+            if data.count <= Self.maxResponseBytes {
+                return data
+            }
+        }
+        // Shrink verbose arrays/reason if payload ever exceeds 64 KiB
+        let compact = PasteInteropResponse(
+            status: status,
+            queued: queued,
+            requestId: requestId.map { String($0.prefix(128)) },
+            avdName: avdName.map { String($0.prefix(128)) },
+            deliveredPaths: nil,
+            apkPendingPaths: nil,
+            reason: reason.map { String($0.prefix(512)) }
+        )
+        if var data = try? encoder.encode(compact) {
+            data.append(0x0A)
+            if data.count <= Self.maxResponseBytes {
+                return data
+            }
+        }
+        let minimal = (status == "delivered") ? "{\"status\":\"delivered\"}\n" : "{\"status\":\"fallback\"}\n"
+        return Data(minimal.utf8)
+    }
+}
+
+public struct PasteInteropTarget: Equatable, Sendable {
+    public let avdName: String
+    public let serial: String
+    public let pid: Int32
+    public let isProtected: Bool
+
+    public init(avdName: String, serial: String, pid: Int32, isProtected: Bool) {
+        self.avdName = avdName
+        self.serial = serial
+        self.pid = pid
+        self.isProtected = isProtected
+    }
+}
+
+public struct PasteInteropNotification: Equatable, Sendable {
+    public enum Level: String, Sendable {
+        case info
+        case success
+        case warning
+        case error
+    }
+
+    public let level: Level
+    public let requestId: String
+    public let avdName: String
+    public let message: String
+    public let deliveredPaths: [String]
+    public let apkPendingPaths: [String]
+
+    public init(
+        level: Level,
+        requestId: String,
+        avdName: String,
+        message: String,
+        deliveredPaths: [String] = [],
+        apkPendingPaths: [String] = []
+    ) {
+        self.level = level
+        self.requestId = requestId
+        self.avdName = avdName
+        self.message = SecretRedactor.redact(message)
+        self.deliveredPaths = deliveredPaths
+        self.apkPendingPaths = apkPendingPaths
+    }
+}
+
+/// Validated file transfer unit ready for synchronous or queued background ADB push.
+public struct ValidatedInteropFile: Codable, Equatable, Sendable {
+    public enum Category: String, Codable, Sendable {
+        case image
+        case apk
+        case genericFile
+    }
+
+    public let localPath: String
+    public let remoteDirectory: String
+    public let remoteFileName: String
+    public let remotePath: String
+    public let sizeBytes: Int64
+    public let category: Category
+
+    public init(
+        localPath: String,
+        remoteDirectory: String,
+        remoteFileName: String,
+        remotePath: String,
+        sizeBytes: Int64,
+        category: Category
+    ) {
+        self.localPath = localPath
+        self.remoteDirectory = remoteDirectory
+        self.remoteFileName = remoteFileName
+        self.remotePath = remotePath
+        self.sizeBytes = sizeBytes
+        self.category = category
+    }
+}
+
+/// Serializable background job used by both the in-process async queue and the CLI detached worker
+/// (supports large `.zip` / batch pushes, composite text+files, and delayed guest clipboard clearing).
+public struct PasteInteropBackgroundJob: Codable, Equatable, Sendable {
+    public let requestId: String
+    public let avdName: String
+    public let serial: String
+    public let text: String?
+    public let explicitUserTrigger: Bool
+    public let files: [ValidatedInteropFile]
+    public let autoInstallAPKs: Bool
+    public let clearGuestClipboardAfterSec: Int
+
+    public init(
+        requestId: String,
+        avdName: String,
+        serial: String,
+        text: String? = nil,
+        explicitUserTrigger: Bool = true,
+        files: [ValidatedInteropFile],
+        autoInstallAPKs: Bool,
+        clearGuestClipboardAfterSec: Int = 0
+    ) {
+        self.requestId = requestId
+        self.avdName = avdName
+        self.serial = serial
+        self.text = text
+        self.explicitUserTrigger = explicitUserTrigger
+        self.files = files
+        self.autoInstallAPKs = autoInstallAPKs
+        self.clearGuestClipboardAfterSec = clearGuestClipboardAfterSec
+    }
+}
+
+// MARK: - Shortcut Event Matcher (Pure Core Filter Shared With MacShortcutBridge)
+
+/// Pure macOS shortcut classifier ensuring `Cmd+C/V/X/A/Z` are matched ONLY with pure Command modifier
+/// and NemessixPaste fallback `Ctrl+V` (`.maskControl`) is strictly passed through untouched.
+public enum MacShortcutMatcher {
+    public enum MatchedShortcut: String, Sendable, Equatable {
+        case copy
+        case paste
+        case cut
+        case selectAll
+        case undo
+
+        public var action: DeviceHardwareAction {
+            switch self {
+            case .copy: return .copy
+            case .paste: return .paste
+            case .cut: return .cut
+            case .selectAll: return .selectAll
+            case .undo: return .undo
+            }
+        }
+    }
+
+    // macOS US-ANSI virtual keycodes (HIToolbox Events.h)
+    public static let keyCodeA: Int64 = 0
+    public static let keyCodeZ: Int64 = 6
+    public static let keyCodeX: Int64 = 7
+    public static let keyCodeC: Int64 = 8
+    public static let keyCodeV: Int64 = 9
+
+    /// Returns a matched shortcut ONLY for `.keyDown` with exact `.maskCommand` (zero Shift/Control/Option)
+    /// and keycodes C/V/X/A/Z. Returns `nil` for `Ctrl+V`, `Cmd+Shift+V`, `Cmd+Q`, etc.
+    public static func match(
+        type: CGEventType,
+        flags: CGEventFlags,
+        keyCode: Int64
+    ) -> MatchedShortcut? {
+        guard type == .keyDown else { return nil }
+        let relevantModifiers: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate]
+        let activeModifiers = flags.intersection(relevantModifiers)
+        guard activeModifiers == .maskCommand else { return nil }
+        switch keyCode {
+        case keyCodeC: return .copy
+        case keyCodeV: return .paste
+        case keyCodeX: return .cut
+        case keyCodeA: return .selectAll
+        case keyCodeZ: return .undo
+        default: return nil
+        }
+    }
+}
+
+// MARK: - Security & File Validators
+
+public enum PasteInteropValidator {
+    public static let maxFrameBytes = 2 * 1024 * 1024 // 2 MiB UDS/stdin JSON read cap
+    public static let maxSingleFileBytes: Int64 = 512 * 1024 * 1024 // 512 MiB per file
+    public static let maxBatchTotalBytes: Int64 = 1024 * 1024 * 1024 // 1 GiB total batch
+    public static let maxFileCount = 64
+    public static let defaultSyncSizeThresholdBytes: Int64 = 8 * 1024 * 1024 // 8 MiB
+    public static let defaultSyncFileCountThreshold = 4
+    public static let picturesRemoteDir = "/sdcard/Pictures/NexusPaste"
+    public static let downloadsRemoteDir = "/sdcard/Download/NexusPaste"
+
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp", "tif", "tiff"
+    ]
+
+    public static func containsControlCharacters(_ value: String) -> Bool {
+        value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    /// Sanitizes an arbitrary filename for safe Android `/sdcard/...` destination without path traversal,
+    /// shell metacharacters, or collision overwrites.
+    public static func sanitizeRemoteFileName(
+        _ rawPathOrName: String,
+        requestId: String,
+        index: Int
+    ) -> String {
+        let base = (rawPathOrName as NSString).lastPathComponent
+        let nsBase = base as NSString
+        let rawExt = nsBase.pathExtension
+        let rawStem = rawExt.isEmpty ? base : nsBase.deletingPathExtension
+
+        func cleanComponent(_ input: String, maxLength: Int) -> String {
+            var out = ""
+            out.reserveCapacity(min(input.count, maxLength))
+            for scalar in input.unicodeScalars {
+                if out.count >= maxLength { break }
+                // Reject control chars, path separators, shell metacharacters, quotes, wildcards
+                if scalar.value < 0x20 || scalar.value == 0x7F { continue }
+                switch scalar {
+                case "/", "\\", ":", "*", "?", "\"", "'", "`", "$", ";", "|", "&", "<", ">", "(", ")", "{", "}", "[", "]":
+                    out.append("_")
+                default:
+                    out.append(Character(scalar))
+                }
+            }
+            while out.contains("..") {
+                out = out.replacingOccurrences(of: "..", with: "_")
+            }
+            out = out.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            return out
+        }
+
+        let cleanedStem = cleanComponent(rawStem, maxLength: 80)
+        let safeStem = cleanedStem.isEmpty ? "file" : cleanedStem
+
+        let safeExt: String = {
+            let cleaned = rawExt.unicodeScalars.filter {
+                CharacterSet.alphanumerics.contains($0)
+            }
+            let str = String(String.UnicodeScalarView(cleaned)).lowercased()
+            return String(str.prefix(16))
+        }()
+
+        let reqToken: String = {
+            let cleaned = requestId.unicodeScalars.filter {
+                CharacterSet.alphanumerics.contains($0)
+            }
+            let str = String(String.UnicodeScalarView(cleaned))
+            return str.isEmpty ? "req" : String(str.prefix(8))
+        }()
+
+        if safeExt.isEmpty {
+            return "\(reqToken)_\(index)_\(safeStem)"
+        }
+        return "\(reqToken)_\(index)_\(safeStem).\(safeExt)"
+    }
+
+    /// Validates an input file path strictly with `lstat` + `O_RDONLY | O_NOFOLLOW` + `fstat(S_IFREG)`.
+    /// Blocks relative paths, `..` traversal, control characters, symlinks, directories, FIFOs, and oversized files.
+    public static func validateSourceFiles(
+        _ rawPaths: [String],
+        requestId: String,
+        kind: PasteInteropKind,
+        maxSingleFileBytes: Int64 = PasteInteropValidator.maxSingleFileBytes,
+        maxBatchTotalBytes: Int64 = PasteInteropValidator.maxBatchTotalBytes,
+        maxFileCount: Int = PasteInteropValidator.maxFileCount
+    ) throws -> (files: [ValidatedInteropFile], totalBytes: Int64) {
+        guard rawPaths.count <= maxFileCount else {
+            throw NexusDroidError.invalidConfig("File batch exceeds maximum count (\(maxFileCount))")
+        }
+
+        var validated: [ValidatedInteropFile] = []
+        validated.reserveCapacity(rawPaths.count)
+        var totalBytes: Int64 = 0
+
+        for (idx, rawPath) in rawPaths.enumerated() {
+            guard !rawPath.isEmpty,
+                  rawPath.hasPrefix("/"),
+                  !rawPath.contains("\0"),
+                  !containsControlCharacters(rawPath) else {
+                throw NexusDroidError.invalidConfig("Invalid or non-absolute file path at index \(idx)")
+            }
+
+            let components = rawPath.split(separator: "/", omittingEmptySubsequences: true)
+            if components.contains("..") {
+                throw NexusDroidError.invalidConfig("Path traversal component '..' is forbidden")
+            }
+
+            // First lstat leaf to reject symlinks explicitly
+            var lst = stat()
+            guard lstat(rawPath, &lst) == 0 else {
+                let err = errno
+                throw NexusDroidError.invalidConfig("Source file unreadable (\(String(cString: strerror(err))))")
+            }
+            if (lst.st_mode & S_IFMT) == S_IFLNK {
+                throw NexusDroidError.verificationFailed("Refusing symlinked source file")
+            }
+
+            // Open with O_NOFOLLOW to close lstat->open TOCTOU race and verify regular readable file
+            let fd = Darwin.open(rawPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else {
+                let err = errno
+                if err == ELOOP {
+                    throw NexusDroidError.verificationFailed("Refusing symlinked source file")
+                }
+                throw NexusDroidError.invalidConfig("Cannot open source file (\(String(cString: strerror(err))))")
+            }
+            defer { _ = Darwin.close(fd) }
+
+            var fst = stat()
+            guard fstat(fd, &fst) == 0 else {
+                throw NexusDroidError.invalidConfig("Failed to stat source file")
+            }
+            guard (fst.st_mode & S_IFMT) == S_IFREG else {
+                throw NexusDroidError.verificationFailed("Source path is not a regular file (blocked directory/FIFO/device)")
+            }
+
+            let size = Int64(fst.st_size)
+            guard size >= 0, size <= maxSingleFileBytes else {
+                throw NexusDroidError.invalidConfig("Source file exceeds maximum allowed size (\(maxSingleFileBytes) bytes)")
+            }
+            totalBytes += size
+            guard totalBytes <= maxBatchTotalBytes else {
+                throw NexusDroidError.invalidConfig("Total batch size exceeds maximum allowed size (\(maxBatchTotalBytes) bytes)")
+            }
+
+            let ext = (rawPath as NSString).pathExtension.lowercased()
+            let category: ValidatedInteropFile.Category
+            let remoteDir: String
+            if ext == "apk" {
+                category = .apk
+                remoteDir = downloadsRemoteDir
+            } else if kind == .image || imageExtensions.contains(ext) {
+                category = .image
+                remoteDir = picturesRemoteDir
+            } else {
+                category = .genericFile
+                remoteDir = downloadsRemoteDir
+            }
+
+            let safeName = sanitizeRemoteFileName(rawPath, requestId: requestId, index: idx)
+            let remotePath = "\(remoteDir)/\(safeName)"
+            validated.append(
+                ValidatedInteropFile(
+                    localPath: rawPath,
+                    remoteDirectory: remoteDir,
+                    remoteFileName: safeName,
+                    remotePath: remotePath,
+                    sizeBytes: size,
+                    category: category
+                )
+            )
+        }
+
+        return (validated, totalBytes)
+    }
+
+    public static func singleQuoteShellEscape(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
+    }
+}
+
+// MARK: - Paste Interop Delivery Engine
+
+/// Delivers `nexus.paste.interop.v1` requests into a running managed Android Emulator.
+public final class PasteInteropEngine: @unchecked Sendable {
+    public typealias TargetResolver = @Sendable (Int64) async -> PasteInteropTarget?
+    public typealias NotificationHandler = @Sendable (PasteInteropNotification) -> Void
+
+    public let adb: ADBController
+    public let clipboard: ClipboardSyncEngine
+    public let syncSizeThresholdBytes: Int64
+    public let syncFileCountThreshold: Int
+    public let maxSingleFileBytes: Int64
+    public let maxBatchTotalBytes: Int64
+    public let maxFileCount: Int
+
+    private let resolveTarget: TargetResolver
+    private let notificationLock = Mutex<NotificationHandler?>(nil)
+    private let activeTasks = Mutex<[UUID: Task<Void, Never>]>([:])
+    private let recentRequests = Mutex<[String: (response: PasteInteropResponse, recordedAt: Date)]>([:])
+    private static let dedupTTLSeconds: TimeInterval = 60
+    private static let dedupMaxEntries = 256
+
+    public init(
+        adb: ADBController,
+        clipboard: ClipboardSyncEngine,
+        syncSizeThresholdBytes: Int64 = PasteInteropValidator.defaultSyncSizeThresholdBytes,
+        syncFileCountThreshold: Int = PasteInteropValidator.defaultSyncFileCountThreshold,
+        maxSingleFileBytes: Int64 = PasteInteropValidator.maxSingleFileBytes,
+        maxBatchTotalBytes: Int64 = PasteInteropValidator.maxBatchTotalBytes,
+        maxFileCount: Int = PasteInteropValidator.maxFileCount,
+        targetResolver: @escaping TargetResolver
+    ) {
+        self.adb = adb
+        self.clipboard = clipboard
+        self.syncSizeThresholdBytes = syncSizeThresholdBytes
+        self.syncFileCountThreshold = syncFileCountThreshold
+        self.maxSingleFileBytes = maxSingleFileBytes
+        self.maxBatchTotalBytes = maxBatchTotalBytes
+        self.maxFileCount = maxFileCount
+        self.resolveTarget = targetResolver
+    }
+
+    public func setNotificationHandler(_ handler: NotificationHandler?) {
+        notificationLock.withLock { $0 = handler }
+    }
+
+    private func emitNotification(_ notification: PasteInteropNotification) {
+        let handler = notificationLock.withLock { $0 }
+        handler?(notification)
+    }
+
+    public func cancelAllBackgroundTransfers() {
+        let tasks = activeTasks.withLock { dict -> [Task<Void, Never>] in
+            let all = Array(dict.values)
+            dict.removeAll()
+            return all
+        }
+        for t in tasks { t.cancel() }
+    }
+
+    public var pendingBackgroundTaskCount: Int {
+        activeTasks.withLock { $0.count }
+    }
+
+    /// Evaluates a request and optionally returns a `PasteInteropBackgroundJob` when the caller
+    /// (e.g. CLI fallback with 5s timeout) wants to run a large transfer in a detached worker process.
+    public struct DeliveryOutcome: Sendable {
+        public let response: PasteInteropResponse
+        public let detachedJob: PasteInteropBackgroundJob?
+
+        public init(response: PasteInteropResponse, detachedJob: PasteInteropBackgroundJob? = nil) {
+            self.response = response
+            self.detachedJob = detachedJob
+        }
+    }
+
+    /// Delivers a `PasteInteropRequest`.
+    /// - Parameters:
+    ///   - request: Decoded `nexus.paste.interop.v1` request.
+    ///   - allowInProcessAsyncQueue: When `true` (UDS server mode), large batches are pushed in an in-process background task and ACKed `< 500ms` with `queued: true`.
+    ///   - returnDetachedJobForLargeTransfer: When `true` (CLI fallback mode), large batches return `queued: true` plus `detachedJob` for the CLI to hand off to a detached process group worker.
+    public func deliver(
+        _ request: PasteInteropRequest,
+        allowInProcessAsyncQueue: Bool = true,
+        returnDetachedJobForLargeTransfer: Bool = false
+    ) async -> DeliveryOutcome {
+        // 1. Schema & basic request sanity
+        guard request.schema == PasteInteropRequest.expectedSchema else {
+            return DeliveryOutcome(response: .fallback(
+                requestId: request.requestId,
+                reason: "Unsupported interop schema '\(request.schema)'"
+            ))
+        }
+        guard !request.requestId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return DeliveryOutcome(response: .fallback(reason: "Missing requestId"))
+        }
+        guard request.targetPid > 0, request.targetPid <= Int64(Int32.max) else {
+            return DeliveryOutcome(response: .fallback(
+                requestId: request.requestId,
+                reason: "Invalid targetPid \(request.targetPid)"
+            ))
+        }
+
+        // Deduplicate recent identical requestId deliveries (guards against accidental client retry/double-exec)
+        if let cached = lookupRecentDeliveredResponse(for: request.requestId) {
+            return DeliveryOutcome(response: cached)
+        }
+
+        // 2. Resolve targetPid -> running managed/discovered emulator
+        guard let target = await resolveTarget(request.targetPid) else {
+            return DeliveryOutcome(response: .fallback(
+                requestId: request.requestId,
+                reason: "targetPid \(request.targetPid) does not match a running emulator"
+            ))
+        }
+
+        // 3. Protected AVD Iron Rule (e.g. Pixel_9_API_36_Daily / externalProtected):
+        //    Plain-text clipboard ONLY; strictly refuse ALL adb push disk writes & APK installs.
+        if target.isProtected {
+            if request.kind != .text || !request.filePaths.isEmpty {
+                return DeliveryOutcome(response: .fallback(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    reason: "Protected AVD '\(target.avdName)' forbids file push and APK installation"
+                ))
+            }
+        }
+
+        // 4. Validate text payload (privacy gate)
+        let hasText = (request.text != nil && !(request.text?.isEmpty ?? true))
+        let hasFiles = !request.filePaths.isEmpty
+
+        switch request.kind {
+        case .text:
+            guard hasText else {
+                return DeliveryOutcome(response: .fallback(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    reason: "Empty text payload for kind=text"
+                ))
+            }
+            if hasFiles {
+                return DeliveryOutcome(response: .fallback(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    reason: "Unexpected filePaths for kind=text"
+                ))
+            }
+        case .image, .files:
+            guard hasFiles else {
+                return DeliveryOutcome(response: .fallback(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    reason: "Empty filePaths for kind=\(request.kind.rawValue)"
+                ))
+            }
+        case .composite:
+            guard hasText || hasFiles else {
+                return DeliveryOutcome(response: .fallback(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    reason: "Empty composite payload"
+                ))
+            }
+        }
+
+        if let text = request.text, !text.isEmpty {
+            if !request.explicitUserTrigger || target.isProtected {
+                guard ClipboardPrivacyFilter.isAllowed(
+                    types: ["public.utf8-plain-text"],
+                    text: text,
+                    allowEmpty: false,
+                    backgroundSync: false
+                ) else {
+                    return DeliveryOutcome(response: .fallback(
+                        requestId: request.requestId,
+                        avdName: target.avdName,
+                        reason: "Clipboard text blocked by privacy or size filter"
+                    ))
+                }
+            } else if text.utf8.count > ClipboardPrivacyFilter.maxPayloadBytes {
+                return DeliveryOutcome(response: .fallback(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    reason: "Text payload exceeds 256 KiB clipboard limit"
+                ))
+            }
+        }
+
+        // 5. Validate all source files BEFORE doing any side effects or returning queued ACK
+        let validatedFiles: [ValidatedInteropFile]
+        let totalBytes: Int64
+        if hasFiles {
+            do {
+                let res = try PasteInteropValidator.validateSourceFiles(
+                    request.filePaths,
+                    requestId: request.requestId,
+                    kind: request.kind,
+                    maxSingleFileBytes: maxSingleFileBytes,
+                    maxBatchTotalBytes: maxBatchTotalBytes,
+                    maxFileCount: maxFileCount
+                )
+                validatedFiles = res.files
+                totalBytes = res.totalBytes
+            } catch {
+                return DeliveryOutcome(response: .fallback(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    reason: error.localizedDescription
+                ))
+            }
+        } else {
+            validatedFiles = []
+            totalBytes = 0
+        }
+
+        // 6. Enforce APK install policy
+        let hasAPKs = validatedFiles.contains { $0.category == .apk }
+        let shouldAutoInstallAPKs = hasAPKs && request.apkInstallPolicy == .autoInstall
+        if shouldAutoInstallAPKs && (target.isProtected || !request.explicitUserTrigger) {
+            return DeliveryOutcome(response: .fallback(
+                requestId: request.requestId,
+                avdName: target.avdName,
+                reason: "APK auto_install requires explicit user trigger on a non-protected AVD"
+            ))
+        }
+
+        // 7. Large `.zip` / multi-file / composite batch -> queue COMPLETE validated transaction BEFORE any ADB I/O
+        //    so UDS (< 8s) and CLI (< 5s) ALWAYS return `{"status":"delivered","queued":true}` in < 500ms!
+        let plannedPaths = validatedFiles.map(\.remotePath)
+        let plannedPendingAPKs = shouldAutoInstallAPKs
+            ? []
+            : validatedFiles.filter { $0.category == .apk }.map(\.remotePath)
+        let isLargeTransfer = !validatedFiles.isEmpty
+            && ((totalBytes > syncSizeThresholdBytes) || (validatedFiles.count > syncFileCountThreshold))
+
+        if isLargeTransfer {
+            let job = PasteInteropBackgroundJob(
+                requestId: request.requestId,
+                avdName: target.avdName,
+                serial: target.serial,
+                text: hasText ? request.text : nil,
+                explicitUserTrigger: request.explicitUserTrigger,
+                files: validatedFiles,
+                autoInstallAPKs: shouldAutoInstallAPKs,
+                clearGuestClipboardAfterSec: request.clearGuestClipboardAfterSec
+            )
+            let queuedResp = PasteInteropResponse.delivered(
+                requestId: request.requestId,
+                avdName: target.avdName,
+                queued: true,
+                deliveredPaths: plannedPaths,
+                apkPendingPaths: plannedPendingAPKs
+            )
+            if returnDetachedJobForLargeTransfer {
+                recordDeliveredResponse(queuedResp, for: request.requestId)
+                return DeliveryOutcome(response: queuedResp, detachedJob: job)
+            }
+            if allowInProcessAsyncQueue {
+                enqueueBackgroundJob(job)
+                recordDeliveredResponse(queuedResp, for: request.requestId)
+                emitNotification(PasteInteropNotification(
+                    level: .info,
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    message: "Queued \(validatedFiles.count) file(s) (\(ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file))) for \(target.avdName)...",
+                    deliveredPaths: plannedPaths,
+                    apkPendingPaths: plannedPendingAPKs
+                ))
+                return DeliveryOutcome(response: queuedResp)
+            }
+        }
+
+        // 8. Synchronous text delivery (small/text-only path)
+        var deferredClearJob: PasteInteropBackgroundJob? = nil
+        if let text = request.text, !text.isEmpty {
+            do {
+                let scheduleInProcessClear = (request.clearGuestClipboardAfterSec > 0) && !returnDetachedJobForLargeTransfer
+                try await deliverText(
+                    serial: target.serial,
+                    text: text,
+                    explicitUserTrigger: request.explicitUserTrigger,
+                    clearAfterSec: scheduleInProcessClear ? request.clearGuestClipboardAfterSec : 0
+                )
+                if request.clearGuestClipboardAfterSec > 0 && returnDetachedJobForLargeTransfer {
+                    deferredClearJob = PasteInteropBackgroundJob(
+                        requestId: request.requestId,
+                        avdName: target.avdName,
+                        serial: target.serial,
+                        text: nil,
+                        explicitUserTrigger: true,
+                        files: [],
+                        autoInstallAPKs: false,
+                        clearGuestClipboardAfterSec: request.clearGuestClipboardAfterSec
+                    )
+                }
+            } catch {
+                return DeliveryOutcome(response: .fallback(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    reason: "Text delivery failed: \(error.localizedDescription)"
+                ))
+            }
+        }
+
+        if validatedFiles.isEmpty {
+            let resp = PasteInteropResponse.delivered(
+                requestId: request.requestId,
+                avdName: target.avdName
+            )
+            recordDeliveredResponse(resp, for: request.requestId)
+            return DeliveryOutcome(response: resp, detachedJob: deferredClearJob)
+        }
+
+        // 9. Synchronous small file / image delivery (< 1s typical)
+        do {
+            let (pushedPaths, pendingAPKs) = try await executeFileTransferJob(
+                PasteInteropBackgroundJob(
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    serial: target.serial,
+                    text: nil,
+                    explicitUserTrigger: request.explicitUserTrigger,
+                    files: validatedFiles,
+                    autoInstallAPKs: shouldAutoInstallAPKs,
+                    clearGuestClipboardAfterSec: 0
+                ),
+                performClearSynchronously: false
+            )
+            if !pendingAPKs.isEmpty {
+                emitNotification(PasteInteropNotification(
+                    level: .warning,
+                    requestId: request.requestId,
+                    avdName: target.avdName,
+                    message: "Pushed \(pendingAPKs.count) APK(s) to \(target.avdName) (not auto-installed per apkInstallPolicy='\(request.apkInstallPolicy.rawValue)').",
+                    deliveredPaths: pushedPaths,
+                    apkPendingPaths: pendingAPKs
+                ))
+            }
+            let resp = PasteInteropResponse.delivered(
+                requestId: request.requestId,
+                avdName: target.avdName,
+                deliveredPaths: pushedPaths,
+                apkPendingPaths: pendingAPKs
+            )
+            recordDeliveredResponse(resp, for: request.requestId)
+            return DeliveryOutcome(response: resp, detachedJob: deferredClearJob)
+        } catch {
+            return DeliveryOutcome(response: .fallback(
+                requestId: request.requestId,
+                avdName: target.avdName,
+                reason: "File push failed: \(error.localizedDescription)"
+            ))
+        }
+    }
+
+    /// Executes a validated file-transfer / composite / delayed-clear job (used synchronously, in-process background queue, or CLI detached worker).
+    @discardableResult
+    public func executeFileTransferJob(
+        _ job: PasteInteropBackgroundJob,
+        performClearSynchronously: Bool = true
+    ) async throws -> (deliveredPaths: [String], apkPendingPaths: [String]) {
+        if let text = job.text, !text.isEmpty {
+            try await deliverText(
+                serial: job.serial,
+                text: text,
+                explicitUserTrigger: job.explicitUserTrigger,
+                clearAfterSec: 0
+            )
+        }
+
+        let uniqueDirs = Array(Set(job.files.map(\.remoteDirectory))).sorted()
+        let mkdirCmd = uniqueDirs.map { "mkdir -p \(PasteInteropValidator.singleQuoteShellEscape($0))" }.joined(separator: " && ")
+        if !mkdirCmd.isEmpty {
+            _ = try await adb.runADB(["-s", job.serial, "shell", mkdirCmd], timeout: 15)
+        }
+
+        var deliveredPaths: [String] = []
+        var apkPendingPaths: [String] = []
+        var apkURLsToInstall: [URL] = []
+
+        for file in job.files {
+            try Task.checkCancellation()
+            let localURL = URL(fileURLWithPath: file.localPath)
+            try await adb.pushFile(serial: job.serial, localURL: localURL, remotePath: file.remotePath)
+            let scanURI = PasteInteropValidator.singleQuoteShellEscape("file://\(file.remotePath)")
+            _ = try? await adb.runADB(
+                ["-s", job.serial, "shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \(scanURI)"],
+                timeout: 15
+            )
+            deliveredPaths.append(file.remotePath)
+            if file.category == .apk {
+                if job.autoInstallAPKs {
+                    apkURLsToInstall.append(localURL)
+                } else {
+                    apkPendingPaths.append(file.remotePath)
+                }
+            }
+        }
+
+        if !apkURLsToInstall.isEmpty {
+            try await adb.installAPK(serial: job.serial, paths: apkURLsToInstall)
+        }
+
+        if job.clearGuestClipboardAfterSec > 0 {
+            let delaySeconds = min(max(job.clearGuestClipboardAfterSec, 1), 300)
+            if performClearSynchronously {
+                try? await Task.sleep(for: .seconds(delaySeconds))
+                if !Task.isCancelled {
+                    try? await clipboard.writeTextForInterop(serial: job.serial, text: "", bypassPrivacyFilter: true)
+                }
+            } else {
+                scheduleInProcessClipboardClear(serial: job.serial, delaySeconds: delaySeconds)
+            }
+        }
+
+        return (deliveredPaths, apkPendingPaths)
+    }
+
+    private func lookupRecentDeliveredResponse(for requestId: String) -> PasteInteropResponse? {
+        let now = Date()
+        return recentRequests.withLock { cache in
+            cache = cache.filter { now.timeIntervalSince($0.value.recordedAt) <= Self.dedupTTLSeconds }
+            return cache[requestId]?.response
+        }
+    }
+
+    private func recordDeliveredResponse(_ response: PasteInteropResponse, for requestId: String) {
+        guard response.isDelivered else { return }
+        let now = Date()
+        recentRequests.withLock { cache in
+            if cache.count >= Self.dedupMaxEntries {
+                cache = cache.filter { now.timeIntervalSince($0.value.recordedAt) <= Self.dedupTTLSeconds }
+                if cache.count >= Self.dedupMaxEntries, let oldest = cache.min(by: { $0.value.recordedAt < $1.value.recordedAt })?.key {
+                    cache.removeValue(forKey: oldest)
+                }
+            }
+            cache[requestId] = (response, now)
+        }
+    }
+
+    private func scheduleInProcessClipboardClear(serial: String, delaySeconds: Int) {
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            defer {
+                self?.activeTasks.withLock { _ = $0.removeValue(forKey: taskID) }
+            }
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled, let self else { return }
+            try? await self.clipboard.writeTextForInterop(serial: serial, text: "", bypassPrivacyFilter: true)
+        }
+        activeTasks.withLock { $0[taskID] = task }
+    }
+
+    private func deliverText(
+        serial: String,
+        text: String,
+        explicitUserTrigger: Bool,
+        clearAfterSec: Int
+    ) async throws {
+        try await clipboard.writeTextForInterop(serial: serial, text: text, bypassPrivacyFilter: explicitUserTrigger)
+        if explicitUserTrigger {
+            try await adb.sendHardwareAction(serial: serial, action: .paste)
+        }
+        if clearAfterSec > 0 {
+            scheduleInProcessClipboardClear(serial: serial, delaySeconds: min(max(clearAfterSec, 1), 300))
+        }
+    }
+
+    private func enqueueBackgroundJob(_ job: PasteInteropBackgroundJob) {
+        let taskID = UUID()
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            defer {
+                self?.activeTasks.withLock { _ = $0.removeValue(forKey: taskID) }
+            }
+            guard let self else { return }
+            do {
+                let (pushed, pendingAPKs) = try await self.executeFileTransferJob(job, performClearSynchronously: false)
+                let msg: String
+                if !pendingAPKs.isEmpty {
+                    msg = "Delivered \(pushed.count) file(s) to \(job.avdName) (\(pendingAPKs.count) APK pending confirmation)."
+                } else {
+                    msg = "Delivered \(pushed.count) file(s) to \(job.avdName): \(pushed.first ?? "")"
+                }
+                self.emitNotification(PasteInteropNotification(
+                    level: pendingAPKs.isEmpty ? .success : .warning,
+                    requestId: job.requestId,
+                    avdName: job.avdName,
+                    message: msg,
+                    deliveredPaths: pushed,
+                    apkPendingPaths: pendingAPKs
+                ))
+            } catch {
+                self.emitNotification(PasteInteropNotification(
+                    level: .error,
+                    requestId: job.requestId,
+                    avdName: job.avdName,
+                    message: "Queued delivery to \(job.avdName) failed: \(error.localizedDescription)"
+                ))
+            }
+        }
+        activeTasks.withLock { $0[taskID] = task }
+    }
+}
+
+// MARK: - Unix Domain Socket Server (`~/Library/Application Support/NexusDroid/interop.sock`)
+
+/// Same-UID, `0600`, AF_UNIX-only local bridge server for `nexus.paste.interop.v1`.
+/// Never binds TCP. Enforces `0700` non-symlink parent directory, `lstat(S_IFSOCK)` stale-socket guard,
+/// race-free private staging bind+chmod+rename, `getpeereid == geteuid()`, 2 MiB frame cap, and 2s read timeout.
+public final class InteropBridgeServer: @unchecked Sendable {
+    public typealias RequestHandler = @Sendable (PasteInteropRequest) async -> PasteInteropResponse
+    public typealias PeerUIDProvider = @Sendable (Int32) -> uid_t?
+
+    public let socketURL: URL
+    public let maxFrameBytes: Int
+    public let readTimeoutSeconds: Int
+    public let maxConcurrentConnections: Int
+
+    private let handler: RequestHandler
+    private let peerUIDProvider: PeerUIDProvider
+
+    private struct ServerState: Sendable {
+        var listenFD: Int32 = -1
+        var boundDev: dev_t = 0
+        var boundIno: ino_t = 0
+        var running = false
+    }
+
+    private let state = Mutex(ServerState())
+    private let acceptQueue = DispatchQueue(label: "dev.nexus.droid.interop.accept", qos: .userInitiated)
+    private let connectionSemaphore: DispatchSemaphore
+
+    public init(
+        socketURL: URL,
+        maxFrameBytes: Int = PasteInteropValidator.maxFrameBytes,
+        readTimeoutSeconds: Int = 2,
+        maxConcurrentConnections: Int = 16,
+        peerUIDProvider: PeerUIDProvider? = nil,
+        handler: @escaping RequestHandler
+    ) {
+        self.socketURL = socketURL.standardizedFileURL
+        self.maxFrameBytes = maxFrameBytes
+        self.readTimeoutSeconds = max(1, readTimeoutSeconds)
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        self.connectionSemaphore = DispatchSemaphore(value: max(1, maxConcurrentConnections))
+        self.peerUIDProvider = peerUIDProvider ?? { fd in
+            var euid: uid_t = 0
+            var egid: gid_t = 0
+            guard Darwin.getpeereid(fd, &euid, &egid) == 0 else { return nil }
+            return euid
+        }
+        self.handler = handler
+    }
+
+    public var isRunning: Bool {
+        state.withLock { $0.running }
+    }
+
+    deinit {
+        stop()
+    }
+
+    /// Validates parent directory & stale socket, binds atomically with `0600` permissions, and starts the accept loop.
+    public func start() throws {
+        if isRunning { return }
+
+        let parentDir = socketURL.deletingLastPathComponent()
+        let canonicalParent = try Self.prepareSecureParentDirectory(parentDir)
+        let finalSocketURL = canonicalParent.appendingPathComponent(socketURL.lastPathComponent)
+        let finalSocketPath = finalSocketURL.path
+
+        // Stale entry check: NEVER delete regular files, directories, or symlinks!
+        var existingSt = stat()
+        if lstat(finalSocketPath, &existingSt) == 0 {
+            guard (existingSt.st_mode & S_IFMT) == S_IFSOCK else {
+                throw NexusDroidError.verificationFailed(
+                    "Refusing to overwrite non-socket path at '\(finalSocketPath)'"
+                )
+            }
+            guard existingSt.st_uid == geteuid() else {
+                throw NexusDroidError.verificationFailed(
+                    "Refusing to remove socket owned by another UID at '\(finalSocketPath)'"
+                )
+            }
+        }
+
+        // Create AF_UNIX SOCK_STREAM socket (never TCP)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            let err = errno
+            throw NexusDroidError.commandFailed(
+                command: "interop.socket",
+                exitCode: err,
+                stderr: String(cString: strerror(err))
+            )
+        }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+
+        // Race-free 0600 bind: bind inside private 0700 staging dir -> chmod 0600 -> listen -> atomic rename
+        let shortID = String(UUID().uuidString.prefix(8))
+        let stagingDir = canonicalParent.appendingPathComponent(".i-\(shortID)", isDirectory: true)
+        let stagedSocketPath = stagingDir.appendingPathComponent("s").path
+
+        let maxSunPathLen = MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1
+        guard finalSocketPath.utf8.count <= maxSunPathLen else {
+            _ = Darwin.close(fd)
+            throw NexusDroidError.invalidConfig("Interop socket path exceeds macOS sun_path limit (\(maxSunPathLen) bytes)")
+        }
+
+        do {
+            if stagedSocketPath.utf8.count <= maxSunPathLen {
+                guard Darwin.mkdir(stagingDir.path, 0o700) == 0 else {
+                    let err = errno
+                    throw NexusDroidError.commandFailed(
+                        command: "interop.mkdir",
+                        exitCode: err,
+                        stderr: String(cString: strerror(err))
+                    )
+                }
+                defer { _ = Darwin.rmdir(stagingDir.path) }
+
+                try Self.bindUnixSocket(fd: fd, path: stagedSocketPath)
+                guard Darwin.chmod(stagedSocketPath, 0o600) == 0 else {
+                    let err = errno
+                    _ = Darwin.unlink(stagedSocketPath)
+                    throw NexusDroidError.commandFailed(
+                        command: "interop.chmod",
+                        exitCode: err,
+                        stderr: String(cString: strerror(err))
+                    )
+                }
+                var stagedSt = stat()
+                guard lstat(stagedSocketPath, &stagedSt) == 0,
+                      (stagedSt.st_mode & S_IFMT) == S_IFSOCK,
+                      (stagedSt.st_mode & 0o777) == 0o600 else {
+                    _ = Darwin.unlink(stagedSocketPath)
+                    throw NexusDroidError.verificationFailed("Failed to verify 0600 socket permissions before publish")
+                }
+                guard Darwin.listen(fd, Int32(maxConcurrentConnections)) == 0 else {
+                    let err = errno
+                    _ = Darwin.unlink(stagedSocketPath)
+                    throw NexusDroidError.commandFailed(
+                        command: "interop.listen",
+                        exitCode: err,
+                        stderr: String(cString: strerror(err))
+                    )
+                }
+                // Re-verify target wasn't swapped with a non-socket before atomic rename
+                var targetCheck = stat()
+                if lstat(finalSocketPath, &targetCheck) == 0 {
+                    guard (targetCheck.st_mode & S_IFMT) == S_IFSOCK, targetCheck.st_uid == geteuid() else {
+                        _ = Darwin.unlink(stagedSocketPath)
+                        throw NexusDroidError.verificationFailed("Target path changed to non-socket before publish")
+                    }
+                }
+                guard Darwin.rename(stagedSocketPath, finalSocketPath) == 0 else {
+                    let err = errno
+                    _ = Darwin.unlink(stagedSocketPath)
+                    throw NexusDroidError.commandFailed(
+                        command: "interop.rename",
+                        exitCode: err,
+                        stderr: String(cString: strerror(err))
+                    )
+                }
+            } else {
+                // Fallback when path is very close to 103-byte sun_path ceiling: parent dir is already verified 0700!
+                if lstat(finalSocketPath, &existingSt) == 0 {
+                    guard (existingSt.st_mode & S_IFMT) == S_IFSOCK, existingSt.st_uid == geteuid() else {
+                        throw NexusDroidError.verificationFailed("Refusing to unlink non-socket '\(finalSocketPath)'")
+                    }
+                    _ = Darwin.unlink(finalSocketPath)
+                }
+                try Self.bindUnixSocket(fd: fd, path: finalSocketPath)
+                guard Darwin.chmod(finalSocketPath, 0o600) == 0 else {
+                    let err = errno
+                    _ = Darwin.unlink(finalSocketPath)
+                    throw NexusDroidError.commandFailed(
+                        command: "interop.chmod",
+                        exitCode: err,
+                        stderr: String(cString: strerror(err))
+                    )
+                }
+                guard Darwin.listen(fd, Int32(maxConcurrentConnections)) == 0 else {
+                    let err = errno
+                    _ = Darwin.unlink(finalSocketPath)
+                    throw NexusDroidError.commandFailed(
+                        command: "interop.listen",
+                        exitCode: err,
+                        stderr: String(cString: strerror(err))
+                    )
+                }
+            }
+        } catch {
+            _ = Darwin.close(fd)
+            throw error
+        }
+
+        var publishedSt = stat()
+        guard lstat(finalSocketPath, &publishedSt) == 0,
+              (publishedSt.st_mode & S_IFMT) == S_IFSOCK,
+              (publishedSt.st_mode & 0o777) == 0o600 else {
+            _ = Darwin.close(fd)
+            throw NexusDroidError.verificationFailed("Published interop socket failed 0600 S_IFSOCK post-check")
+        }
+
+        state.withLock { s in
+            s.listenFD = fd
+            s.boundDev = publishedSt.st_dev
+            s.boundIno = publishedSt.st_ino
+            s.running = true
+        }
+
+        acceptQueue.async { [weak self] in
+            self?.runAcceptLoop(listenFD: fd)
+        }
+    }
+
+    public func stop() {
+        let snapshot: ServerState = state.withLock { s in
+            let prev = s
+            s.running = false
+            s.listenFD = -1
+            return prev
+        }
+        guard snapshot.listenFD >= 0 else { return }
+        _ = Darwin.shutdown(snapshot.listenFD, SHUT_RDWR)
+        _ = Darwin.close(snapshot.listenFD)
+
+        // Remove socket ONLY if it is still the exact S_IFSOCK inode we bound
+        if let parentCanonical = try? Self.canonicalDirectoryURL(socketURL.deletingLastPathComponent()) {
+            let finalPath = parentCanonical.appendingPathComponent(socketURL.lastPathComponent).path
+            var st = stat()
+            if lstat(finalPath, &st) == 0,
+               (st.st_mode & S_IFMT) == S_IFSOCK,
+               st.st_dev == snapshot.boundDev,
+               st.st_ino == snapshot.boundIno {
+                _ = Darwin.unlink(finalPath)
+            }
+        }
+    }
+
+    // MARK: - Accept & Client Handling
+
+    private func runAcceptLoop(listenFD: Int32) {
+        while isRunning {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if !isRunning || err == EBADF || err == EINVAL { break }
+                Thread.sleep(forTimeInterval: 0.02)
+                continue
+            }
+            _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
+
+            // Same-UID peer verification (getpeereid == geteuid())
+            guard let peerUID = peerUIDProvider(clientFD), peerUID == geteuid() else {
+                _ = Darwin.close(clientFD)
+                continue
+            }
+
+            // Concurrency cap to prevent thread/FD exhaustion
+            guard connectionSemaphore.wait(timeout: .now()) == .success else {
+                let busyResp = PasteInteropResponse.fallback(reason: "Interop server busy").encodedLineData()
+                Self.writeAll(fd: clientFD, data: busyResp)
+                _ = Darwin.shutdown(clientFD, SHUT_WR)
+                _ = Darwin.close(clientFD)
+                continue
+            }
+
+            let sem = connectionSemaphore
+            let handler = self.handler
+            let maxBytes = self.maxFrameBytes
+            let timeoutSec = self.readTimeoutSeconds
+            Task.detached(priority: .userInitiated) {
+                defer {
+                    _ = Darwin.close(clientFD)
+                    sem.signal()
+                }
+                await Self.handleClient(
+                    fd: clientFD,
+                    maxFrameBytes: maxBytes,
+                    readTimeoutSeconds: timeoutSec,
+                    handler: handler
+                )
+            }
+        }
+    }
+
+    private static func handleClient(
+        fd: Int32,
+        maxFrameBytes: Int,
+        readTimeoutSeconds: Int,
+        handler: RequestHandler
+    ) async {
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var rcvTimeout = timeval(tv_sec: readTimeoutSeconds, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+        var sndTimeout = timeval(tv_sec: 5, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let readResult = readSingleLineFrame(fd: fd, maxBytes: maxFrameBytes)
+        let response: PasteInteropResponse
+        switch readResult {
+        case .frame(let data):
+            do {
+                let request = try JSONDecoder().decode(PasteInteropRequest.self, from: data)
+                response = await handler(request)
+            } catch {
+                response = .fallback(reason: "Malformed JSON request: \(error.localizedDescription)")
+            }
+        case .tooLarge:
+            response = .fallback(reason: "Request frame exceeds \(maxFrameBytes) bytes limit")
+        case .timedOut:
+            response = .fallback(reason: "Request read timed out")
+        case .empty:
+            response = .fallback(reason: "Empty request frame")
+        case .ioError(let code):
+            response = .fallback(reason: "Socket read error (\(code))")
+        }
+
+        let payload = response.encodedLineData()
+        writeAll(fd: fd, data: payload)
+        _ = Darwin.shutdown(fd, SHUT_WR)
+    }
+
+    private enum FrameReadResult {
+        case frame(Data)
+        case tooLarge
+        case timedOut
+        case empty
+        case ioError(Int32)
+    }
+
+    private static func readSingleLineFrame(fd: Int32, maxBytes: Int) -> FrameReadResult {
+        var collected = Data()
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = buf.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { return .timedOut }
+                return .ioError(err)
+            }
+            if n == 0 { break }
+            if let newlineIdx = buf[0..<n].firstIndex(of: 0x0A) {
+                let sliceLen = newlineIdx
+                if collected.count + sliceLen > maxBytes {
+                    return .tooLarge
+                }
+                collected.append(contentsOf: buf[0..<sliceLen])
+                break
+            }
+            if collected.count + n > maxBytes {
+                return .tooLarge
+            }
+            collected.append(contentsOf: buf[0..<n])
+        }
+        // Strip optional trailing '\r'
+        if collected.last == 0x0D {
+            collected.removeLast()
+        }
+        guard !collected.isEmpty else { return .empty }
+        return .frame(collected)
+    }
+
+    private static func writeAll(fd: Int32, data: Data) {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                if n == 0 { return }
+                written += n
+            }
+        }
+    }
+
+    private static func bindUnixSocket(fd: Int32, path: String) throws {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count < capacity else {
+            throw NexusDroidError.invalidConfig("Unix socket path exceeds \(capacity - 1) bytes")
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, b) in bytes.enumerated() {
+                raw[i] = b
+            }
+        }
+        let addrLen = socklen_t(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + bytes.count + 1)
+        addr.sun_len = UInt8(min(Int(addrLen), 255))
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, addrLen)
+            }
+        }
+        guard rc == 0 else {
+            let err = errno
+            throw NexusDroidError.commandFailed(
+                command: "interop.bind",
+                exitCode: err,
+                stderr: String(cString: strerror(err))
+            )
+        }
+    }
+
+    /// Validates that `parentDir` exists (creating with `0700` if absent), is NOT a symlink,
+    /// is owned by `geteuid()`, and has strict `0700` permissions.
+    public static func prepareSecureParentDirectory(_ parentDir: URL) throws -> URL {
+        let fm = FileManager.default
+        var st = stat()
+        if lstat(parentDir.path, &st) != 0 {
+            if errno == ENOENT {
+                try fm.createDirectory(
+                    at: parentDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } else {
+                let err = errno
+                throw NexusDroidError.commandFailed(
+                    command: "interop.lstat-parent",
+                    exitCode: err,
+                    stderr: String(cString: strerror(err))
+                )
+            }
+            guard lstat(parentDir.path, &st) == 0 else {
+                throw NexusDroidError.verificationFailed("Parent directory disappeared after creation")
+            }
+        }
+
+        guard (st.st_mode & S_IFMT) != S_IFLNK else {
+            throw NexusDroidError.verificationFailed(
+                "Refusing symlinked interop parent directory '\(parentDir.path)'"
+            )
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw NexusDroidError.verificationFailed(
+                "Interop parent path '\(parentDir.path)' is not a directory"
+            )
+        }
+        guard st.st_uid == geteuid() else {
+            throw NexusDroidError.verificationFailed(
+                "Interop parent directory '\(parentDir.path)' is not owned by current user"
+            )
+        }
+        if (st.st_mode & 0o077) != 0 {
+            guard Darwin.chmod(parentDir.path, 0o700) == 0 else {
+                let err = errno
+                throw NexusDroidError.commandFailed(
+                    command: "interop.chmod-parent",
+                    exitCode: err,
+                    stderr: String(cString: strerror(err))
+                )
+            }
+            guard lstat(parentDir.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR,
+                  (st.st_mode & 0o077) == 0 else {
+                throw NexusDroidError.verificationFailed(
+                    "Interop parent directory '\(parentDir.path)' failed 0700 permission verification"
+                )
+            }
+        }
+        return try canonicalDirectoryURL(parentDir)
+    }
+
+    private static func canonicalDirectoryURL(_ dir: URL) throws -> URL {
+        guard let resolved = Darwin.realpath(dir.path, nil) else {
+            return dir.standardizedFileURL
+        }
+        defer { free(resolved) }
+        return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+    }
+}
+
+// MARK: - Lightweight Same-UID UDS Client (Used by CLI & Tests)
+
+public enum PasteInteropUDSClient {
+    public enum SendResult: Equatable, Sendable {
+        /// Pre-submission unavailability (`ENOENT` / `ECONNREFUSED` before any bytes were sent): safe for CLI direct fallback.
+        case unavailable
+        /// Server replied with a single-line JSON payload.
+        case response(Data)
+        /// Connection succeeded and bytes were submitted (or peer closed/timed out without reply): MUST NOT duplicate-execute directly!
+        case ambiguous(String)
+    }
+
+    /// Sends a single-line JSON request to `socketURL` (verifying `0700` parent, `S_IFSOCK`, `0600`, `getpeereid == geteuid()`).
+    /// Distinguishes pre-submission `.unavailable` from post-submission `.ambiguous` so CLI never duplicates delivery.
+    public static func sendDetailed(
+        requestLineData: Data,
+        to socketURL: URL,
+        connectTimeoutMs: Int = 500,
+        readTimeoutMs: Int = 8_000
+    ) throws -> SendResult {
+        let parentDir = socketURL.deletingLastPathComponent()
+        var parentSt = stat()
+        guard lstat(parentDir.path, &parentSt) == 0 else { return .unavailable }
+        guard (parentSt.st_mode & S_IFMT) == S_IFDIR,
+              parentSt.st_uid == geteuid(),
+              (parentSt.st_mode & 0o077) == 0 else {
+            throw NexusDroidError.verificationFailed("Insecure interop parent directory")
+        }
+
+        var sockSt = stat()
+        guard lstat(socketURL.path, &sockSt) == 0 else {
+            if errno == ENOENT { return .unavailable }
+            throw NexusDroidError.commandFailed(command: "interop.client.lstat", exitCode: errno, stderr: String(cString: strerror(errno)))
+        }
+        guard (sockSt.st_mode & S_IFMT) == S_IFSOCK,
+              sockSt.st_uid == geteuid(),
+              (sockSt.st_mode & 0o077) == 0 else {
+            throw NexusDroidError.verificationFailed("Interop socket failed 0600 S_IFSOCK / UID verification")
+        }
+
+        let canonicalParent: String = {
+            guard let ptr = Darwin.realpath(parentDir.path, nil) else { return parentDir.path }
+            defer { free(ptr) }
+            return String(cString: ptr)
+        }()
+        let connectPath = (canonicalParent as NSString).appendingPathComponent(socketURL.lastPathComponent)
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return .unavailable }
+        defer { _ = Darwin.close(fd) }
+
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var sndTV = timeval(tv_sec: max(1, connectTimeoutMs / 1000), tv_usec: __darwin_suseconds_t((connectTimeoutMs % 1000) * 1000))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
+        var rcvTV = timeval(tv_sec: readTimeoutMs / 1000, tv_usec: __darwin_suseconds_t((readTimeoutMs % 1000) * 1000))
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(connectPath.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return .unavailable }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, b) in bytes.enumerated() { raw[i] = b }
+        }
+        let addrLen = socklen_t(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + bytes.count + 1)
+        addr.sun_len = UInt8(min(Int(addrLen), 255))
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, addrLen)
+            }
+        }
+        if rc != 0 {
+            let err = errno
+            if err == ENOENT || err == ECONNREFUSED { return .unavailable }
+            throw NexusDroidError.commandFailed(command: "interop.client.connect", exitCode: err, stderr: String(cString: strerror(err)))
+        }
+
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard Darwin.getpeereid(fd, &peerUID, &peerGID) == 0, peerUID == geteuid() else {
+            throw NexusDroidError.verificationFailed("Interop server peer UID mismatch")
+        }
+
+        var payload = requestLineData
+        if payload.last != 0x0A { payload.append(0x0A) }
+        var writeFailed = false
+        payload.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { writeFailed = true; return }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    writeFailed = true
+                    return
+                }
+                if n == 0 { writeFailed = true; return }
+                sent += n
+            }
+        }
+        if writeFailed {
+            return .ambiguous("Interop UDS write interrupted after connect")
+        }
+        _ = Darwin.shutdown(fd, SHUT_WR)
+
+        var response = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while response.count <= PasteInteropResponse.maxResponseBytes {
+            let n = buf.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .ambiguous("Interop UDS read failed after submission (\(errno))")
+            }
+            if n == 0 { break }
+            response.append(contentsOf: buf[0..<n])
+            if response.contains(0x0A) { break }
+        }
+        guard !response.isEmpty else {
+            return .ambiguous("Interop UDS closed without response after submission")
+        }
+        return .response(response)
+    }
+
+    public static func send(
+        requestLineData: Data,
+        to socketURL: URL,
+        connectTimeoutMs: Int = 500,
+        readTimeoutMs: Int = 8_000
+    ) throws -> Data? {
+        switch try sendDetailed(
+            requestLineData: requestLineData,
+            to: socketURL,
+            connectTimeoutMs: connectTimeoutMs,
+            readTimeoutMs: readTimeoutMs
+        ) {
+        case .response(let data): return data
+        case .unavailable, .ambiguous: return nil
+        }
+    }
+}

@@ -336,6 +336,19 @@ final class DroidViewModel {
             macShortcutBridgeEnabled = started
             accessibilityNotice = started ? nil : shortcutBridge.accessibilityWarning
         }
+        try? service.startInteropBridge { [weak self] notification in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let kind: DroidToast.Kind
+                switch notification.level {
+                case .info: kind = .info
+                case .success: kind = .success
+                case .warning: kind = .warning
+                case .error: kind = .error
+                }
+                self.showToast(notification.message, kind: kind)
+            }
+        }
         guard pollingTask == nil else { return }
         pollingTask = Task { [weak self] in
             guard let self else { return }
@@ -356,6 +369,7 @@ final class DroidViewModel {
         pollingTask = nil
         companionDockManager?.stopTracking()
         companionDockManager = nil
+        service.stopInteropBridge()
     }
 
     func refreshAll() async {

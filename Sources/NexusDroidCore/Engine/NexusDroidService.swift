@@ -66,11 +66,14 @@ public final class NexusDroidService: @unchecked Sendable {
     public let windowTiler: WindowTiler
     public let bootstrapCoordinator: BootstrapCoordinatorActor
     public let assetBootstrap: AssetBootstrapEngine
+    public let pasteInterop: PasteInteropEngine
     public private(set) var startupRecoveryReport: RollbackRecoveryReport?
     public private(set) var startupRecoveryError: String?
 
     private let compositeBootstrapLock = NSLock()
     private var activeCompositeBootstrapTask: Task<BootstrapResult, Error>?
+    private let interopServerLock = NSLock()
+    private var activeInteropServer: InteropBridgeServer?
 
     public init(
         paths: SDKPaths = SDKLocator.detect(),
@@ -89,6 +92,15 @@ public final class NexusDroidService: @unchecked Sendable {
         self.windowTiler = WindowTiler()
         self.bootstrapCoordinator = BootstrapCoordinatorActor(paths: paths)
         self.assetBootstrap = AssetBootstrapEngine(paths: paths)
+        let avdMgr = self.avdManager
+        self.pasteInterop = PasteInteropEngine(
+            adb: self.adb,
+            clipboard: self.clipboard,
+            targetResolver: { targetPID in
+                guard targetPID > 0, targetPID <= Int64(Int32.max) else { return nil }
+                return await avdMgr.resolveRunningTarget(forPID: Int32(targetPID))
+            }
+        )
         self.startupRecoveryReport = nil
         self.startupRecoveryError = nil
 
@@ -796,11 +808,47 @@ public final class NexusDroidService: @unchecked Sendable {
 
     public func startClipboardSync(avdName: String, serial: String, interval: TimeInterval = 0.75) throws {
         try assertMutable(avdName)
-        clipboard.startSync(serial: serial, interval: interval)
+        clipboard.startSync(serial: serial, avdName: avdName, interval: interval)
     }
 
     public func stopClipboardSync() {
         clipboard.stopSync()
+    }
+
+    // MARK: - NemessixPaste / Nexus Paste Local Interop Bridge (`FR-17`)
+
+    /// Starts the local `0600` same-UID Unix Domain Socket server (`<appSupport>/interop.sock`).
+    public func startInteropBridge(
+        onNotification: (@Sendable (PasteInteropNotification) -> Void)? = nil
+    ) throws {
+        pasteInterop.setNotificationHandler(onNotification)
+        interopServerLock.lock()
+        defer { interopServerLock.unlock() }
+        if let existing = activeInteropServer, existing.isRunning {
+            return
+        }
+        let engine = self.pasteInterop
+        let server = InteropBridgeServer(socketURL: paths.interopSocketURL) { request in
+            await engine.deliver(request, allowInProcessAsyncQueue: true).response
+        }
+        try server.start()
+        activeInteropServer = server
+    }
+
+    public func stopInteropBridge() {
+        interopServerLock.lock()
+        let server = activeInteropServer
+        activeInteropServer = nil
+        interopServerLock.unlock()
+        server?.stop()
+        pasteInterop.cancelAllBackgroundTransfers()
+    }
+
+    public func deliverPasteInterop(
+        _ request: PasteInteropRequest,
+        allowAsyncQueue: Bool = true
+    ) async -> PasteInteropResponse {
+        await pasteInterop.deliver(request, allowInProcessAsyncQueue: allowAsyncQueue).response
     }
 
     // MARK: - UX Control Center: Hardware, Keyboard, Recording & Clipboard
@@ -866,9 +914,12 @@ public final class NexusDroidService: @unchecked Sendable {
             let text = try await clipboard.pullAndroidClipboard(serial: serial)
             if !text.isEmpty {
                 await MainActor.run {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    pasteboard.setString(text, forType: .string)
+                    ClipboardPrivacyFilter.writeAndroidOriginTextToPasteboard(
+                        text,
+                        avdName: avdName,
+                        serial: serial,
+                        kind: "text"
+                    )
                 }
             }
             return text
@@ -885,9 +936,12 @@ public final class NexusDroidService: @unchecked Sendable {
             let text = try await clipboard.pullAndroidClipboard(serial: serial)
             if !text.isEmpty {
                 await MainActor.run {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    pasteboard.setString(text, forType: .string)
+                    ClipboardPrivacyFilter.writeAndroidOriginTextToPasteboard(
+                        text,
+                        avdName: avdName,
+                        serial: serial,
+                        kind: "text"
+                    )
                 }
             }
             return text

@@ -849,6 +849,51 @@ public final class AVDManager: @unchecked Sendable {
         return found.serial
     }
 
+    /// Lightweight, bounded running-emulator PID lookup for `nexus.paste.interop.v1` (< 50ms typical;
+    /// avoids full disk AVD scans and 3-second boot probes).
+    public func resolveRunningTarget(forPID pid: Int32) async -> PasteInteropTarget? {
+        guard pid > 0 else { return nil }
+        guard let psRes = try? await runner.run(
+            executable: "/bin/ps",
+            arguments: ["-p", String(pid), "-o", "command="],
+            environment: [:],
+            timeout: 1
+        ), psRes.succeeded else {
+            return nil
+        }
+        let command = psRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerCmd = command.lowercased()
+        guard lowerCmd.contains("qemu-system") || lowerCmd.contains("emulator") else {
+            return nil
+        }
+        var matchedName: String?
+        let parts = command.split(separator: " ")
+        for (idx, part) in parts.enumerated() {
+            if part == "-avd", idx + 1 < parts.count {
+                matchedName = String(parts[idx + 1])
+                break
+            }
+            if part.hasSuffix(".avd") {
+                matchedName = part.replacingOccurrences(of: ".avd", with: "").split(separator: "/").last.map(String.init)
+                break
+            }
+        }
+        guard let avdName = matchedName, !avdName.isEmpty,
+              (try? ProtectedAVDGuard.validateAVDName(avdName)) != nil else {
+            return nil
+        }
+        guard let running = try? await adb.mapRunningAVDs()[avdName] else {
+            return nil
+        }
+        let isProtected = metadata.isProtected(avdName, avdHome: paths.avdHome)
+        return PasteInteropTarget(
+            avdName: avdName,
+            serial: running.serial,
+            pid: pid,
+            isProtected: isProtected
+        )
+    }
+
     private func hostTelemetry() async -> [String: HostProcessTelemetry] {
         guard let result = try? await runner.run(executable: "/bin/ps", arguments: ["-axo", "pid=,rss=,%cpu=,command="], environment: [:], timeout: 10) else { return [:] }
         var answer: [String: HostProcessTelemetry] = [:]
@@ -857,6 +902,8 @@ public final class AVDManager: @unchecked Sendable {
             let fields = text.split(maxSplits: 3, whereSeparator: \.isWhitespace)
             guard fields.count == 4, let pid = Int32(fields[0]), let rssKB = Double(fields[1]), let cpu = Double(fields[2]) else { continue }
             let command = String(fields[3])
+            let lowerCmd = command.lowercased()
+            guard lowerCmd.contains("qemu-system") || lowerCmd.contains("emulator") else { continue }
             let rssMB = rssKB / 1024.0
             var matchedName: String?
             let parts = command.split(separator: " ")
