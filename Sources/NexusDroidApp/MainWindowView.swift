@@ -126,8 +126,17 @@ struct MainWindowView: View {
             CreationWizardView(viewModel: viewModel, localization: localization)
                 .preferredColorScheme(viewModel.appearance.colorScheme)
         }
-        .sheet(isPresented: $viewModel.showSettingsDoctor) {
+        .sheet(isPresented: $viewModel.showSettingsDoctor, onDismiss: {
+            if viewModel.openBootstrapAfterDoctorDismiss {
+                viewModel.openBootstrapAfterDoctorDismiss = false
+                viewModel.showBootstrapWizard = true
+            }
+        }) {
             SettingsDoctorSheet(viewModel: viewModel, localization: localization)
+                .preferredColorScheme(viewModel.appearance.colorScheme)
+        }
+        .sheet(isPresented: $viewModel.showBootstrapWizard) {
+            BootstrapWizardSheet(viewModel: viewModel, localization: localization)
                 .preferredColorScheme(viewModel.appearance.colorScheme)
         }
     }

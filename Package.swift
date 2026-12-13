@@ -44,7 +44,7 @@ let package = Package(
         ),
         .testTarget(
             name: "NexusDroidCoreTests",
-            dependencies: ["NexusDroidCore"],
+            dependencies: ["NexusDroidCore", "NexusDroidCLI"],
             path: "Tests/NexusDroidCoreTests"
         )
     ]

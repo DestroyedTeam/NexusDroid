@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import NexusDroidCore
 import Observation
+import Synchronization
 import SwiftUI
 
 // MARK: - Appearance Preference
@@ -123,6 +124,16 @@ final class DroidViewModel {
     // Sheets & UI State
     var showCreationWizard: Bool = false
     var showSettingsDoctor: Bool = false
+    var showBootstrapWizard: Bool = false
+    var openBootstrapAfterDoctorDismiss: Bool = false
+    var bootstrapPlan: BootstrapPlan? = nil
+    var bootstrapProgress: BootstrapProgressEvent? = nil
+    var isBootstrapping: Bool = false
+    var bootstrapError: String? = nil
+    var bootstrapLastResult: BootstrapResult? = nil
+    var managedAssets: [ManagedAssetStatus] = []
+    var busyAssetIDs: Set<ManagedAssetID> = []
+    var assetDownloadProgress: [ManagedAssetID: Double] = [:]
     var showRightControlRail: Bool = true {
         didSet {
             UserDefaults.standard.set(showRightControlRail, forKey: Self.rightRailStorageKey)
@@ -156,6 +167,21 @@ final class DroidViewModel {
 
     @ObservationIgnored
     private var startTasksByAVD: [String: Task<AVDInstance?, Error>] = [:]
+
+    @ObservationIgnored
+    private var hasEvaluatedFirstRunBootstrap: Bool = false
+
+    @ObservationIgnored
+    private var activeBootstrapTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var doctorRefreshGeneration: UInt64 = 0
+
+    @ObservationIgnored
+    private var bootstrapRunID: UInt64 = 0
+
+    @ObservationIgnored
+    private var lastBootstrapSequence: UInt64 = 0
 
     var appVersion: String {
         NexusDroidVersion.current
@@ -435,11 +461,276 @@ final class DroidViewModel {
     }
 
     func refreshDoctor() {
+        doctorRefreshGeneration &+= 1
+        let generation = doctorRefreshGeneration
         isRefreshingDoctor = true
-        defer { isRefreshingDoctor = false }
-        let report = service.runDoctor()
-        self.doctorReport = report
-        self.installedImages = report.installedImages
+        let svc = self.service
+        Task.detached(priority: .userInitiated) {
+            let report = svc.runDoctor()
+            let images = svc.installedSystemImages()
+            await MainActor.run { [weak self] in
+                guard let self, self.doctorRefreshGeneration == generation else { return }
+                self.isRefreshingDoctor = false
+                self.doctorReport = report
+                self.installedImages = images
+                self.evaluateFirstRunBootstrapIfNeeded(report: report)
+            }
+        }
+    }
+
+    private func evaluateFirstRunBootstrapIfNeeded(report: DoctorReport) {
+        guard !hasEvaluatedFirstRunBootstrap else { return }
+        hasEvaluatedFirstRunBootstrap = true
+        if report.sdkReady && report.jbrDetected {
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.refreshBootstrapPlan()
+            self.showBootstrapWizard = true
+        }
+    }
+
+    // MARK: - Environment Bootstrap & Managed Assets
+
+    func refreshBootstrapPlan(options: BootstrapOptions = .init()) async {
+        let plan = await service.auditBootstrap(options: options)
+        self.bootstrapPlan = plan
+    }
+
+    func refreshManagedAssets() async {
+        let statuses = await service.listManagedAssets()
+        self.managedAssets = statuses
+    }
+
+    func runBootstrap(
+        options: BootstrapOptions,
+        assetIDs: [ManagedAssetID] = [],
+        customAssetMirrorPrefix: String? = nil
+    ) async {
+        guard !isBootstrapping else { return }
+        isBootstrapping = true
+        bootstrapError = nil
+        bootstrapLastResult = nil
+        bootstrapProgress = nil
+        bootstrapRunID &+= 1
+        lastBootstrapSequence = 0
+        let capturedRunID = bootstrapRunID
+        let sequence = Atomic<UInt64>(0)
+
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.bootstrapRunID == capturedRunID {
+                    self.activeBootstrapTask = nil
+                }
+            }
+            guard let self = self else { return }
+            do {
+                let result = try await self.service.runBootstrap(
+                    options: options,
+                    assetIDs: assetIDs,
+                    customAssetMirrorPrefix: customAssetMirrorPrefix
+                ) { event in
+                    let seq = sequence.add(1, ordering: .relaxed).newValue
+                    let viewModel = self
+                    Task { @MainActor [weak viewModel] in
+                        guard let viewModel,
+                              capturedRunID == viewModel.bootstrapRunID,
+                              seq > viewModel.lastBootstrapSequence else { return }
+                        viewModel.lastBootstrapSequence = seq
+                        viewModel.bootstrapProgress = BootstrapProgressEvent(
+                            phase: event.phase,
+                            stepIndex: event.stepIndex,
+                            totalSteps: event.totalSteps,
+                            fraction: event.fraction,
+                            message: SecretRedactor.redact(event.message),
+                            bytesDownloaded: event.bytesDownloaded,
+                            bytesTotal: event.bytesTotal
+                        )
+                    }
+                }
+                self.bootstrapLastResult = result
+                self.isBootstrapping = false
+
+                if result.finalPhase == .ready {
+                    self.doctorReport = result.doctorReport
+                    self.installedImages = result.doctorReport.installedImages
+                    self.refreshDoctor()
+                    await self.refreshBootstrapPlan(options: options)
+                    await self.refreshManagedAssets()
+                    await self.refreshInstances(silent: true)
+                    self.showToast(
+                        L10n.tr(
+                            "环境初始化完成，SDK 与 Java 17+ 已就绪",
+                            "Environment bootstrap complete — SDK & Java 17+ ready"
+                        ),
+                        kind: .success
+                    )
+                } else if result.finalPhase == .cancelled {
+                    await self.refreshBootstrapPlan(options: options)
+                    self.showToast(
+                        L10n.tr(
+                            "已取消环境初始化，临时文件已清理",
+                            "Bootstrap cancelled; temporary files cleaned"
+                        ),
+                        kind: .warning
+                    )
+                } else if let msg = result.errorMessage, !msg.isEmpty {
+                    let safe = SecretRedactor.redact(msg)
+                    self.bootstrapError = safe
+                    self.showToast(safe, kind: .error)
+                }
+            } catch is CancellationError {
+                let svc = self.service
+                let refreshed = Task.detached(priority: .userInitiated) { () -> (DoctorReport, [SystemImageInfo]) in
+                    let report = svc.runDoctor()
+                    return (report, svc.installedSystemImages())
+                }
+                self.isBootstrapping = false
+                await self.refreshBootstrapPlan(options: options)
+                let (report, images) = await refreshed.value
+                self.doctorReport = report
+                self.installedImages = images
+                self.showToast(
+                    L10n.tr(
+                        "已取消环境初始化，临时文件已清理",
+                        "Bootstrap cancelled; temporary files cleaned"
+                    ),
+                    kind: .warning
+                )
+            } catch {
+                let svc = self.service
+                let refreshed = Task.detached(priority: .userInitiated) { () -> (DoctorReport, [SystemImageInfo]) in
+                    let report = svc.runDoctor()
+                    return (report, svc.installedSystemImages())
+                }
+                self.isBootstrapping = false
+                let safe = SecretRedactor.redact(error.localizedDescription)
+                self.bootstrapError = safe
+                await self.refreshBootstrapPlan(options: options)
+                let (report, images) = await refreshed.value
+                self.doctorReport = report
+                self.installedImages = images
+                self.showToast(safe, kind: .error)
+            }
+        }
+        activeBootstrapTask = task
+        await task.value
+    }
+
+    func cancelBootstrap() async {
+        activeBootstrapTask?.cancel()
+        await service.cancelBootstrap()
+    }
+
+    func fetchManagedAsset(_ id: ManagedAssetID, customMirrorPrefix: String? = nil) async {
+        guard !busyAssetIDs.contains(id) else { return }
+        busyAssetIDs.insert(id)
+        assetDownloadProgress[id] = 0
+        defer {
+            busyAssetIDs.remove(id)
+            assetDownloadProgress.removeValue(forKey: id)
+        }
+        do {
+            let status = try await service.fetchManagedAsset(
+                id,
+                customMirrorPrefix: customMirrorPrefix
+            ) { [weak self] fraction, _, _ in
+                Task { @MainActor [weak self] in
+                    self?.assetDownloadProgress[id] = min(max(fraction, 0), 1)
+                }
+            }
+            await refreshManagedAssets()
+            refreshDoctor()
+            showToast(
+                L10n.tr(
+                    "已下载并校验 \(status.displayName) (\(status.version))",
+                    "Downloaded & verified \(status.displayName) (\(status.version))"
+                ),
+                kind: .success
+            )
+        } catch is CancellationError {
+            let spec = BuiltInAssetCatalog.spec(for: id)
+            showToast(
+                L10n.tr(
+                    "已取消下载 \(spec.displayName)",
+                    "Cancelled download of \(spec.displayName)"
+                ),
+                kind: .warning
+            )
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func verifyManagedAssets() async {
+        let statuses = await service.verifyManagedAssets()
+        self.managedAssets = statuses
+        let validCount = statuses.filter { $0.installed && $0.checksumValid }.count
+        let mismatchCount = statuses.filter { $0.installed && !$0.checksumValid }.count
+        let totalCount = statuses.count
+        if mismatchCount > 0 {
+            showToast(
+                L10n.tr(
+                    "资产校验完成：\(validCount)/\(totalCount) 通过，\(mismatchCount) 项哈希不匹配",
+                    "Asset verification: \(validCount)/\(totalCount) verified, \(mismatchCount) mismatch"
+                ),
+                kind: .warning
+            )
+        } else {
+            showToast(
+                L10n.tr(
+                    "资产校验完成：\(validCount)/\(totalCount) 已就绪且 SHA-256 一致",
+                    "Asset verification: \(validCount)/\(totalCount) ready & SHA-256 verified"
+                ),
+                kind: validCount == totalCount && totalCount > 0 ? .success : .info
+            )
+        }
+    }
+
+    func removeManagedAsset(_ id: ManagedAssetID) async {
+        guard !busyAssetIDs.contains(id) else { return }
+        busyAssetIDs.insert(id)
+        defer { busyAssetIDs.remove(id) }
+        let spec = BuiltInAssetCatalog.spec(for: id)
+        do {
+            try await service.removeManagedAsset(id)
+            await refreshManagedAssets()
+            refreshDoctor()
+            showToast(
+                L10n.tr(
+                    "已移除托管缓存：\(spec.displayName)",
+                    "Removed managed cache: \(spec.displayName)"
+                ),
+                kind: .info
+            )
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func importManagedAsset(_ id: ManagedAssetID, from url: URL) async {
+        guard !busyAssetIDs.contains(id) else { return }
+        busyAssetIDs.insert(id)
+        defer { busyAssetIDs.remove(id) }
+        do {
+            let status = try await service.importManagedAsset(
+                id,
+                from: url,
+                allowUnverifiedChecksum: false
+            )
+            await refreshManagedAssets()
+            refreshDoctor()
+            showToast(
+                L10n.tr(
+                    "已导入并校验 \(status.displayName)",
+                    "Imported & verified \(status.displayName)"
+                ),
+                kind: .success
+            )
+        } catch {
+            reportError(error)
+        }
     }
 
     func refreshHostClashNodes() {

@@ -64,8 +64,13 @@ public final class NexusDroidService: @unchecked Sendable {
     public let clash: ClashNetworkEngine
     public let clipboard: ClipboardSyncEngine
     public let windowTiler: WindowTiler
+    public let bootstrapCoordinator: BootstrapCoordinatorActor
+    public let assetBootstrap: AssetBootstrapEngine
     public private(set) var startupRecoveryReport: RollbackRecoveryReport?
     public private(set) var startupRecoveryError: String?
+
+    private let compositeBootstrapLock = NSLock()
+    private var activeCompositeBootstrapTask: Task<BootstrapResult, Error>?
 
     public init(
         paths: SDKPaths = SDKLocator.detect(),
@@ -82,6 +87,8 @@ public final class NexusDroidService: @unchecked Sendable {
         self.clash = ClashNetworkEngine(paths: paths, adb: self.adb, runner: runner)
         self.clipboard = ClipboardSyncEngine(adb: self.adb, runner: runner)
         self.windowTiler = WindowTiler()
+        self.bootstrapCoordinator = BootstrapCoordinatorActor(paths: paths)
+        self.assetBootstrap = AssetBootstrapEngine(paths: paths)
         self.startupRecoveryReport = nil
         self.startupRecoveryError = nil
 
@@ -114,9 +121,13 @@ public final class NexusDroidService: @unchecked Sendable {
         try metadataStore.setProtection(avdName: avdName, protected: isProtected)
     }
 
-    private func withProtectedBaselineGate<T>(_ body: () async throws -> T) async throws -> T {
+    private func withProtectedBaselineGate<T>(
+        _ body: () async throws -> T,
+        pathsOverride: SDKPaths? = nil
+    ) async throws -> T {
+        let baselinePaths = pathsOverride ?? effectivePaths()
         let baseline = ProtectedAVDGuard.captureProtectedBaseline(
-            paths: paths,
+            paths: baselinePaths,
             protectedNames: metadataStore.allProtectedAVDNames(in: paths.avdHome)
         )
         do {
@@ -159,7 +170,218 @@ public final class NexusDroidService: @unchecked Sendable {
     // MARK: - Doctor, Recovery & Discovery
 
     public func runDoctor() -> DoctorReport {
-        SDKLocator.runDoctor(paths: paths)
+        SDKLocator.runDoctor(paths: effectivePaths())
+    }
+
+    /// Re-resolves the live SDK paths so a `bootstrap` that just installed a private JRE inside this process is
+    /// reflected immediately (no relaunch). Keeps `paths.javaHome` while its `bin/java` is still executable,
+    /// otherwise re-runs `SDKLocator.detectJavaHome`. An optional `sdkRootOverride` replaces `sdkRoot`.
+    public func effectivePaths(sdkRootOverride: String? = nil) -> SDKPaths {
+        let fm = FileManager.default
+        let javaHome: URL?
+        if let current = paths.javaHome,
+           fm.isExecutableFile(atPath: current.appendingPathComponent("bin/java").path) {
+            javaHome = current
+        } else {
+            javaHome = SDKLocator.detectJavaHome(appSupportDir: paths.appSupportDir)
+        }
+        let sdkRoot: URL
+        if let override = SDKLocator.nonEmptyPath(sdkRootOverride) {
+            sdkRoot = URL(fileURLWithPath: override, isDirectory: true).standardizedFileURL
+        } else {
+            sdkRoot = paths.sdkRoot
+        }
+        return SDKPaths(
+            sdkRoot: sdkRoot,
+            avdHome: paths.avdHome,
+            javaHome: javaHome,
+            hostClashConfigURL: paths.hostClashConfigURL,
+            stagingAssetsDir: paths.stagingAssetsDir,
+            mumuBackupURL: paths.mumuBackupURL,
+            appSupportDir: paths.appSupportDir
+        )
+    }
+
+    // MARK: - Zero-Android-Studio Bootstrap & Managed Assets
+
+    /// Read-only audit of the host (JRE, cmdline-tools, platform-tools, emulator, optional system image).
+    public func auditBootstrap(options: BootstrapOptions = .init()) async -> BootstrapPlan {
+        await bootstrapCoordinator.auditAndPlan(options: options)
+    }
+
+    /// Runs the bootstrap coordinator (and optionally fetches managed assets) inside the protected-AVD baseline gate.
+    public func runBootstrap(
+        options: BootstrapOptions = .init(),
+        assetIDs: [ManagedAssetID] = [],
+        customAssetMirrorPrefix: String? = nil,
+        onProgress: BootstrapProgressHandler? = nil
+    ) async throws -> BootstrapResult {
+        let targetPaths = effectivePaths(sdkRootOverride: options.sdkRootOverride)
+        let task: Task<BootstrapResult, Error> = try {
+            compositeBootstrapLock.lock()
+            defer { compositeBootstrapLock.unlock() }
+            guard activeCompositeBootstrapTask == nil else { throw BootstrapError.alreadyRunning }
+            let task = Task<BootstrapResult, Error> {
+                try await self.performCompositeBootstrap(
+                    options: options,
+                    assetIDs: assetIDs,
+                    customAssetMirrorPrefix: customAssetMirrorPrefix,
+                    onProgress: onProgress,
+                    targetPaths: targetPaths
+                )
+            }
+            activeCompositeBootstrapTask = task
+            return task
+        }()
+        defer {
+            compositeBootstrapLock.withLock {
+                if activeCompositeBootstrapTask == task {
+                    activeCompositeBootstrapTask = nil
+                }
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    public func cancelBootstrap() async {
+        let activeTask = compositeBootstrapLock.withLock { activeCompositeBootstrapTask }
+        activeTask?.cancel()
+        await bootstrapCoordinator.cancel()
+    }
+
+    private func performCompositeBootstrap(
+        options: BootstrapOptions,
+        assetIDs: [ManagedAssetID],
+        customAssetMirrorPrefix: String?,
+        onProgress: BootstrapProgressHandler?,
+        targetPaths: SDKPaths
+    ) async throws -> BootstrapResult {
+        try await withProtectedBaselineGate({
+            let proxyConfig: BootstrapProxyConfig? = try {
+                if let raw = options.proxyURL,
+                   !raw.trimmingCharacters(in: .whitespaces).isEmpty {
+                    return try BootstrapProxyConfig.parse(raw)
+                }
+                return BootstrapProxyConfig.detectFromEnvironmentOrSystem()
+            }()
+
+            let base = try await bootstrapCoordinator.runBootstrap(options: options, onProgress: onProgress)
+            guard !assetIDs.isEmpty else { return base }
+
+            var requested: [ManagedAssetID] = []
+            for id in assetIDs where !requested.contains(id) { requested.append(id) }
+
+            let existing = await assetBootstrap.listStatuses()
+            var reused: [String] = base.reusedComponents
+            var toFetch: [ManagedAssetID] = []
+            for id in requested {
+                if !options.forceReinstall,
+                   let status = existing.first(where: { $0.id == id }),
+                   status.installed, status.source == "managed", status.checksumValid {
+                    reused.append("asset:\(id.rawValue)")
+                } else {
+                    toFetch.append(id)
+                }
+            }
+
+            var installed: [String] = base.installedComponents
+            if !toFetch.isEmpty {
+                let totalSteps = BootstrapCoordinatorActor.totalSteps
+                let count = toFetch.count
+                let fetched = try await assetBootstrap.fetchAssets(
+                    toFetch,
+                    customMirrorPrefix: customAssetMirrorPrefix,
+                    proxyConfig: proxyConfig
+                ) { id, fraction, received, total in
+                    onProgress?(
+                        BootstrapProgressEvent(
+                            phase: .ready,
+                            stepIndex: totalSteps,
+                            totalSteps: totalSteps,
+                            fraction: 1.0,
+                            message: "Managed asset \(id.rawValue) (\(count) queued): \(Int((max(0, min(1, fraction))) * 100))%",
+                            bytesDownloaded: received,
+                            bytesTotal: total > 0 ? total : nil
+                        )
+                    )
+                }
+                installed.append(contentsOf: fetched.map { "asset:\($0.id.rawValue)" })
+            }
+
+            let refreshedPaths = self.effectivePaths(sdkRootOverride: options.sdkRootOverride)
+            let report = SDKLocator.runDoctor(paths: refreshedPaths)
+            return BootstrapResult(
+                finalPhase: base.finalPhase,
+                installedComponents: installed,
+                reusedComponents: reused,
+                sdkRoot: base.sdkRoot,
+                javaHome: base.javaHome,
+                doctorReport: report,
+                errorMessage: base.errorMessage
+            )
+        }, pathsOverride: targetPaths)
+    }
+
+    public func listManagedAssets() async -> [ManagedAssetStatus] {
+        await assetBootstrap.listStatuses()
+    }
+
+    public func verifyManagedAssets() async -> [ManagedAssetStatus] {
+        await assetBootstrap.verifyAll()
+    }
+
+    public func fetchManagedAsset(
+        _ id: ManagedAssetID,
+        customMirrorPrefix: String? = nil,
+        proxyConfig: BootstrapProxyConfig? = nil,
+        onProgress: (@Sendable (Double, Int64, Int64) -> Void)? = nil
+    ) async throws -> ManagedAssetStatus {
+        let resolvedProxy = proxyConfig ?? BootstrapProxyConfig.detectFromEnvironmentOrSystem()
+        return try await withProtectedBaselineGate {
+            try await assetBootstrap.fetchAsset(
+                id,
+                customMirrorPrefix: customMirrorPrefix,
+                proxyConfig: resolvedProxy,
+                onProgress: onProgress
+            )
+        }
+    }
+
+    public func fetchManagedAssets(
+        _ ids: [ManagedAssetID],
+        customMirrorPrefix: String? = nil,
+        proxyConfig: BootstrapProxyConfig? = nil,
+        onProgress: (@Sendable (ManagedAssetID, Double, Int64, Int64) -> Void)? = nil
+    ) async throws -> [ManagedAssetStatus] {
+        let resolvedProxy = proxyConfig ?? BootstrapProxyConfig.detectFromEnvironmentOrSystem()
+        return try await withProtectedBaselineGate {
+            try await assetBootstrap.fetchAssets(
+                ids,
+                customMirrorPrefix: customMirrorPrefix,
+                proxyConfig: resolvedProxy,
+                onProgress: onProgress
+            )
+        }
+    }
+
+    public func importManagedAsset(
+        _ id: ManagedAssetID,
+        from sourceURL: URL,
+        allowUnverifiedChecksum: Bool = false
+    ) async throws -> ManagedAssetStatus {
+        try await withProtectedBaselineGate {
+            try await assetBootstrap.importLocalAsset(id, from: sourceURL, allowUnverifiedChecksum: allowUnverifiedChecksum)
+        }
+    }
+
+    public func removeManagedAsset(_ id: ManagedAssetID) async throws {
+        try await withProtectedBaselineGate {
+            try await assetBootstrap.removeAsset(id)
+        }
     }
 
     public func recoverPendingJournals() throws -> RollbackRecoveryReport {
@@ -365,12 +587,22 @@ public final class NexusDroidService: @unchecked Sendable {
     }
 
     @discardableResult
-    public func rootInstance(avdName: String, serial: String? = nil, hardware: HardwareSpec) async throws -> URL {
+    public func rootInstance(
+        avdName: String,
+        serial: String? = nil,
+        hardware: HardwareSpec,
+        allowUnverifiedAsset: Bool = false
+    ) async throws -> URL {
         try assertJournalHealthy()
         try assertMutable(avdName)
         let verified = try await verifiedSerial(for: avdName, expectedSerial: serial)
         return try await withProtectedBaselineGate {
-            let url = try await magisk.rootAVD(avdName: avdName, serial: verified, hardware: hardware)
+            let url = try await magisk.rootAVD(
+                avdName: avdName,
+                serial: verified,
+                hardware: hardware,
+                allowUnverifiedAsset: allowUnverifiedAsset
+            )
             var meta = metadataStore.load(avdName: avdName)
             meta.rootEnabled = true
             try metadataStore.save(meta)
@@ -378,10 +610,10 @@ public final class NexusDroidService: @unchecked Sendable {
         }
     }
 
-    public func grantShellPermanentRoot(avdName: String) async throws {
+    public func grantShellPermanentRoot(avdName: String, allowUnverifiedAsset: Bool = false) async throws {
         try assertMutable(avdName)
         let serial = try await runningSerial(for: avdName)
-        try await magisk.grantShellPermanentRoot(serial: serial)
+        try await magisk.grantShellPermanentRoot(serial: serial, allowUnverifiedAsset: allowUnverifiedAsset)
     }
 
     public func setZygiskEnabled(avdName: String, enabled: Bool) async throws {
