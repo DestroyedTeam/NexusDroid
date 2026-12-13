@@ -1,10 +1,10 @@
 import AppKit
+import Darwin
 import Foundation
 import NexusDroidCore
 import Observation
 import Synchronization
 import SwiftUI
-import UniformTypeIdentifiers
 
 // MARK: - Appearance Preference
 
@@ -247,8 +247,8 @@ final class DroidViewModel {
                 onInstallAPK: { [weak self] name, urls in
                     self?.confirmInstallation(name, urls: urls)
                 },
-                onPushFiles: { [weak self] name, urls in
-                    Task { await self?.pushFilesToInstance(avdName: name, urls: urls) }
+                onPushFiles: { [weak self] name, urls, deleteTemps in
+                    Task { await self?.pushFilesToInstance(avdName: name, urls: urls, deleteSourceTempFiles: deleteTemps) }
                 },
                 onTakeScreenshot: { [weak self] name, copy in
                     guard let self, let instance = self.managedInstance(name) else { return }
@@ -258,11 +258,16 @@ final class DroidViewModel {
                     guard let self, let instance = self.managedInstance(name) else { return }
                     Task { await self.toggleScreenRecording(for: instance) }
                 },
+                isRecordingProvider: { [weak self] name in self?.recordingAVDs.contains(name) ?? false },
                 onQuickSnapshot: { [weak self] name in
                     guard let self, let instance = self.managedInstance(name) else { return }
                     Task { await self.quickSnapshot(for: instance) }
                 },
                 onSwitchToClassicQt: { [weak self] name in self?.switchInstanceToClassicQt(avdName: name) },
+                onToggleRightQuickRail: { [weak self] enabled in
+                    self?.updateMirroringPreferences { $0.showRightQuickRail = enabled }
+                },
+                onWindowHidden: { [weak self] name in self?.attachments.removeValue(forKey: name)?.cancel() },
                 onToast: { [weak self] message, warning in self?.showToast(message, kind: warning ? .warning : .info) }
             )
         )
@@ -453,7 +458,7 @@ final class DroidViewModel {
         for task in attachments.values { task.cancel() }
         attachments.removeAll()
         serverFetch?.cancel()
-        mirroringWindowManager.closeAllWindows()
+        mirroringWindowManager.closeAllWindows(forTermination: true)
         service.stopInteropBridge()
         if let obs = willTerminateObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -508,6 +513,10 @@ final class DroidViewModel {
                     }
                 }
 
+                if item.isProtected || (!bootingAVDs.contains(item.name) && (copy.state == .stopped || copy.state == .error)) {
+                    closeMirroring(item.name)
+                }
+                mirroringWindowManager.updateProtection(for: item.name, isProtected: item.isProtected)
                 if copy.state == .running, let cachedEgress = egressByAVD[item.name] {
                     copy.egress = cachedEgress
                 }
@@ -518,6 +527,9 @@ final class DroidViewModel {
             }
             if self.instances != merged {
                 self.instances = merged
+            }
+            for orphanName in mirroringWindowManager.openAVDNames.subtracting(merged.map(\.name)) {
+                closeMirroring(orphanName)
             }
 
             if mirroringPreferences.displayBackend == .classicQtWindow {
@@ -907,71 +919,49 @@ final class DroidViewModel {
 
     private func confirmInstallation(_ name: String, urls: [URL]) {
         guard let instance = managedInstance(name), !urls.isEmpty else { return }
+        for url in urls {
+            var info = stat()
+            guard url.isFileURL, url.pathExtension.lowercased() == "apk",
+                  Darwin.lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                showToast(L10n.tr("请选择普通 APK 文件，不支持符号链接或目录。",
+                                  "Select regular APK files, not symlinks or directories."), kind: .warning)
+                return
+            }
+        }
         let alert = NSAlert()
         alert.messageText = L10n.tr("安装到 \(instance.effectiveDisplayName)？", "Install on \(instance.effectiveDisplayName)?")
         alert.informativeText = urls.map(\.lastPathComponent).joined(separator: "\n")
         alert.addButton(withTitle: L10n.tr("安装", "Install"))
         alert.addButton(withTitle: L10n.tr("取消", "Cancel"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        Task { await installAPKs(for: instance, urls: urls) }
+        let confirm: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self, let current = self.managedInstance(name) else { return }
+            Task { await self.installAPKs(for: current, urls: urls) }
+        }
+        if let targetWindow = NSApp.keyWindow ?? NSApp.mainWindow {
+            alert.beginSheetModal(for: targetWindow, completionHandler: confirm)
+        } else {
+            Task { @MainActor in confirm(alert.runModal()) }
+        }
     }
 
-    func pushFilesToInstance(avdName: String, urls: [URL]) async {
-        guard managedInstance(avdName)?.state == .running, !urls.isEmpty else { return }
-        let adb = service.adb
+    func pushFilesToInstance(avdName: String, urls: [URL], deleteSourceTempFiles: Bool = false) async {
         do {
-            try service.assertMutable(avdName)
-            let serial = try await service.runningSerial(for: avdName)
-            for url in urls {
-                guard url.isFileURL else {
-                    throw CocoaError(.fileReadUnsupportedScheme)
-                }
-                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                guard values.isRegularFile == true, values.isSymbolicLink != true else {
-                    throw NexusDroidError.invalidConfig("Only regular non-symlink files can be pushed to the emulator")
-                }
-                // Core's runADB is internal. Use the same runner, SDK and environment.
-                func runADB(_ arguments: [String]) async throws {
-                    try Task.checkCancellation()
-                    guard managedInstance(avdName)?.state == .running else { throw NexusDroidError.avdNotRunning(avdName) }
-                    let result = try await adb.runner.run(executable: adb.paths.adbURL.path,
-                                                          arguments: ["-s", serial] + arguments,
-                                                          environment: adb.paths.baseEnvironment, timeout: 120)
-                    guard result.succeeded else { throw CocoaError(.fileWriteUnknown) }
-                }
-                let rawName = url.lastPathComponent
-                let cleanedName = rawName.unicodeScalars.map { scalar -> Character in
-                    if scalar == "/" || scalar == "\\" || scalar.value < 0x20 || scalar.value == 0x7F {
-                        return "_"
-                    }
-                    return Character(scalar)
-                }
-                var safeName = String(cleanedName).replacingOccurrences(of: "..", with: "_")
-                if safeName.isEmpty || safeName == "." || safeName == "_" {
-                    safeName = "file-\(UUID().uuidString.prefix(8))"
-                }
-                let image = UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
-                let directory = image ? "/sdcard/Pictures/NexusDroid/" : "/sdcard/Download/NexusDroid/"
-                let remote = directory + safeName
-                try await runADB(["shell", "mkdir", "-p", directory])
-                try await runADB(["push", url.path, remote])
-                let uri = URL(fileURLWithPath: remote).absoluteString
-                let escapedURI = uri.replacingOccurrences(of: "'", with: "'\\''")
-                try await runADB(["shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d '\(escapedURI)'"])
-            }
-            showToast(L10n.tr("已发送 \(urls.count) 个文件", "Sent \(urls.count) files"), kind: .success)
+            let paths = try await service.pushFilesToInstance(
+                avdName: avdName, urls: urls, deleteSourceTempFiles: deleteSourceTempFiles
+            )
+            showToast(L10n.tr("已发送 \(paths.count) 个文件", "Sent \(paths.count) files"), kind: .success)
         } catch {
             reportError(error)
         }
     }
 
     func canOpenScreen(_ instance: AVDInstance) -> Bool {
-        instance.state == .running && (mirroringPreferences.displayBackend != .classicQtWindow ||
+        instance.state == .running && !instance.isProtected && (mirroringPreferences.displayBackend != .classicQtWindow ||
             instance.hardware.headless || mirroringWindowManager.hasWindow(for: instance.name))
     }
 
     func openMirroringWindow(for instance: AVDInstance) {
-        guard instance.state == .running, !stoppingAVDs.contains(instance.name) else { return }
+        guard instance.state == .running, !instance.isProtected, !stoppingAVDs.contains(instance.name) else { return }
         mirroringWindowManager.openWindow(for: instance.name, displayName: instance.effectiveDisplayName,
                                           isProtected: instance.isProtected, startInBootingMode: false)
         attachMirroring(instance)
@@ -1173,6 +1163,7 @@ final class DroidViewModel {
         }
         let label = L10n.tr("正在删除 \(instance.name)…", "Deleting \(instance.name)…")
         let ok = await withBusy(avdName: instance.name, message: label) {
+            closeMirroring(instance.name)
             try await service.deleteInstance(avdName: instance.name)
             return true
         }
@@ -1295,6 +1286,8 @@ final class DroidViewModel {
     func setProtection(avdName: String, protected isProtected: Bool) async {
         do {
             try service.setProtection(avdName: avdName, protected: isProtected)
+            if isProtected { closeMirroring(avdName) }
+            mirroringWindowManager.updateProtection(for: avdName, isProtected: isProtected)
             refreshDoctor()
             await refreshInstances(silent: true)
             showToast(
@@ -1413,6 +1406,9 @@ final class DroidViewModel {
         }
         await refreshInstances(silent: true)
         if ok == true {
+            if let updated = instances.first(where: { $0.name == instance.name }) {
+                mirroringWindowManager.updateDisplayName(for: instance.name, displayName: updated.effectiveDisplayName)
+            }
             let msg = instance.state == .running
                 ? L10n.tr("设备身份已持久化并应用（resetprop）", "Device identity persisted & applied (resetprop)")
                 : L10n.tr("设备身份已保存，启动并 Root 后自动生效", "Device identity saved for next rooted boot")

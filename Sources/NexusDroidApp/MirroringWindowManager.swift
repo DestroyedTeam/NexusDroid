@@ -8,21 +8,27 @@ final class MirroringWindowManager {
     struct Actions {
         let onStopInstance: @MainActor (String) -> Void
         let onInstallAPK: @MainActor (String, [URL]) -> Void
-        let onPushFiles: @MainActor (String, [URL]) -> Void
+        let onPushFiles: @MainActor (String, [URL], Bool) -> Void // (avdName, urls, deleteSourceTempFiles)
         let onTakeScreenshot: @MainActor (String, Bool) -> Void // (avdName, copyToClipboard)
         let onToggleRecording: @MainActor (String) -> Void
+        let isRecordingProvider: @MainActor (String) -> Bool
         let onQuickSnapshot: @MainActor (String) -> Void
         let onSwitchToClassicQt: @MainActor (String) -> Void
+        let onToggleRightQuickRail: @MainActor (Bool) -> Void
+        let onWindowHidden: @MainActor (String) -> Void
         let onToast: @MainActor (String, Bool) -> Void // (message, isWarning)
 
         init(
             onStopInstance: @escaping @MainActor (String) -> Void,
             onInstallAPK: @escaping @MainActor (String, [URL]) -> Void,
-            onPushFiles: @escaping @MainActor (String, [URL]) -> Void,
+            onPushFiles: @escaping @MainActor (String, [URL], Bool) -> Void,
             onTakeScreenshot: @escaping @MainActor (String, Bool) -> Void,
             onToggleRecording: @escaping @MainActor (String) -> Void,
+            isRecordingProvider: @escaping @MainActor (String) -> Bool,
             onQuickSnapshot: @escaping @MainActor (String) -> Void,
             onSwitchToClassicQt: @escaping @MainActor (String) -> Void,
+            onToggleRightQuickRail: @escaping @MainActor (Bool) -> Void,
+            onWindowHidden: @escaping @MainActor (String) -> Void,
             onToast: @escaping @MainActor (String, Bool) -> Void
         ) {
             self.onStopInstance = onStopInstance
@@ -30,8 +36,11 @@ final class MirroringWindowManager {
             self.onPushFiles = onPushFiles
             self.onTakeScreenshot = onTakeScreenshot
             self.onToggleRecording = onToggleRecording
+            self.isRecordingProvider = isRecordingProvider
             self.onQuickSnapshot = onQuickSnapshot
             self.onSwitchToClassicQt = onSwitchToClassicQt
+            self.onToggleRightQuickRail = onToggleRightQuickRail
+            self.onWindowHidden = onWindowHidden
             self.onToast = onToast
         }
     }
@@ -42,6 +51,7 @@ final class MirroringWindowManager {
 
     private var controllersByAVD: [String: MirroringWindowController] = [:]
     private var orderedAVDNames: [String] = []
+    private nonisolated(unsafe) var keyWindowObserver: (any NSObjectProtocol)?
 
     private(set) var activeAVDName: String?
 
@@ -53,6 +63,27 @@ final class MirroringWindowManager {
         self.service = service
         self.preferencesProvider = preferencesProvider
         self.actions = actions
+
+        self.keyWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let window = NSApp.keyWindow {
+                    self.handleAnyWindowDidBecomeKey(window)
+                } else {
+                    self.recomputeActiveWindow(clearingIfNoKeyMirror: false)
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let observer = keyWindowObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     // MARK: - Queries
@@ -64,6 +95,14 @@ final class MirroringWindowManager {
                 .filter { $0.isWindowVisible || $0.isBooting }
                 .map(\.avdName)
         )
+    }
+
+    /// True when a managed `MirroringNSWindow` or one of its child popovers/sheets is currently key.
+    var hasFocusedMirroringWindow: Bool {
+        guard let mirror = managedMirroringWindow(for: NSApp.keyWindow) else {
+            return false
+        }
+        return mirror.isVisible && !mirror.isMiniaturized
     }
 
     /// All currently visible native mirroring `NSWindow` instances in deterministic creation order (for `WindowTiler`).
@@ -101,7 +140,7 @@ final class MirroringWindowManager {
             isProtected: isProtected,
             startInBootingMode: startInBootingMode
         )
-        recomputeActiveWindow()
+        recomputeActiveWindow(clearingIfNoKeyMirror: false)
     }
 
     func attachAndStartStreaming(
@@ -120,7 +159,7 @@ final class MirroringWindowManager {
                 isProtected: isProtected,
                 startInBootingMode: true
             )
-            recomputeActiveWindow()
+            recomputeActiveWindow(clearingIfNoKeyMirror: false)
         }
         await controller.attachAndStartStreaming(
             displayName: displayName,
@@ -132,6 +171,10 @@ final class MirroringWindowManager {
         controllersByAVD[avdName]?.updateDisplayName(displayName)
     }
 
+    func updateProtection(for avdName: String, isProtected: Bool) {
+        controllersByAVD[avdName]?.updateProtection(isProtected)
+    }
+
     func updatePreferences(_ preferences: MirroringPreferences) {
         for controller in controllersByAVD.values {
             controller.applyPreferences(preferences)
@@ -141,16 +184,16 @@ final class MirroringWindowManager {
     func closeWindow(for avdName: String) {
         guard let controller = controllersByAVD.removeValue(forKey: avdName) else { return }
         orderedAVDNames.removeAll { $0 == avdName }
-        controller.forceTeardownAndClose()
-        recomputeActiveWindow()
+        controller.forceTeardownAndClose(forTermination: false)
+        recomputeActiveWindow(clearingIfNoKeyMirror: activeAVDName == avdName)
     }
 
-    func closeAllWindows() {
+    func closeAllWindows(forTermination: Bool = false) {
         let allControllers = Array(controllersByAVD.values)
         controllersByAVD.removeAll()
         orderedAVDNames.removeAll()
         for controller in allControllers {
-            controller.forceTeardownAndClose()
+            controller.forceTeardownAndClose(forTermination: forTermination)
         }
         activeAVDName = nil
         service.setActiveMirroringAVDName(nil)
@@ -163,7 +206,7 @@ final class MirroringWindowManager {
             controller.sendHardwareAction(action)
             return
         }
-        if let keyMirror = NSApp.keyWindow as? MirroringNSWindow,
+        if let keyMirror = managedMirroringWindow(for: NSApp.keyWindow),
            let controller = controllersByAVD[keyMirror.avdName],
            controller.isWindowVisible {
             controller.sendHardwareAction(action)
@@ -184,7 +227,7 @@ final class MirroringWindowManager {
         } else {
             windows.last?.makeKeyAndOrderFront(nil)
         }
-        recomputeActiveWindow()
+        recomputeActiveWindow(clearingIfNoKeyMirror: false)
     }
 
     // MARK: - Internal Helpers
@@ -215,16 +258,19 @@ final class MirroringWindowManager {
             self?.handleWindowDidBecomeKey(name)
         }
         controller.onWindowDidResignKey = { [weak self] _ in
-            self?.recomputeActiveWindow()
+            self?.handleWindowDidResignKey()
         }
-        controller.onWindowDidHide = { [weak self] _ in
-            self?.recomputeActiveWindow()
+        controller.onWindowDidHide = { [weak self] name in
+            self?.handleWindowHiddenOrMiniaturized(name)
+        }
+        controller.onWindowDidMiniaturize = { [weak self] name in
+            self?.handleWindowHiddenOrMiniaturized(name)
         }
         controller.onWindowDidClose = { [weak self] name in
             guard let self else { return }
             self.controllersByAVD.removeValue(forKey: name)
             self.orderedAVDNames.removeAll { $0 == name }
-            self.recomputeActiveWindow()
+            self.recomputeActiveWindow(clearingIfNoKeyMirror: self.activeAVDName == name)
         }
 
         controllersByAVD[avdName] = controller
@@ -232,25 +278,86 @@ final class MirroringWindowManager {
         return controller
     }
 
+    /// Resolves a managed `MirroringNSWindow` directly or through its `parent` / `sheetParent` chain
+    /// (so child `⋯` `NSPopover` windows and `NSOpenPanel` sheets preserve the parent mirror's focus).
+    private func managedMirroringWindow(for window: NSWindow?) -> MirroringNSWindow? {
+        var current = window
+        var depth = 0
+        while let candidate = current, depth < 6 {
+            if let mirror = candidate as? MirroringNSWindow,
+               let controller = controllersByAVD[mirror.avdName],
+               controller.window === mirror {
+                return mirror
+            }
+            current = candidate.parent ?? candidate.sheetParent
+            depth += 1
+        }
+        return nil
+    }
+
+    private func handleAnyWindowDidBecomeKey(_ window: NSWindow) {
+        if let mirror = managedMirroringWindow(for: window),
+           mirror.isVisible,
+           !mirror.isMiniaturized {
+            activeAVDName = mirror.avdName
+            service.setActiveMirroringAVDName(mirror.avdName)
+        } else {
+            // Focus moved to another in-app window (e.g. Control Center / Settings) -> clear active mirror target.
+            activeAVDName = nil
+            service.setActiveMirroringAVDName(nil)
+        }
+    }
+
     private func handleWindowDidBecomeKey(_ avdName: String) {
-        guard let controller = controllersByAVD[avdName], controller.isWindowVisible else {
-            recomputeActiveWindow()
+        guard let controller = controllersByAVD[avdName],
+              controller.isWindowVisible,
+              let window = controller.window,
+              !window.isMiniaturized else {
+            recomputeActiveWindow(clearingIfNoKeyMirror: false)
             return
         }
         activeAVDName = avdName
         service.setActiveMirroringAVDName(avdName)
     }
 
-    /// Keeps `activeAVDName` and `service.setActiveMirroringAVDName(...)` populated ONLY while a
-    /// visible `MirroringNSWindow` is `NSApp.keyWindow`, clearing to `nil` when focus moves to
-    /// Control Center or when all mirroring windows resign/hide/close.
-    private func recomputeActiveWindow() {
-        if let keyMirror = NSApp.keyWindow as? MirroringNSWindow,
+    /// Preserves `activeAVDName` when `NSApp.keyWindow == nil` (`!NSApp.isActive`, e.g., when
+    /// NemessixPaste activates to target this app over `interop.sock`), while clearing immediately
+    /// if focus moved to another in-app window.
+    private func handleWindowDidResignKey() {
+        if let keyWindow = NSApp.keyWindow {
+            handleAnyWindowDidBecomeKey(keyWindow)
+        }
+        // When `NSApp.keyWindow == nil`, do NOT clear `activeAVDName` so NemessixPaste interop routing works.
+    }
+
+    private func handleWindowHiddenOrMiniaturized(_ avdName: String) {
+        if activeAVDName == avdName {
+            recomputeActiveWindow(clearingIfNoKeyMirror: true)
+        }
+    }
+
+    private func recomputeActiveWindow(clearingIfNoKeyMirror: Bool) {
+        if let keyMirror = managedMirroringWindow(for: NSApp.keyWindow),
            keyMirror.isVisible,
-           let controller = controllersByAVD[keyMirror.avdName],
-           controller.window === keyMirror {
+           !keyMirror.isMiniaturized {
             activeAVDName = keyMirror.avdName
             service.setActiveMirroringAVDName(keyMirror.avdName)
+            return
+        }
+
+        if clearingIfNoKeyMirror || NSApp.keyWindow != nil {
+            activeAVDName = nil
+            service.setActiveMirroringAVDName(nil)
+            return
+        }
+
+        // App is deactivated (`NSApp.keyWindow == nil`): keep `activeAVDName` only if still visible & not miniaturized.
+        if let current = activeAVDName,
+           let controller = controllersByAVD[current],
+           controller.isWindowVisible,
+           let window = controller.window,
+           !window.isMiniaturized {
+            service.setActiveMirroringAVDName(current)
         } else {
             activeAVDName = nil
             service.setActiveMirroringAVDName(nil)
@@ -258,8 +365,11 @@ final class MirroringWindowManager {
     }
 
     private func nextCascadedOrigin() -> NSPoint {
-        let defaultSize = NSSize(width: 360, height: 800)
         let screenVisible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let defaultSize = MirroringWindowController.defaultInitialWindowSize(
+            showRightQuickRail: preferencesProvider().showRightQuickRail,
+            visibleFrame: screenVisible
+        )
         let visibleCount = visibleWindows.count
         let baseX = screenVisible.midX - defaultSize.width * 0.5
         let baseY = screenVisible.midY - defaultSize.height * 0.5

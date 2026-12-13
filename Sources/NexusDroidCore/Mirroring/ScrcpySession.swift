@@ -127,7 +127,7 @@ public final class ScrcpySession: @unchecked Sendable {
 
     private struct QueuedControl: Sendable {
         let payload: Data
-        let isTouchMove: Bool
+        let touchMovePointerId: Int64?
     }
 
     private struct ControlQueueState: Sendable {
@@ -503,21 +503,21 @@ public final class ScrcpySession: @unchecked Sendable {
         guard canSend else { return false }
 
         let payload = message.encode()
-        let isTouchMove: Bool
-        if case .injectTouch(let action, _, _, _, _, _) = message, action == .move {
-            isTouchMove = true
+        let touchMovePointerId: Int64?
+        if case .injectTouch(let action, let pointerId, _, _, _, _) = message, action == .move {
+            touchMovePointerId = pointerId
         } else {
-            isTouchMove = false
+            touchMovePointerId = nil
         }
 
         let shouldSchedule: Bool = controlQueueState.withLock { q in
-            if isTouchMove, q.queue.last?.isTouchMove == true {
-                q.queue[q.queue.count - 1] = QueuedControl(payload: payload, isTouchMove: true)
+            if let ptrId = touchMovePointerId, q.queue.last?.touchMovePointerId == ptrId {
+                q.queue[q.queue.count - 1] = QueuedControl(payload: payload, touchMovePointerId: ptrId)
             } else {
                 if q.queue.count >= ControlQueueState.maxQueuedMessages {
                     q.queue.removeFirst()
                 }
-                q.queue.append(QueuedControl(payload: payload, isTouchMove: isTouchMove))
+                q.queue.append(QueuedControl(payload: payload, touchMovePointerId: touchMovePointerId))
             }
             if q.draining {
                 return false
@@ -585,6 +585,51 @@ public final class ScrcpySession: @unchecked Sendable {
         }
     }
 
+    /// Synchronously shuts down sockets, reaps the scrcpy-server process group, and removes any active `adb forward`
+    /// within a bounded deadline so `NSApplication.willTerminate` leaves zero orphaned ADB forward ports (`R21-P1-02`).
+    public func stopSynchronouslyForTermination(forwardRemovalTimeoutSeconds: TimeInterval = 1.5) {
+        let cleanup = stopSyncCleanup(invalidateGeneration: true, synchronousReap: true)
+        if let port = cleanup.forwardPort {
+            let clampedTimeout = forwardRemovalTimeoutSeconds.isFinite
+                ? max(0.05, min(forwardRemovalTimeoutSeconds, 10.0))
+                : 1.5
+            let proc = Process()
+            proc.executableURL = paths.adbURL
+            proc.arguments = ["-s", serial, "forward", "--remove", "tcp:\(port)"]
+            proc.environment = paths.baseEnvironment
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                let deadline = Date().addingTimeInterval(clampedTimeout)
+                while proc.isRunning && Date() < deadline {
+                    usleep(25_000)
+                }
+                if proc.isRunning {
+                    proc.terminate()
+                    for _ in 0..<4 where proc.isRunning {
+                        usleep(25_000)
+                    }
+                    if proc.isRunning, proc.processIdentifier > 1 {
+                        _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+                    }
+                    cleanup.failureHandler?(port, "Timed out removing adb forward tcp:\(port)")
+                } else if proc.terminationStatus != 0 {
+                    cleanup.failureHandler?(
+                        port,
+                        "adb forward --remove tcp:\(port) exited with status \(proc.terminationStatus)"
+                    )
+                }
+            } catch {
+                cleanup.failureHandler?(port, SecretRedactor.redact(error.localizedDescription))
+            }
+        }
+        if cleanup.didCleanup {
+            transition(to: .stopped, ifGeneration: cleanup.targetGeneration)
+        }
+    }
+
     private func handleStreamTerminated(generation: UInt64, reason: String?) {
         let cleanup = stopSyncCleanup(onlyIfGeneration: generation)
         guard cleanup.didCleanup else { return }
@@ -607,7 +652,8 @@ public final class ScrcpySession: @unchecked Sendable {
     @discardableResult
     private func stopSyncCleanup(
         invalidateGeneration: Bool = false,
-        onlyIfGeneration: UInt64? = nil
+        onlyIfGeneration: UInt64? = nil,
+        synchronousReap: Bool = false
     ) -> CleanupResult {
         let (didCleanup, targetGen, handles, childPID, forwardPort, failureHandler): (Bool, UInt64, [ManagedFD], pid_t, Int?, ForwardCleanupFailureHandler?) = state.withLock { s in
             if let onlyIfGeneration, (s.generation != onlyIfGeneration || s.stopping) {
@@ -646,7 +692,7 @@ public final class ScrcpySession: @unchecked Sendable {
         videoDecoder.reset()
 
         if childPID > 0 {
-            reapServerProcess(childPID)
+            reapServerProcess(childPID, synchronous: synchronousReap)
         }
         return CleanupResult(
             didCleanup: true,
@@ -967,10 +1013,30 @@ public final class ScrcpySession: @unchecked Sendable {
         return pid
     }
 
-    private func reapServerProcess(_ pid: pid_t) {
+    private func reapServerProcess(_ pid: pid_t, synchronous: Bool = false) {
         // Guard against pid <= 1 so kill(-pid, ...) can never broadcast to init/own pgrp (`R18-P2-01`).
         guard pid > 1 else { return }
         _ = Darwin.kill(-pid, SIGTERM)
+        if synchronous {
+            var status: Int32 = 0
+            for _ in 0..<10 {
+                let r = Darwin.waitpid(pid, &status, WNOHANG)
+                if r == pid || (r < 0 && errno == ECHILD) {
+                    return
+                }
+                usleep(25_000)
+            }
+            _ = Darwin.kill(-pid, SIGKILL)
+            for _ in 0..<20 {
+                let r = Darwin.waitpid(pid, &status, WNOHANG)
+                if r == pid || (r < 0 && errno != EINTR) {
+                    return
+                }
+                usleep(10_000)
+            }
+            _ = Darwin.waitpid(pid, &status, WNOHANG)
+            return
+        }
         reapQueue.async {
             var status: Int32 = 0
             for _ in 0..<8 {

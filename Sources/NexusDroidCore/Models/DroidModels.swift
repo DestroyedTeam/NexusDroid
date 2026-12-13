@@ -220,6 +220,7 @@ public struct MirroringPreferences: Codable, Equatable, Sendable {
     }
     public var enableAudio: Bool
     public var throttleWhenOccluded: Bool
+    public var showRightQuickRail: Bool
 
     public init(
         displayBackend: DisplayBackendMode = .nativeMirroring,
@@ -227,7 +228,8 @@ public struct MirroringPreferences: Codable, Equatable, Sendable {
         flagSecurePolicy: FlagSecurePreviewPolicy = .bannerPrompt,
         maxFPS: Int = 60,
         enableAudio: Bool = true,
-        throttleWhenOccluded: Bool = true
+        throttleWhenOccluded: Bool = true,
+        showRightQuickRail: Bool = false
     ) {
         self.displayBackend = displayBackend
         self.closeBehavior = closeBehavior
@@ -235,6 +237,7 @@ public struct MirroringPreferences: Codable, Equatable, Sendable {
         self.maxFPS = Self.clampFPS(maxFPS)
         self.enableAudio = enableAudio
         self.throttleWhenOccluded = throttleWhenOccluded
+        self.showRightQuickRail = showRightQuickRail
     }
 
     private static func clampFPS(_ fps: Int) -> Int {
@@ -248,6 +251,7 @@ public struct MirroringPreferences: Codable, Equatable, Sendable {
         case maxFPS
         case enableAudio
         case throttleWhenOccluded
+        case showRightQuickRail
     }
 
     public init(from decoder: Decoder) throws {
@@ -258,17 +262,20 @@ public struct MirroringPreferences: Codable, Equatable, Sendable {
             flagSecurePolicy: try c.decodeIfPresent(FlagSecurePreviewPolicy.self, forKey: .flagSecurePolicy) ?? .bannerPrompt,
             maxFPS: try c.decodeIfPresent(Int.self, forKey: .maxFPS) ?? 60,
             enableAudio: try c.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? true,
-            throttleWhenOccluded: try c.decodeIfPresent(Bool.self, forKey: .throttleWhenOccluded) ?? true
+            throttleWhenOccluded: try c.decodeIfPresent(Bool.self, forKey: .throttleWhenOccluded) ?? true,
+            showRightQuickRail: try c.decodeIfPresent(Bool.self, forKey: .showRightQuickRail) ?? false
         )
     }
 }
 
 public struct HoverRevealStateMachine: Equatable, Sendable {
-    public static let topTriggerHeight: CGFloat = 36
+    public static let topShellHeight: CGFloat = 38
+    public static let phoneTopTriggerHeight: CGFloat = 28
     public static let immediateEdgeHeight: CGFloat = 10
-    public static let exitHysteresisHeight: CGFloat = 44
+    public static let topTriggerHeight: CGFloat = 36
+    public static let exitHysteresisHeight: CGFloat = 46
     public static let hoverIntentDelayMs: Int = 120
-    public static let exitDelayMs: Int = 220
+    public static let exitDelayMs: Int = 1600
 
     public private(set) var isVisible: Bool
     public var isRevealLocked: Bool
@@ -292,6 +299,7 @@ public struct HoverRevealStateMachine: Equatable, Sendable {
         guard insideBounds, distanceFromTop.isFinite else {
             return handlePointerExited()
         }
+        // Negative values (-topShellHeight...0) represent pointer hover inside the upward-extending shell above the phone.
         if distanceFromTop <= Self.immediateEdgeHeight {
             if !isVisible {
                 isVisible = true
@@ -317,7 +325,7 @@ public struct HoverRevealStateMachine: Equatable, Sendable {
                 return .cancelPendingShow
             }
         }
-        // Buffer zone (36 < distanceFromTop <= 44): hysteresis prevents flicker.
+        // Buffer zone (36 < distanceFromTop <= 46): hysteresis prevents flicker.
         if !isVisible {
             return .cancelPendingShow
         } else {

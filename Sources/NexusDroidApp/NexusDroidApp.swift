@@ -7,6 +7,9 @@ struct NexusDroidApp: App {
     @State private var viewModel = DroidViewModel()
     @State private var localization = LocalizationStore.shared
 
+    // AppKit key-window changes are not observable through the window manager.
+    @State private var mirroringFocused = false
+
     var body: some Scene {
         WindowGroup("Nexus Droid", id: "workstation") {
             MainWindowView(viewModel: viewModel, localization: localization)
@@ -16,6 +19,12 @@ struct NexusDroidApp: App {
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     viewModel.startPolling()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                    mirroringFocused = viewModel.mirroringWindowManager.hasFocusedMirroringWindow
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+                    mirroringFocused = false
                 }
         }
         .defaultSize(width: 1320, height: 780)
@@ -43,17 +52,23 @@ struct NexusDroidApp: App {
             }
             CommandMenu(localization.tr("镜像窗口", "Mirroring")) {
                 Button(localization.tr("主页", "Home")) {
+                    guard viewModel.mirroringWindowManager.hasFocusedMirroringWindow else { return }
                     viewModel.mirroringWindowManager.sendHardwareActionToActiveWindow(.home)
                 }
                 .keyboardShortcut("1", modifiers: .command)
+                .disabled(!mirroringFocused || !viewModel.mirroringWindowManager.hasFocusedMirroringWindow)
                 Button(localization.tr("最近任务", "Recents")) {
+                    guard viewModel.mirroringWindowManager.hasFocusedMirroringWindow else { return }
                     viewModel.mirroringWindowManager.sendHardwareActionToActiveWindow(.recents)
                 }
                 .keyboardShortcut("2", modifiers: .command)
+                .disabled(!mirroringFocused || !viewModel.mirroringWindowManager.hasFocusedMirroringWindow)
                 Button(localization.tr("返回", "Back")) {
+                    guard viewModel.mirroringWindowManager.hasFocusedMirroringWindow else { return }
                     viewModel.mirroringWindowManager.sendHardwareActionToActiveWindow(.back)
                 }
                 .keyboardShortcut("[", modifiers: .command)
+                .disabled(!mirroringFocused || !viewModel.mirroringWindowManager.hasFocusedMirroringWindow)
                 Divider()
                 Button(localization.tr("平铺镜像窗口", "Tile Mirroring Windows")) {
                     viewModel.tileWindows()

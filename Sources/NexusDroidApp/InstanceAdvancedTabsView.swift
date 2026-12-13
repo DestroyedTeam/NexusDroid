@@ -1475,6 +1475,8 @@ struct SettingsDoctorSheet: View {
                 Picker(localization.tr("帧率上限", "Frame Rate Cap"), selection: preference(\.maxFPS)) {
                     ForEach([60, 90, 120], id: \.self) { fps in Text("\(fps) fps").tag(fps) }
                 }
+                Toggle(localization.tr("显示一体式右侧快捷栏（默认关闭）", "Show Integrated Right Quick Rail (Off by Default)"),
+                       isOn: preference(\.showRightQuickRail))
                 Toggle(localization.tr("音频转发 (RAW PCM)", "Forward Audio (RAW PCM)"), isOn: preference(\.enableAudio))
                 Toggle(localization.tr("窗口遮挡自动节能", "Save Power When Occluded"), isOn: preference(\.throttleWhenOccluded))
             }

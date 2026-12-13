@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Darwin
 import NexusDroidCore
 import QuartzCore
 import SwiftUI
@@ -16,8 +17,10 @@ private final class NonInteractiveEffectView: NSVisualEffectView {
 /// Native Apple Silicon VideoToolbox preview & input surface backed by `AVSampleBufferDisplayLayer`
 /// with a layered boot/FLAG_SECURE framebuffer image overlay, zero-TCC `NSResponder` edit shortcuts,
 /// `NSTextInputClient` CJK/Emoji IME support, Option+Drag pinch-to-zoom, and native Drag & Drop.
+/// Inherits from `NSControl` with `mouseDownCanMoveWindow == false` so WindowServer never hijacks
+/// top-of-phone status-bar swipes (`R21-P1-04`).
 @MainActor
-final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSUserInterfaceValidations {
+final class MirroringVideoNSView: NSControl, @preconcurrency NSTextInputClient, NSUserInterfaceValidations {
     let displayLayer = AVSampleBufferDisplayLayer()
     let bootImageLayer = CALayer()
 
@@ -25,12 +28,17 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
 
     var onToast: ((String, Bool) -> Void)?
     var onInstallAPK: (([URL]) -> Void)?
-    var onPushFiles: (([URL]) -> Void)?
+    var onPushFiles: (([URL], Bool) -> Void)?
     var onDeviceDimensionsChanged: ((Int, Int) -> Void)?
 
     var isProtectedAVD: Bool = false
     var avdName: String = ""
     var serial: String = ""
+
+    // Clipboard & IME echo suppression timestamps (`R21-P2-03`)
+    private(set) var lastExplicitCopyAt: Date = .distantPast
+    private(set) var lastIMEText: String?
+    private(set) var lastIMETextAt: Date = .distantPast
 
     private let rootLayer = CALayer()
     private let dropHighlightLayer = CALayer()
@@ -55,23 +63,40 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     private static let pinchPointerA: Int64 = 1
     private static let pinchPointerB: Int64 = 2
 
-    /// Virtual macOS keyCodes that represent pure non-text navigation/control keys when not composing.
+    /// Modifier mask stripping `.capsLock`, `.numericPad`, and `.function` so Caps Lock never breaks shortcuts.
+    private static let shortcutModifierMask: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
+
+    /// Virtual macOS keyCodes that represent pure non-text navigation/control/function keys when not composing.
     private static let directNavigationKeyCodes: Set<UInt16> = [
-        36,  // Return
-        76,  // Numpad Enter
-        51,  // Backspace / Delete
-        117, // Forward Delete
-        48,  // Tab
-        53,  // Escape
-        123, // Left Arrow
-        124, // Right Arrow
-        125, // Down Arrow
-        126, // Up Arrow
-        115, // Home
-        119, // End
-        116, // Page Up
-        121  // Page Down
+        36,   // Return
+        76,   // Numpad Enter
+        51,   // Backspace / Delete
+        117,  // Forward Delete
+        48,   // Tab
+        53,   // Escape
+        123,  // Left Arrow
+        124,  // Right Arrow
+        125,  // Down Arrow
+        126,  // Up Arrow
+        115,  // Home
+        119,  // End
+        116,  // Page Up
+        121,  // Page Down
+        0x7A, // F1
+        0x78, // F2
+        0x63, // F3
+        0x76, // F4
+        0x60, // F5
+        0x61, // F6
+        0x62, // F7
+        0x64, // F8
+        0x65, // F9
+        0x6D, // F10
+        0x67, // F11
+        0x6F  // F12
     ]
+
+    override var mouseDownCanMoveWindow: Bool { false }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -111,6 +136,10 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func draw(_ dirtyRect: NSRect) {
+        // Layer-hosted view; prevent default NSControl cell drawing.
+    }
+
     private func setupCompositionPill() {
         compositionPill.material = .hudWindow
         compositionPill.blendingMode = .withinWindow
@@ -140,6 +169,11 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
         dropHighlightLayer.contentsScale = scale
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        cancelActiveTouches()
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         syncBackingScale()
@@ -166,6 +200,11 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
 
     override func becomeFirstResponder() -> Bool {
         true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        cancelActiveTouches()
+        return super.resignFirstResponder()
     }
 
     // MARK: - Surface Presentation Helpers
@@ -203,6 +242,47 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
         return clipboardSequence
     }
 
+    /// Sends `.up` for any active primary or dual-finger pinch pointers to prevent stuck Android touches.
+    func cancelActiveTouches() {
+        if isPinching {
+            if let (d1, d2) = lastPinchPoints {
+                session?.sendControl(.injectTouch(
+                    action: .up,
+                    pointerId: Self.pinchPointerA,
+                    position: d1,
+                    pressure: 0.0,
+                    actionButton: 0,
+                    buttons: 0
+                ))
+                session?.sendControl(.injectTouch(
+                    action: .up,
+                    pointerId: Self.pinchPointerB,
+                    position: d2,
+                    pressure: 0.0,
+                    actionButton: 0,
+                    buttons: 0
+                ))
+            }
+            isPinching = false
+            lastPinchPoints = nil
+        }
+
+        if isPrimaryTouchActive {
+            if let lastPt = lastPrimaryPoint {
+                session?.sendControl(.injectTouch(
+                    action: .up,
+                    pointerId: ScrcpyControlMessage.pointerIDMouse,
+                    position: lastPt,
+                    pressure: 0.0,
+                    actionButton: 1,
+                    buttons: 0
+                ))
+            }
+            isPrimaryTouchActive = false
+            lastPrimaryPoint = nil
+        }
+    }
+
     // MARK: - Coordinate Mapping
 
     private func mapViewPoint(_ localPoint: NSPoint) -> AndroidDevicePoint? {
@@ -237,10 +317,43 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
         return (d1, d2)
     }
 
+    private func liftPinchPointers(using pair: (AndroidDevicePoint, AndroidDevicePoint)? = nil) {
+        guard isPinching else { return }
+        if let (d1, d2) = pair ?? lastPinchPoints {
+            session?.sendControl(.injectTouch(
+                action: .up,
+                pointerId: Self.pinchPointerA,
+                position: d1,
+                pressure: 0.0,
+                actionButton: 0,
+                buttons: 0
+            ))
+            session?.sendControl(.injectTouch(
+                action: .up,
+                pointerId: Self.pinchPointerB,
+                position: d2,
+                pressure: 0.0,
+                actionButton: 0,
+                buttons: 0
+            ))
+        }
+        isPinching = false
+        lastPinchPoints = nil
+    }
+
     // MARK: - Touch, Scroll & Option+Drag Pinch-to-Zoom
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        if isPinching && !event.modifierFlags.contains(.option) {
+            liftPinchPointers()
+        }
+    }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        guard !isProtectedAVD else { return }
+
         let localPoint = convert(event.locationInWindow, from: nil)
 
         if event.modifierFlags.contains(.option) {
@@ -283,9 +396,29 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !isProtectedAVD else { return }
         let localPoint = convert(event.locationInWindow, from: nil)
 
         if isPinching {
+            if !event.modifierFlags.contains(.option) {
+                // Releasing Option mid-drag: cleanly lift both pinch pointers and start single-finger drag
+                let pair = symmetricPinchDevicePoints(for: localPoint) ?? lastPinchPoints
+                liftPinchPointers(using: pair)
+                if let pt = mapViewPoint(localPoint) {
+                    isPrimaryTouchActive = true
+                    lastPrimaryPoint = pt
+                    session?.sendControl(.injectTouch(
+                        action: .down,
+                        pointerId: ScrcpyControlMessage.pointerIDMouse,
+                        position: pt,
+                        pressure: 1.0,
+                        actionButton: 1,
+                        buttons: 1
+                    ))
+                }
+                return
+            }
+
             if let (d1, d2) = symmetricPinchDevicePoints(for: localPoint) {
                 lastPinchPoints = (d1, d2)
                 session?.sendControl(.injectTouch(
@@ -343,7 +476,7 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
             return
         }
 
-        guard let pt = mapViewPoint(localPoint) else { return }
+        guard isPrimaryTouchActive, let pt = mapViewPoint(localPoint) else { return }
         lastPrimaryPoint = pt
         session?.sendControl(.injectTouch(
             action: .move,
@@ -356,35 +489,25 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isProtectedAVD {
+            cancelActiveTouches()
+            return
+        }
+
         let localPoint = convert(event.locationInWindow, from: nil)
 
         if isPinching {
             let pair = symmetricPinchDevicePoints(for: localPoint) ?? lastPinchPoints
-            if let (d1, d2) = pair {
-                session?.sendControl(.injectTouch(
-                    action: .up,
-                    pointerId: Self.pinchPointerA,
-                    position: d1,
-                    pressure: 0.0,
-                    actionButton: 0,
-                    buttons: 0
-                ))
-                session?.sendControl(.injectTouch(
-                    action: .up,
-                    pointerId: Self.pinchPointerB,
-                    position: d2,
-                    pressure: 0.0,
-                    actionButton: 0,
-                    buttons: 0
-                ))
-            }
-            isPinching = false
-            lastPinchPoints = nil
+            liftPinchPointers(using: pair)
             return
         }
 
+        guard isPrimaryTouchActive else { return }
         isPrimaryTouchActive = false
-        guard let pt = mapViewPoint(localPoint) ?? lastPrimaryPoint else { return }
+        guard let pt = mapViewPoint(localPoint) ?? lastPrimaryPoint else {
+            lastPrimaryPoint = nil
+            return
+        }
         lastPrimaryPoint = nil
         session?.sendControl(.injectTouch(
             action: .up,
@@ -397,6 +520,7 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard !isProtectedAVD else { return }
         guard event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 else { return }
         guard let pt = mapEventPoint(event) else { return }
         let scale: Float = event.hasPreciseScrollingDeltas ? 0.08 : 1.0
@@ -408,12 +532,13 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     // MARK: - Zero-TCC Standard macOS `NSResponder` Shortcuts (`Cmd+C / V / X / A / Z`)
 
     private func sendKeyTap(keycode: Int32, metaState: Int32 = 0) {
+        guard !isProtectedAVD else { return }
         session?.sendControl(.injectKeycode(action: .down, keycode: keycode, repeatCount: 0, metaState: metaState))
         session?.sendControl(.injectKeycode(action: .up, keycode: keycode, repeatCount: 0, metaState: metaState))
     }
 
     func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
-        guard session != nil else { return false }
+        guard session != nil, !isProtectedAVD else { return false }
         switch item.action {
         case #selector(copy(_:)),
              #selector(paste(_:)),
@@ -427,10 +552,10 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard window?.firstResponder === self, session != nil else {
+        guard window?.firstResponder === self, session != nil, !isProtectedAVD else {
             return super.performKeyEquivalent(with: event)
         }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection(Self.shortcutModifierMask)
         guard flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() else {
             return super.performKeyEquivalent(with: event)
         }
@@ -456,18 +581,24 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     @objc func copy(_ sender: Any?) {
-        sendKeyTap(keycode: AndroidKeyCodeMapper.keyCodeC, metaState: AndroidKeyCodeMapper.metaCtrlOn)
+        guard !isProtectedAVD else { return }
+        lastExplicitCopyAt = Date()
+        session?.sendControl(.getClipboard(copyKey: .copy))
     }
 
     @objc func cut(_ sender: Any?) {
-        sendKeyTap(keycode: AndroidKeyCodeMapper.keyCodeX, metaState: AndroidKeyCodeMapper.metaCtrlOn)
+        guard !isProtectedAVD else { return }
+        lastExplicitCopyAt = Date()
+        session?.sendControl(.getClipboard(copyKey: .cut))
     }
 
     @objc override func selectAll(_ sender: Any?) {
+        guard !isProtectedAVD else { return }
         sendKeyTap(keycode: AndroidKeyCodeMapper.keyCodeA, metaState: AndroidKeyCodeMapper.metaCtrlOn)
     }
 
     @objc func undo(_ sender: Any?) {
+        guard !isProtectedAVD else { return }
         sendKeyTap(keycode: AndroidKeyCodeMapper.keyCodeZ, metaState: AndroidKeyCodeMapper.metaCtrlOn)
     }
 
@@ -475,52 +606,95 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
         handlePasteboardTransfer(NSPasteboard.general, fromDrag: false)
     }
 
-    @discardableResult
-    private func handlePasteboardTransfer(_ pb: NSPasteboard, fromDrag: Bool) -> Bool {
-        // 1. File URLs (.apk -> install, others -> push)
+    private static func isRegularNonSymlinkFile(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFREG
+    }
+
+    private func hasValidDropPayload(_ pb: NSPasteboard) -> Bool {
         let fileURLs = (pb.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL]) ?? []
 
         if !fileURLs.isEmpty {
-            if isProtectedAVD {
+            return fileURLs.contains(where: Self.isRegularNonSymlinkFile)
+        }
+
+        let pbTypes = pb.types ?? []
+        if pbTypes.contains(.png) || pbTypes.contains(.tiff) {
+            return true
+        }
+        if let text = pb.string(forType: .string), !text.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    private func handlePasteboardTransfer(_ pb: NSPasteboard, fromDrag: Bool) -> Bool {
+        if isProtectedAVD {
+            onToast?(
+                L10n.tr(
+                    "受保护实例已启用只读守卫，拒绝输入、安装或传输内容",
+                    "Protected AVD is read-only — input, APK install, and transfer blocked"
+                ),
+                true
+            )
+            return false
+        }
+
+        // 1. File URLs (.apk -> install, others -> push); strictly reject symlinks & directories via `lstat`
+        let fileURLs = (pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL]) ?? []
+
+        if !fileURLs.isEmpty {
+            let validFiles = fileURLs.filter(Self.isRegularNonSymlinkFile)
+            guard !validFiles.isEmpty else {
                 onToast?(
                     L10n.tr(
-                        "受保护实例已启用只读守卫，拒绝安装 APK 或推送文件",
-                        "Protected AVD is read-only — APK install and file push blocked"
+                        "仅支持常规文件（已拒绝符号链接或文件夹）",
+                        "Only regular files are supported (symlinks and directories rejected)"
                     ),
                     true
                 )
                 return false
             }
-            let apks = fileURLs.filter { $0.pathExtension.lowercased() == "apk" }
-            let others = fileURLs.filter { $0.pathExtension.lowercased() != "apk" }
+
+            if validFiles.count < fileURLs.count {
+                onToast?(
+                    L10n.tr(
+                        "已跳过符号链接或文件夹，仅处理常规文件",
+                        "Skipped symlinks or directories; processing regular files only"
+                    ),
+                    true
+                )
+            }
+
+            let apks = validFiles.filter { $0.pathExtension.lowercased() == "apk" }
+            let others = validFiles.filter { $0.pathExtension.lowercased() != "apk" }
             if !apks.isEmpty {
-                onInstallAPK?(apks)
+                // Dispatch asynchronously so `performDragOperation` returns immediately without blocking Finder CoreDrag
+                Task { @MainActor [weak self] in
+                    self?.onInstallAPK?(apks)
+                }
             }
             if !others.isEmpty {
-                onPushFiles?(others)
+                onPushFiles?(others, false)
             }
             return true
         }
 
-        // 2. Image payload (.png / .tiff) -> temporary PNG file -> push
+        // 2. Image payload (.png / .tiff) -> secure temporary PNG file -> push & auto-delete temp file
         let pbTypes = pb.types ?? []
         let hasImageType = pbTypes.contains(.png) || pbTypes.contains(.tiff)
         if hasImageType, let image = NSImage(pasteboard: pb) {
-            if isProtectedAVD {
-                onToast?(
-                    L10n.tr(
-                        "受保护实例已启用只读守卫，拒绝推送图片",
-                        "Protected AVD is read-only — image push blocked"
-                    ),
-                    true
-                )
-                return false
-            }
             if let pngURL = Self.writeTempPNG(from: image) {
-                onPushFiles?([pngURL])
+                onPushFiles?([pngURL], true)
                 return true
             }
             onToast?(
@@ -563,21 +737,41 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
               let pngData = rep.representation(using: .png, properties: [:]) else {
             return nil
         }
-        let filename = "nexus-droid-paste-\(UUID().uuidString.prefix(8)).png"
+        let filename = "nexus-droid-paste-\(UUID().uuidString).png"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-        do {
-            try pngData.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            return url
-        } catch {
+        let fd = Darwin.open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+
+        let wroteAll: Bool = pngData.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return false }
+            var totalWritten = 0
+            while totalWritten < rawBuffer.count {
+                let written = Darwin.write(
+                    fd,
+                    baseAddress.advanced(by: totalWritten),
+                    rawBuffer.count - totalWritten
+                )
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                totalWritten += written
+            }
+            return true
+        }
+        Darwin.close(fd)
+
+        if !wroteAll {
+            try? FileManager.default.removeItem(at: url)
             return nil
         }
+        return url
     }
 
     // MARK: - Keyboard & Native macOS Chinese/CJK/Emoji IME (`NSTextInputClient`)
 
     override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection(Self.shortcutModifierMask)
 
         // Allow native macOS menu shortcuts (Cmd+C/V/X/A/Z/W/M/1/2/[) to propagate
         if flags.contains(.command) {
@@ -585,7 +779,9 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
             return
         }
 
-        // When NOT composing, send pure navigation/control keys (and Ctrl-combos) directly via INJECT_KEYCODE
+        guard !isProtectedAVD else { return }
+
+        // When NOT composing, send pure navigation/control/function keys (and Ctrl-combos) directly via INJECT_KEYCODE
         let isComposing = markedTextStorage.length > 0
         if !isComposing && (Self.directNavigationKeyCodes.contains(event.keyCode) || flags.contains(.control)) {
             if let mapped = AndroidKeyCodeMapper.mapMacKeyEvent(
@@ -604,6 +800,7 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
 
     func insertText(_ string: Any, replacementRange: NSRange) {
         clearMarkedTextState()
+        guard !isProtectedAVD else { return }
 
         let text: String
         if let str = string as? String {
@@ -628,6 +825,8 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
                 )
                 return
             }
+            lastIMEText = text
+            lastIMETextAt = Date()
             session?.sendControl(.setClipboard(sequence: nextClipboardSequence(), text: text, paste: true))
         }
     }
@@ -643,7 +842,14 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
         }
 
         markedTextStorage = NSMutableAttributedString(attributedString: attr)
-        markedSelectedRange = selectedRange
+        let totalLen = markedTextStorage.length
+        if totalLen == 0 || selectedRange.location == NSNotFound {
+            markedSelectedRange = NSRange(location: 0, length: 0)
+        } else {
+            let loc = min(max(selectedRange.location, 0), totalLen)
+            let clampedLen = min(max(selectedRange.length, 0), totalLen - loc)
+            markedSelectedRange = NSRange(location: loc, length: clampedLen)
+        }
         updateCompositionPillVisibility()
     }
 
@@ -667,10 +873,15 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
-        guard markedTextStorage.length > 0, range.location != NSNotFound else { return nil }
-        let clampedLocation = min(max(range.location, 0), markedTextStorage.length)
-        let clampedLength = min(max(range.length, 0), markedTextStorage.length - clampedLocation)
-        let effectiveRange = NSRange(location: clampedLocation, length: clampedLength)
+        let totalLen = markedTextStorage.length
+        guard totalLen > 0, range.location != NSNotFound else {
+            actualRange?.pointee = NSRange(location: NSNotFound, length: 0)
+            return nil
+        }
+        let clampedLocation = min(max(range.location, 0), totalLen)
+        let clampedLength = min(max(range.length, 0), totalLen - clampedLocation)
+        let clampedRange = NSRange(location: clampedLocation, length: clampedLength)
+        let effectiveRange = (markedTextStorage.string as NSString).rangeOfComposedCharacterSequences(for: clampedRange)
         actualRange?.pointee = effectiveRange
         return markedTextStorage.attributedSubstring(from: effectiveRange)
     }
@@ -680,6 +891,17 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        let totalLen = markedTextStorage.length
+        if let actualRange {
+            if totalLen == 0 || range.location == NSNotFound {
+                actualRange.pointee = NSRange(location: 0, length: totalLen)
+            } else {
+                let loc = min(max(range.location, 0), totalLen)
+                let len = min(max(range.length, 0), totalLen - loc)
+                let clamped = NSRange(location: loc, length: len)
+                actualRange.pointee = (markedTextStorage.string as NSString).rangeOfComposedCharacterSequences(for: clamped)
+            }
+        }
         let pillWidth = min(max(compositionPill.frame.width, 120), max(120, bounds.width - 32))
         let localRect = NSRect(
             x: max(16, (bounds.width - pillWidth) * 0.5),
@@ -696,6 +918,7 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     override func doCommand(by selector: Selector) {
+        guard !isProtectedAVD else { return }
         switch selector {
         case #selector(NSResponder.insertNewline(_:)),
              #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
@@ -784,12 +1007,20 @@ final class MirroringVideoNSView: NSView, @preconcurrency NSTextInputClient, NSU
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard !isProtectedAVD, hasValidDropPayload(sender.draggingPasteboard) else {
+            setDropHighlightVisible(false)
+            return []
+        }
         setDropHighlightVisible(true)
         return .copy
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        .copy
+        guard !isProtectedAVD, hasValidDropPayload(sender.draggingPasteboard) else {
+            setDropHighlightVisible(false)
+            return []
+        }
+        return .copy
     }
 
     override func draggingExited(_ sender: (any NSDraggingInfo)?) {
