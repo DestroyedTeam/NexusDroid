@@ -446,18 +446,28 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
                 return decoded
             }
         }
+        // R16-P3-01: Pipe through base64 so leading/trailing newlines are preserved losslessly (falling back to raw output)
         let script = """
-        if OUT=$(cmd clipboard get-text 2>/dev/null); then
-          printf '%s' "$OUT"
-        elif OUT=$(cmd clipboard get 2>/dev/null); then
-          printf '%s' "$OUT"
+        if cmd clipboard get-text >/dev/null 2>&1; then
+          printf 'B64:'
+          cmd clipboard get-text 2>/dev/null | base64 | tr -d '\\r\\n'
+        elif cmd clipboard get >/dev/null 2>&1; then
+          printf 'B64:'
+          cmd clipboard get 2>/dev/null | base64 | tr -d '\\r\\n'
         fi
         """
         guard let result = try? await adb.runADB(["-s", serial, "shell", "sh"], stdin: script + "\nexit\n", timeout: 15),
               result.succeeded else {
             return nil
         }
-        return result.stdout.trimmingCharacters(in: .newlines)
+        let raw = result.stdout
+        if raw.hasPrefix("B64:") {
+            let b64 = String(raw.dropFirst("B64:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let decoded = Data(base64Encoded: b64) {
+                return String(decoding: decoded, as: UTF8.self)
+            }
+        }
+        return raw.trimmingCharacters(in: .newlines)
     }
 
     private func writeAndroidClipboardRaw(serial: String, text: String) async throws {

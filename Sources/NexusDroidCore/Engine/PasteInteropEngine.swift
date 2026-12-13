@@ -422,11 +422,11 @@ public enum PasteInteropValidator {
         let rawExt = nsBase.pathExtension
         let rawStem = rawExt.isEmpty ? base : nsBase.deletingPathExtension
 
-        func cleanComponent(_ input: String, maxLength: Int) -> String {
+        func cleanComponent(_ input: String, maxUTF8Bytes: Int) -> String {
             var out = ""
-            out.reserveCapacity(min(input.count, maxLength))
+            var byteCount = 0
+            out.reserveCapacity(min(input.utf8.count, maxUTF8Bytes))
             for scalar in input.unicodeScalars {
-                if out.count >= maxLength { break }
                 // Reject ASCII & Unicode control/format/bidi characters (e.g. RLO U+202E, ZWSP U+200B)
                 if scalar.value < 0x20
                     || scalar.value == 0x7F
@@ -434,12 +434,17 @@ public enum PasteInteropValidator {
                     || scalar.properties.generalCategory == .format {
                     continue
                 }
+                let mapped: Character
                 switch scalar {
                 case "/", "\\", ":", "*", "?", "\"", "'", "`", "$", ";", "|", "&", "<", ">", "(", ")", "{", "}", "[", "]", "#", "%":
-                    out.append("_")
+                    mapped = "_"
                 default:
-                    out.append(Character(scalar))
+                    mapped = Character(scalar)
                 }
+                let charBytes = String(mapped).utf8.count
+                if byteCount + charBytes > maxUTF8Bytes { break }
+                out.append(mapped)
+                byteCount += charBytes
             }
             while out.contains("..") {
                 out = out.replacingOccurrences(of: "..", with: "_")
@@ -448,7 +453,8 @@ public enum PasteInteropValidator {
             return out
         }
 
-        let cleanedStem = cleanComponent(rawStem, maxLength: 80)
+        // R16-P2-03: Clamp stem by UTF-8 byte length (<= 160B) so 64+ CJK filenames never hit APFS 255B ENAMETOOLONG
+        let cleanedStem = cleanComponent(rawStem, maxUTF8Bytes: 160)
         let safeStem = cleanedStem.isEmpty ? "file" : cleanedStem
 
         let safeExt: String = {
@@ -584,7 +590,11 @@ public enum PasteInteropValidator {
 
                 var stagedPath: String? = nil
                 if let canonicalStagingDir {
-                    let stageName = "stage-\(UUID().uuidString)-\(safeName)"
+                    // R16-P2-03: Compact ASCII staging name (<= 60B) preserving safe extension (e.g. .apk for adb install)
+                    let safeStageExt = String(ext.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }).prefix(16)
+                    let stageName = safeStageExt.isEmpty
+                        ? "stage-\(UUID().uuidString)"
+                        : "stage-\(UUID().uuidString).\(safeStageExt)"
                     let stageURL = canonicalStagingDir.appendingPathComponent(stageName)
                     try copyOpenRegularFD(fd, toNewPrivateFile: stageURL, maxBytes: maxSingleFileBytes)
                     stagedPath = stageURL.path
@@ -698,8 +708,17 @@ public enum PasteInteropValidator {
             return
         }
 
-        // Portable chunked FD fallback
-        _ = lseek(srcFD, 0, SEEK_SET)
+        // Portable chunked FD fallback — R16-P2-02: strictly verify rewind & truncate on dstFD before fallback copy
+        guard lseek(srcFD, 0, SEEK_SET) == 0,
+              lseek(dstFD, 0, SEEK_SET) == 0,
+              ftruncate(dstFD, 0) == 0 else {
+            let err = errno
+            throw NexusDroidError.commandFailed(
+                command: "interop.stage-rewind",
+                exitCode: err,
+                stderr: String(cString: strerror(err))
+            )
+        }
         var buffer = [UInt8](repeating: 0, count: 1 << 20)
         var copied: Int64 = 0
         while true {
@@ -762,7 +781,7 @@ public final class PasteInteropEngine: @unchecked Sendable {
     private let activeTasks = Mutex<[UUID: Task<Void, Never>]>([:])
     private let clearTasksBySerial = Mutex<[String: Task<Void, Never>]>([:])
     private let recentRequests = Mutex<[String: (response: PasteInteropResponse, recordedAt: Date)]>([:])
-    private let inFlightRequests = Mutex<[String: Task<DeliveryOutcome, Never>]>([:])
+    private let inFlightRequests = Mutex<[String: (token: UUID, task: Task<DeliveryOutcome, Never>)]>([:])
     private static let dedupTTLSeconds: TimeInterval = 60
     private static let dedupMaxEntries = 256
 
@@ -860,23 +879,33 @@ public final class PasteInteropEngine: @unchecked Sendable {
             return DeliveryOutcome(response: cached)
         }
 
-        // Deduplicate concurrent in-flight requestId (R15-P2-07)
-        if let existingTask = inFlightRequests.withLock({ $0[request.requestId] }) {
-            let result = await existingTask.value
-            return DeliveryOutcome(response: result.response, detachedJob: nil)
+        // R16-P2-01: Atomically look up or create & insert in-flight task under a SINGLE lock acquisition
+        let (ownerToken, task): (UUID?, Task<DeliveryOutcome, Never>) = inFlightRequests.withLock { dict in
+            if let existing = dict[request.requestId] {
+                return (nil, existing.task)
+            }
+            let token = UUID()
+            let newTask = Task<DeliveryOutcome, Never> {
+                await self.deliverCore(
+                    request,
+                    allowInProcessAsyncQueue: allowInProcessAsyncQueue,
+                    returnDetachedJobForLargeTransfer: returnDetachedJobForLargeTransfer
+                )
+            }
+            dict[request.requestId] = (token, newTask)
+            return (token, newTask)
         }
 
-        let workTask = Task<DeliveryOutcome, Never> {
-            await self.deliverCore(
-                request,
-                allowInProcessAsyncQueue: allowInProcessAsyncQueue,
-                returnDetachedJobForLargeTransfer: returnDetachedJobForLargeTransfer
-            )
+        let outcome = await task.value
+        if let ownerToken {
+            inFlightRequests.withLock { dict in
+                if dict[request.requestId]?.token == ownerToken {
+                    dict.removeValue(forKey: request.requestId)
+                }
+            }
+            return outcome
         }
-        inFlightRequests.withLock { $0[request.requestId] = workTask }
-        let outcome = await workTask.value
-        inFlightRequests.withLock { _ = $0.removeValue(forKey: request.requestId) }
-        return outcome
+        return DeliveryOutcome(response: outcome.response, detachedJob: nil)
     }
 
     private func deliverCore(
@@ -1159,11 +1188,12 @@ public final class PasteInteropEngine: @unchecked Sendable {
     ) async throws -> (deliveredPaths: [String], apkPendingPaths: [String]) {
         defer { Self.cleanupStagedFiles(job.files, stagingDirectory: stagingDirectory) }
 
-        // V2 / R15-P1-01: Re-verify target protection & serial binding BEFORE touching Android!
+        // V2 / R15-P1-01 / R16-P2-04: Unconditionally invoke jobVerifier (validates AVD name, live serial,
+        // non-protected gate for files/APKs, and privacy filter for protected text) BEFORE touching Android!
+        if let jobVerifier {
+            try await jobVerifier(job)
+        }
         if !job.files.isEmpty || job.autoInstallAPKs {
-            if let jobVerifier {
-                try await jobVerifier(job)
-            }
             for file in job.files {
                 try PasteInteropValidator.verifyTransferFileForExecution(
                     file,
@@ -1241,7 +1271,7 @@ public final class PasteInteropEngine: @unchecked Sendable {
         return (deliveredPaths, apkPendingPaths)
     }
 
-    private static func cleanupStagedFiles(_ files: [ValidatedInteropFile], stagingDirectory: URL?) {
+    public static func cleanupStagedFiles(_ files: [ValidatedInteropFile], stagingDirectory: URL?) {
         guard let stagingDirectory else { return }
         let canonicalStage: String = {
             guard let ptr = Darwin.realpath(stagingDirectory.path, nil) else { return stagingDirectory.standardizedFileURL.path }
@@ -1334,11 +1364,16 @@ public final class PasteInteropEngine: @unchecked Sendable {
 
     private func enqueueBackgroundJob(_ job: PasteInteropBackgroundJob) {
         let taskID = UUID()
+        let stagingDir = self.stagingDirectory
         let task = Task.detached(priority: .userInitiated) { [weak self] in
             defer {
                 self?.activeTasks.withLock { _ = $0.removeValue(forKey: taskID) }
             }
-            guard let self else { return }
+            guard let self else {
+                // R16-P1-01: Ensure staged copies are unlinked even if PasteInteropEngine deallocated before task started
+                Self.cleanupStagedFiles(job.files, stagingDirectory: stagingDir)
+                return
+            }
             do {
                 let (pushed, pendingAPKs) = try await self.executeFileTransferJob(job, performClearSynchronously: false)
                 let msg: String

@@ -2400,6 +2400,8 @@ enum CLI {
             do {
                 try spawnDetachedInteropWorker(job: job, appSupportDir: service.paths.appSupportDir)
             } catch {
+                // R16-P1-01: Clean up FD-staged temp files whenever detached worker spawn fails so disk never leaks
+                PasteInteropEngine.cleanupStagedFiles(job.files, stagingDirectory: service.pasteInterop.stagingDirectory)
                 // R15-P2-03: If sync delivery ALREADY succeeded (queued != true) and only delayed-clear spawn failed,
                 // keep `delivered` (log warning to stderr) so NemessixPaste does NOT double-paste via Ctrl+V!
                 if outcome.response.isDelivered && outcome.response.queued != true {

@@ -106,8 +106,21 @@ public final class NexusDroidService: @unchecked Sendable {
             },
             jobVerifier: { job in
                 try ProtectedAVDGuard.validateAVDName(job.avdName)
-                guard !metaStore.isProtectedRunningAVD(job.avdName, avdHome: sdkPaths.avdHome) else {
-                    throw NexusDroidError.protectedAVD(job.avdName)
+                let isProtected = metaStore.isProtectedRunningAVD(job.avdName, avdHome: sdkPaths.avdHome)
+                if !job.files.isEmpty || job.autoInstallAPKs {
+                    guard !isProtected else {
+                        throw NexusDroidError.protectedAVD(job.avdName)
+                    }
+                }
+                if isProtected, let text = job.text, !text.isEmpty {
+                    guard ClipboardPrivacyFilter.isAllowed(
+                        types: ["public.utf8-plain-text"],
+                        text: text,
+                        allowEmpty: false,
+                        backgroundSync: false
+                    ) else {
+                        throw NexusDroidError.invalidConfig("Protected AVD interop text blocked by privacy filter")
+                    }
                 }
                 let running = try await adbCtrl.mapRunningAVDs()
                 let matchedSerial: String? = {

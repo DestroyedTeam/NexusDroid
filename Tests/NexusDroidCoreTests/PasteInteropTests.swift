@@ -1049,4 +1049,105 @@ final class PasteInteropTests: XCTestCase {
         }
         XCTAssertTrue(emptyClearWrites.isEmpty, "Hash-checked clear must NOT clobber newer Android clipboard text")
     }
+
+    // MARK: - 10. R16 Regression Tests (P1-01, P2-01, P2-03, P2-04)
+
+    func testR16P203Long80ChineseCharFilenameStagingAndSanitization() async throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let paths = makeSandboxPaths(root: root)
+        let stageDir = paths.appSupportDir.appendingPathComponent("tmp/interop-stage", isDirectory: true)
+
+        // 80 Chinese characters = 240 UTF-8 bytes + ".png" / ".apk" -> fits APFS 255B max cleanly after staging & sanitization!
+        let stem80 = String(repeating: "测", count: 80)
+        let pngURL = root.appendingPathComponent("\(stem80).png")
+        let apkURL = root.appendingPathComponent("\(stem80).apk")
+        try Data("PNG-80-CJK".utf8).write(to: pngURL)
+        try Data("APK-80-CJK".utf8).write(to: apkURL)
+
+        let (files, _) = try PasteInteropValidator.validateSourceFiles(
+            [pngURL.path, apkURL.path],
+            requestId: "r16-cjk80",
+            kind: .files,
+            stagingDirectory: stageDir
+        )
+        XCTAssertEqual(files.count, 2)
+        for item in files {
+            XCTAssertLessThanOrEqual(item.remoteFileName.utf8.count, 200, "Sanitized remote filename must stay well under APFS 255B limit")
+            let staged = try XCTUnwrap(item.stagedPath)
+            let stagedName = URL(fileURLWithPath: staged).lastPathComponent
+            XCTAssertLessThanOrEqual(stagedName.utf8.count, 64, "Staging filename must be compact ASCII <= 64B")
+            XCTAssertTrue(fm.fileExists(atPath: staged))
+        }
+        XCTAssertTrue(try XCTUnwrap(files[0].stagedPath).hasSuffix(".png"))
+        XCTAssertTrue(try XCTUnwrap(files[1].stagedPath).hasSuffix(".apk"))
+
+        // R16-P1-01: public cleanupStagedFiles removes staged copies cleanly
+        PasteInteropEngine.cleanupStagedFiles(files, stagingDirectory: stageDir)
+        for item in files {
+            XCTAssertFalse(fm.fileExists(atPath: try XCTUnwrap(item.stagedPath)))
+        }
+    }
+
+    func testR16P101AndP201AndP204CleanupInFlightDedupAndUnconditionalJobVerifier() async throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = makeSandboxPaths(root: root)
+
+        // R16-P2-01: Concurrent identical requestId calls execute deliverCore exactly ONCE
+        let resolveCount = Mutex<Int>(0)
+        let runner = RecordingProcessRunner(delayMs: 50)
+        let adb = ADBController(paths: paths, runner: runner)
+        let clipboard = ClipboardSyncEngine(adb: adb, runner: runner)
+        let verifierInvocations = Mutex<Int>(0)
+
+        let engine = PasteInteropEngine(
+            adb: adb,
+            clipboard: clipboard,
+            targetResolver: { pid in
+                guard pid == 9001 else { return nil }
+                resolveCount.withLock { $0 += 1 }
+                try? await Task.sleep(for: .milliseconds(80))
+                return PasteInteropTarget(avdName: "AVD_Dedup", serial: "emulator-5554", pid: 9001, isProtected: false)
+            },
+            jobVerifier: { job in
+                verifierInvocations.withLock { $0 += 1 }
+                if job.serial != "emulator-5554" {
+                    throw NexusDroidError.verificationFailed("serial mismatch")
+                }
+            }
+        )
+
+        let req = PasteInteropRequest(
+            requestId: "concurrent-dedup-id",
+            targetPid: 9001,
+            explicitUserTrigger: true,
+            kind: .text,
+            text: "并发去重测试"
+        )
+        async let r1 = engine.deliver(req)
+        async let r2 = engine.deliver(req)
+        async let r3 = engine.deliver(req)
+        let results = await [r1, r2, r3]
+        XCTAssertTrue(results.allSatisfy { $0.response.status == "delivered" })
+        XCTAssertEqual(resolveCount.withLock { $0 }, 1, "Concurrent identical requestId must deduplicate atomically under a single lock")
+
+        // R16-P2-04: executeFileTransferJob unconditionally calls jobVerifier even on text-only/clear-only jobs
+        let textOnlyJob = PasteInteropBackgroundJob(
+            requestId: "r16-verify-text-only",
+            avdName: "AVD_Dedup",
+            serial: "emulator-WRONG",
+            text: "hello",
+            explicitUserTrigger: true,
+            files: [],
+            autoInstallAPKs: false
+        )
+        do {
+            _ = try await engine.executeFileTransferJob(textOnlyJob)
+            XCTFail("Expected unconditional jobVerifier to reject mismatched serial on text-only job")
+        } catch {
+            XCTAssertGreaterThanOrEqual(verifierInvocations.withLock { $0 }, 1)
+        }
+    }
 }
