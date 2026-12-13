@@ -359,7 +359,10 @@ public enum EmulatorGRPCClipCodec {
                         continue
                     }
                 }
-                if map["port.serial"] == String(consolePort), let grpcPortStr = map["grpc.port"], let grpcPort = Int(grpcPortStr) {
+                if map["port.serial"] == String(consolePort),
+                   let grpcPortStr = map["grpc.port"],
+                   let grpcPort = Int(grpcPortStr),
+                   (1...65535).contains(grpcPort) {
                     return Endpoint(port: grpcPort, token: map["grpc.token"])
                 }
             }

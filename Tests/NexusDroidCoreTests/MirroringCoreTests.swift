@@ -780,6 +780,15 @@ final class MirroringCoreTests: XCTestCase {
             guard case .protectedAVD = error else { return XCTFail("Unexpected error: \(error)") }
         }
 
+        // R19-P1-01: External unmanaged AVD outside default avdHome must ALSO fail-closed as protectedAVD
+        let externalSession = ScrcpySession(avdName: "External_Unmanaged_AVD", serial: "emulator-5562", paths: paths)
+        do {
+            try await externalSession.start()
+            XCTFail("Expected protectedAVD error for External_Unmanaged_AVD")
+        } catch let error as NexusDroidError {
+            guard case .protectedAVD = error else { return XCTFail("Unexpected error: \(error)") }
+        }
+
         // R18-P2-02: Symlink inside stagingAssetsDir must NOT be trusted as stagingFallback
         try FileManager.default.createDirectory(at: paths.stagingAssetsDir, withIntermediateDirectories: true)
         let targetFile = sandboxRoot.appendingPathComponent("decoy.jar")

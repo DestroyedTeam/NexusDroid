@@ -616,8 +616,8 @@ public final class AVDManager: @unchecked Sendable {
         }
 
         let serial = "emulator-\(port)"
-        stateLock.withLock { allocatedSerials[avdName] = serial }
         let log = try metadata.logFileURL(for: avdName)
+        stateLock.withLock { allocatedSerials[avdName] = serial }
         var lastLaunchedPID: Int32?
 
         func launchAndOptionallyWait(mode: DisplayBackendMode) async throws {

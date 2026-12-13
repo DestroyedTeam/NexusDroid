@@ -78,15 +78,18 @@ public final class ScrcpySession: @unchecked Sendable {
             }
         }
 
-        /// Wakes any blocked `read`/`write` on this socket WITHOUT closing the FD number.
+        /// Wakes any blocked `read`/`write` on this socket WITHOUT closing the FD number,
+        /// holding an active owner reference across `Darwin.shutdown` to prevent close-before-shutdown TOCTOU (`R19-P1-02`).
         func shutdown() {
             let rawFD: Int32 = state.withLock { s in
                 guard !s.closed, !s.shutDown, s.fd >= 0 else { return -1 }
                 s.shutDown = true
+                s.owners += 1
                 return s.fd
             }
             if rawFD >= 0 {
                 Darwin.shutdown(rawFD, SHUT_RDWR)
+                releaseOwner()
             }
         }
 
@@ -251,10 +254,10 @@ public final class ScrcpySession: @unchecked Sendable {
     /// 5) Spawns `app_process ... com.genymobile.scrcpy.Server 5.1` in its own process group.
     /// 6) Connects Video, Audio, and Control TCP streams on `127.0.0.1:<localPort>`.
     public func start(allowUnverifiedAsset: Bool = false) async throws {
-        // 0. Fail-closed ProtectedAVDGuard + serial ownership verification before touching guest
+        // 0. Fail-closed ProtectedAVDGuard + serial ownership verification before touching guest (`R19-P1-01`)
         try ProtectedAVDGuard.validateAVDName(avdName)
         let metadataStore = MetadataStore(baseDirectory: paths.appSupportDir, avdHome: paths.avdHome)
-        guard !metadataStore.isProtected(avdName, avdHome: paths.avdHome) else {
+        guard !metadataStore.isProtectedRunningAVD(avdName, avdHome: paths.avdHome) else {
             throw NexusDroidError.protectedAVD(avdName)
         }
         guard let running = try await adb.mapRunningAVDs()[avdName], running.serial == serial else {
@@ -607,7 +610,7 @@ public final class ScrcpySession: @unchecked Sendable {
         onlyIfGeneration: UInt64? = nil
     ) -> CleanupResult {
         let (didCleanup, targetGen, handles, childPID, forwardPort, failureHandler): (Bool, UInt64, [ManagedFD], pid_t, Int?, ForwardCleanupFailureHandler?) = state.withLock { s in
-            if let onlyIfGeneration, s.generation != onlyIfGeneration {
+            if let onlyIfGeneration, (s.generation != onlyIfGeneration || s.stopping) {
                 return (false, s.generation, [], 0, nil, nil)
             }
             if invalidateGeneration {
@@ -1210,7 +1213,8 @@ public enum GRPCScreenshotFallback {
             return nil
         }
         let reqFrame = encodeGetScreenshotRequestFrame()
-        let maxTimeSecs = max(1, Int(timeout.rounded(.up)))
+        let safeTimeout = (timeout.isFinite && timeout > 0) ? min(timeout, 300) : 5
+        let maxTimeSecs = max(1, Int(safeTimeout.rounded(.up)))
         var args = [
             "--http2-prior-knowledge", "-sS",
             "--connect-timeout", "2",
@@ -1229,9 +1233,12 @@ public enum GRPCScreenshotFallback {
             }
         }
         if let token = endpoint.token, !token.isEmpty {
+            guard !token.contains("\r"), !token.contains("\n"), !token.contains("\0") else {
+                return nil
+            }
             let tempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("nexus-grpc-hdr-\(UUID().uuidString).txt")
-            let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+            let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else { return nil }
             headerFileURL = tempURL
             let headerData = Data("authorization: Bearer \(token)\n".utf8)
@@ -1257,7 +1264,7 @@ public enum GRPCScreenshotFallback {
             environment: [:],
             workingDirectory: nil,
             stdinData: reqFrame,
-            timeout: timeout
+            timeout: safeTimeout
         ), res.succeeded else {
             return nil
         }
