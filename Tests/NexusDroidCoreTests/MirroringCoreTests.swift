@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreGraphics
 import CoreMedia
@@ -817,5 +818,198 @@ final class MirroringCoreTests: XCTestCase {
         )
         XCTAssertFalse(classicArgs.contains("-no-window"))
         XCTAssertFalse(classicArgs.contains("-qt-hide-window"))
+    }
+
+    // MARK: - 8. UX-07 Phase 2 Regression Tests (Preferences, Hover Hysteresis, KeyMapper, Interop PID Routing, FLAG_SECURE, Native Tiler)
+
+    func testPhase2MirroringPreferencesDefaultsClampingAndCodable() throws {
+        // Verify the 3 user-approved default policies (RFC §9)
+        let defaults = MirroringPreferences()
+        XCTAssertEqual(defaults.displayBackend, .nativeMirroring)
+        XCTAssertEqual(defaults.closeBehavior, .hideKeepRunning)
+        XCTAssertEqual(defaults.flagSecurePolicy, .bannerPrompt)
+        XCTAssertEqual(defaults.maxFPS, 60)
+        XCTAssertTrue(defaults.enableAudio)
+        XCTAssertTrue(defaults.throttleWhenOccluded)
+
+        // FPS clamping on init, mutation, and JSON decode
+        var clamped = MirroringPreferences(maxFPS: 999)
+        XCTAssertEqual(clamped.maxFPS, 120)
+        clamped.maxFPS = 5
+        XCTAssertEqual(clamped.maxFPS, 15)
+
+        let rawJSON = Data(#"{"displayBackend":"classic_qt_window","closeBehavior":"stopInstance","flagSecurePolicy":"autoFallback","maxFPS":240,"enableAudio":false,"throttleWhenOccluded":false}"#.utf8)
+        let decoded = try JSONDecoder().decode(MirroringPreferences.self, from: rawJSON)
+        XCTAssertEqual(decoded.displayBackend, .classicQtWindow)
+        XCTAssertEqual(decoded.closeBehavior, .stopInstance)
+        XCTAssertEqual(decoded.flagSecurePolicy, .autoFallback)
+        XCTAssertEqual(decoded.maxFPS, 120)
+        XCTAssertFalse(decoded.enableAudio)
+        XCTAssertFalse(decoded.throttleWhenOccluded)
+    }
+
+    func testPhase2HoverRevealStateMachineHysteresisAndLockContract() {
+        var sm = HoverRevealStateMachine()
+        XCTAssertFalse(sm.isVisible)
+        XCTAssertFalse(sm.isRevealLocked)
+
+        // Middle of phone screen -> no reveal
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 200, insideBounds: true), .cancelPendingShow)
+        XCTAssertFalse(sm.isVisible)
+
+        // Hover intent zone (10 < y <= 36) -> schedule 120ms delay (prevents flicker on quick pass)
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 24, insideBounds: true), .scheduleShow(delayMs: 120))
+        XCTAssertFalse(sm.isVisible)
+        XCTAssertTrue(sm.commitScheduledShow())
+        XCTAssertTrue(sm.isVisible)
+
+        // Buffer zone (36 < y <= 44) while visible -> stays visible (hysteresis!)
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 40, insideBounds: true), .cancelPendingHide)
+        XCTAssertTrue(sm.isVisible)
+
+        // Exit below 44pt -> schedule 220ms hide
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 80, insideBounds: true), .scheduleHide(delayMs: 220))
+        XCTAssertTrue(sm.commitScheduledHide())
+        XCTAssertFalse(sm.isVisible)
+
+        // Immediate top edge (<= 10pt) -> show immediately with 0ms delay
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 6, insideBounds: true), .showImmediately)
+        XCTAssertTrue(sm.isVisible)
+
+        // Lock while popover is open -> moving away or exiting window NEVER hides top bar
+        XCTAssertEqual(sm.handleLockChanged(true), .cancelPendingHide)
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 300, insideBounds: true), .cancelPendingHide)
+        XCTAssertEqual(sm.handlePointerExited(), .none)
+        XCTAssertFalse(sm.commitScheduledHide())
+        XCTAssertTrue(sm.isVisible)
+
+        // Unlock -> exiting now schedules hide cleanly
+        XCTAssertEqual(sm.handleLockChanged(false), .none)
+        XCTAssertEqual(sm.handlePointerExited(), .scheduleHide(delayMs: 220))
+        XCTAssertTrue(sm.commitScheduledHide())
+        XCTAssertFalse(sm.isVisible)
+    }
+
+    func testPhase2AndroidKeyCodeMapperNavigationLettersModifiersAndCommandExclusion() {
+        // Return / Backspace / Escape / Arrows
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 36, charactersIgnoringModifiers: "\r", modifierFlagsRaw: 0)?.keyCode, 66) // KEYCODE_ENTER
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 51, charactersIgnoringModifiers: nil, modifierFlagsRaw: 0)?.keyCode, 67) // KEYCODE_DEL
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 53, charactersIgnoringModifiers: nil, modifierFlagsRaw: 0)?.keyCode, 111) // KEYCODE_ESCAPE
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 123, charactersIgnoringModifiers: nil, modifierFlagsRaw: 0)?.keyCode, 21) // DPAD_LEFT
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 126, charactersIgnoringModifiers: nil, modifierFlagsRaw: 0)?.keyCode, 19) // DPAD_UP
+
+        // Shift + A -> KEYCODE_A (29) with META_SHIFT_ON
+        let shiftFlag = NSEvent.ModifierFlags.shift.rawValue
+        let mappedA = AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 0, charactersIgnoringModifiers: "a", modifierFlagsRaw: shiftFlag)
+        XCTAssertEqual(mappedA?.keyCode, 29)
+        XCTAssertNotEqual((mappedA?.metaState ?? 0) & 0x1, 0)
+
+        // Command chords must NOT be mapped as raw Android keystrokes (handled by NSResponder menu chain)
+        let cmdFlag = NSEvent.ModifierFlags.command.rawValue
+        XCTAssertNil(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 8, charactersIgnoringModifiers: "c", modifierFlagsRaw: cmdFlag))
+    }
+
+    func testPhase2ServiceActiveMirroringSelfPIDInteropRoutingAndFlagSecureDetection() async throws {
+        // Mock ProcessRunner simulating 1 running managed AVD (`AVD_Mirror_Test` on `emulator-5564`)
+        // plus `dumpsys window windows` with FLAG_SECURE on background window vs focused window.
+        final class Phase2MockRunner: ProcessRunning, @unchecked Sendable {
+            let dumpsysMode = Mutex<String>("background_only")
+            func run(
+                executable: String,
+                arguments: [String],
+                environment: [String: String],
+                workingDirectory: URL?,
+                stdinData: Data?,
+                timeout: TimeInterval
+            ) async throws -> ProcessResult {
+                let joined = arguments.joined(separator: " ")
+                if arguments == ["devices"] {
+                    return ProcessResult(exitCode: 0, stdout: "List of devices attached\nemulator-5564\tdevice\n", stderr: "")
+                }
+                if joined.contains("emu avd name") {
+                    return ProcessResult(exitCode: 0, stdout: "AVD_Mirror_Test\nOK\n", stderr: "")
+                }
+                if joined.contains("dumpsys window windows") {
+                    let mode = dumpsysMode.withLock { $0 }
+                    if mode == "background_only" {
+                        let out = """
+                          Window #1 Window{aaaa111 u0 com.bank.hidden/SecureActivity}:
+                            mAttrs={(0,0)(fillxfill) fl=FLAG_SECURE}
+                          Window #2 Window{bbbb222 u0 com.android.launcher3/Launcher}:
+                            mAttrs={(0,0)(fillxfill) fl=FLAG_LAYOUT_IN_SCREEN}
+                          mCurrentFocus=Window{bbbb222 u0 com.android.launcher3/Launcher}
+                        """
+                        return ProcessResult(exitCode: 0, stdout: out, stderr: "")
+                    } else {
+                        let out = """
+                          Window #1 Window{cccc333 u0 com.bank.pay/PayActivity}:
+                            mAttrs={(0,0)(fillxfill) fl=FLAG_SECURE FLAG_DIM_BEHIND}
+                          mCurrentFocus=Window{cccc333 u0 com.bank.pay/PayActivity}
+                        """
+                        return ProcessResult(exitCode: 0, stdout: out, stderr: "")
+                    }
+                }
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+        }
+
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nexus-droid-p2-service-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let paths = SDKLocator.detect(environment: [
+            "HOME": sandbox.path,
+            "ANDROID_HOME": sandbox.appendingPathComponent("sdk").path,
+            "ANDROID_AVD_HOME": sandbox.appendingPathComponent("avd").path,
+            "NEXUS_DROID_APP_SUPPORT": sandbox.appendingPathComponent("app-support").path
+        ])
+        let runner = Phase2MockRunner()
+        let service = NexusDroidService(paths: paths, runner: runner)
+
+        // Register AVD_Mirror_Test as managed by Nexus Droid
+        var meta = InstanceMetadata(avdName: "AVD_Mirror_Test")
+        meta.managedByNexusDroid = true
+        try service.metadataStore.save(meta)
+
+        // 1. With no active mirroring window, targetPid == getpid() must return fallback (never hijack Control Center!)
+        XCTAssertNil(service.activeMirroringAVDName())
+        let reqNoActive = PasteInteropRequest(
+            requestId: "req-no-active",
+            targetPid: Int64(getpid()),
+            explicitUserTrigger: true,
+            kind: .text,
+            text: "Hello"
+        )
+        let respNoActive = await service.deliverPasteInterop(reqNoActive, allowAsyncQueue: false)
+        XCTAssertFalse(respNoActive.isDelivered)
+
+        // 2. With AVD_Mirror_Test active in a native mirroring window, targetPid == getpid() resolves AVD_Mirror_Test!
+        service.setActiveMirroringAVDName("AVD_Mirror_Test")
+        XCTAssertEqual(service.activeMirroringAVDName(), "AVD_Mirror_Test")
+        let resolved = await service.avdManager.resolveRunningTarget(forAVDName: "AVD_Mirror_Test")
+        XCTAssertEqual(resolved?.avdName, "AVD_Mirror_Test")
+        XCTAssertEqual(resolved?.serial, "emulator-5564")
+        XCTAssertEqual(resolved?.isProtected, false)
+
+        // 3. FLAG_SECURE detection must ignore background windows and trigger ONLY on mCurrentFocus
+        let bgFlagSecure = await service.detectFlagSecureOnScreen(avdName: "AVD_Mirror_Test")
+        XCTAssertFalse(bgFlagSecure, "Background hidden FLAG_SECURE window must NOT trigger false positive")
+
+        runner.dumpsysMode.withLock { $0 = "focused_secure" }
+        let focusedFlagSecure = await service.detectFlagSecureOnScreen(avdName: "AVD_Mirror_Test")
+        XCTAssertTrue(focusedFlagSecure, "Focused FLAG_SECURE window must be detected accurately")
+
+        service.setActiveMirroringAVDName(nil)
+        XCTAssertNil(service.activeMirroringAVDName())
+    }
+
+    @MainActor
+    func testPhase2WindowTilerNativeWindowsRequiresZeroAccessibilityPermission() {
+        let tiler = WindowTiler()
+        let empty = tiler.tileNativeWindows([])
+        XCTAssertEqual(empty.tiledCount, 0)
+        XCTAssertTrue(empty.accessibilityGranted)
+        XCTAssertNil(empty.warning)
     }
 }

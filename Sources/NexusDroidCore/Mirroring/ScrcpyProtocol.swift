@@ -527,6 +527,239 @@ public enum ScrcpyDeviceMessage: Equatable, Sendable {
     }
 }
 
+// MARK: - macOS HIToolbox Virtual KeyCode → Android KeyEvent Mapper (`UX-07` Phase 2)
+
+public enum AndroidKeyCodeMapper {
+    public static let keyCodeCopy: Int32 = 278
+    public static let keyCodeCut: Int32 = 277
+    public static let keyCodePaste: Int32 = 279
+    public static let keyCodeC: Int32 = 31
+    public static let keyCodeV: Int32 = 50
+    public static let keyCodeX: Int32 = 52
+    public static let keyCodeA: Int32 = 29
+    public static let keyCodeZ: Int32 = 54
+    public static let metaCtrlOn: Int32 = 0x1000 | 0x2000
+
+    public static let metaShiftOn: Int32 = 0x1 | 0x40
+    public static let metaAltOn: Int32 = 0x2 | 0x10
+
+    // macOS NSEvent.ModifierFlags bit shifts
+    private static let macShiftMask: UInt = 1 << 17
+    private static let macControlMask: UInt = 1 << 18
+    private static let macOptionMask: UInt = 1 << 19
+    private static let macCommandMask: UInt = 1 << 20
+
+    public static func mapMacKeyEvent(
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String?,
+        modifierFlagsRaw: UInt
+    ) -> (keyCode: Int32, metaState: Int32)? {
+        // Command shortcuts are handled by AppKit NSResponder; never forward as META_META_ON or plain typing.
+        guard (modifierFlagsRaw & macCommandMask) == 0 else {
+            return nil
+        }
+
+        let resolvedKeyCode: Int32? = {
+            if let special = mapSpecialOrNavigationKeyCode(keyCode) {
+                return special
+            }
+            if isANSILetterKeyCode(keyCode),
+               let letterCode = mapSingleASCIILetter(charactersIgnoringModifiers) {
+                return letterCode
+            }
+            if let ansi = mapANSIPrintableKeyCode(keyCode) {
+                return ansi
+            }
+            return mapFallbackCharacter(charactersIgnoringModifiers)
+        }()
+
+        guard let androidKeyCode = resolvedKeyCode else {
+            return nil
+        }
+
+        var metaState: Int32 = 0
+        if (modifierFlagsRaw & macShiftMask) != 0 {
+            metaState |= metaShiftOn
+        }
+        if (modifierFlagsRaw & macControlMask) != 0 {
+            metaState |= metaCtrlOn
+        }
+        if (modifierFlagsRaw & macOptionMask) != 0 {
+            metaState |= metaAltOn
+        }
+        return (keyCode: androidKeyCode, metaState: metaState)
+    }
+
+    private static func mapSpecialOrNavigationKeyCode(_ keyCode: UInt16) -> Int32? {
+        switch keyCode {
+        case 36:  return 66  // Return -> KEYCODE_ENTER
+        case 76:  return 160 // Keypad Enter -> KEYCODE_NUMPAD_ENTER
+        case 48:  return 61  // Tab -> KEYCODE_TAB
+        case 49:  return 62  // Space -> KEYCODE_SPACE
+        case 51:  return 67  // Delete / Backspace -> KEYCODE_DEL
+        case 53:  return 111 // Escape -> KEYCODE_ESCAPE
+        case 117: return 112 // ForwardDelete -> KEYCODE_FORWARD_DEL
+        case 123: return 21  // LeftArrow -> KEYCODE_DPAD_LEFT
+        case 124: return 22  // RightArrow -> KEYCODE_DPAD_RIGHT
+        case 125: return 20  // DownArrow -> KEYCODE_DPAD_DOWN
+        case 126: return 19  // UpArrow -> KEYCODE_DPAD_UP
+        case 115: return 122 // Home -> KEYCODE_MOVE_HOME
+        case 119: return 123 // End -> KEYCODE_MOVE_END
+        case 116: return 92  // PageUp -> KEYCODE_PAGE_UP
+        case 121: return 93  // PageDown -> KEYCODE_PAGE_DOWN
+        // Function keys F1-F12
+        case 0x7A: return 131 // F1
+        case 0x78: return 132 // F2
+        case 0x63: return 133 // F3
+        case 0x76: return 134 // F4
+        case 0x60: return 135 // F5
+        case 0x61: return 136 // F6
+        case 0x62: return 137 // F7
+        case 0x64: return 138 // F8
+        case 0x65: return 139 // F9
+        case 0x6D: return 140 // F10
+        case 0x67: return 141 // F11
+        case 0x6F: return 142 // F12
+        // Numeric keypad
+        case 0x52: return 144 // Keypad 0
+        case 0x53: return 145 // Keypad 1
+        case 0x54: return 146 // Keypad 2
+        case 0x55: return 147 // Keypad 3
+        case 0x56: return 148 // Keypad 4
+        case 0x57: return 149 // Keypad 5
+        case 0x58: return 150 // Keypad 6
+        case 0x59: return 151 // Keypad 7
+        case 0x5B: return 152 // Keypad 8
+        case 0x5C: return 153 // Keypad 9
+        case 0x4B: return 154 // Keypad Divide
+        case 0x43: return 155 // Keypad Multiply
+        case 0x4E: return 156 // Keypad Minus
+        case 0x45: return 157 // Keypad Plus
+        case 0x41: return 158 // Keypad Decimal
+        case 0x51: return 161 // Keypad Equals
+        default:
+            return nil
+        }
+    }
+
+    private static func isANSILetterKeyCode(_ keyCode: UInt16) -> Bool {
+        switch keyCode {
+        case 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+             0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x1F, 0x20, 0x22,
+             0x23, 0x25, 0x26, 0x28, 0x2D, 0x2E:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func mapANSIPrintableKeyCode(_ keyCode: UInt16) -> Int32? {
+        switch keyCode {
+        // Letters A-Z (Carbon/HIToolbox kVK_ANSI_*)
+        case 0x00: return 29 // A
+        case 0x0B: return 30 // B
+        case 0x08: return 31 // C
+        case 0x02: return 32 // D
+        case 0x0E: return 33 // E
+        case 0x03: return 34 // F
+        case 0x05: return 35 // G
+        case 0x04: return 36 // H
+        case 0x22: return 37 // I
+        case 0x26: return 38 // J
+        case 0x28: return 39 // K
+        case 0x25: return 40 // L
+        case 0x2E: return 41 // M
+        case 0x2D: return 42 // N
+        case 0x1F: return 43 // O
+        case 0x23: return 44 // P
+        case 0x0C: return 45 // Q
+        case 0x0F: return 46 // R
+        case 0x01: return 47 // S
+        case 0x11: return 48 // T
+        case 0x20: return 49 // U
+        case 0x09: return 50 // V
+        case 0x0D: return 51 // W
+        case 0x07: return 52 // X
+        case 0x10: return 53 // Y
+        case 0x06: return 54 // Z
+        // Digits 0-9
+        case 0x1D: return 7  // 0
+        case 0x12: return 8  // 1
+        case 0x13: return 9  // 2
+        case 0x14: return 10 // 3
+        case 0x15: return 11 // 4
+        case 0x17: return 12 // 5
+        case 0x16: return 13 // 6
+        case 0x1A: return 14 // 7
+        case 0x1C: return 15 // 8
+        case 0x19: return 16 // 9
+        // Common punctuation - = [ ] \ ; ' , . / `
+        case 0x1B: return 69 // - (KEYCODE_MINUS)
+        case 0x18: return 70 // = (KEYCODE_EQUALS)
+        case 0x21: return 71 // [ (KEYCODE_LEFT_BRACKET)
+        case 0x1E: return 72 // ] (KEYCODE_RIGHT_BRACKET)
+        case 0x2A: return 73 // \ (KEYCODE_BACKSLASH)
+        case 0x29: return 74 // ; (KEYCODE_SEMICOLON)
+        case 0x27: return 75 // ' (KEYCODE_APOSTROPHE)
+        case 0x2B: return 55 // , (KEYCODE_COMMA)
+        case 0x2F: return 56 // . (KEYCODE_PERIOD)
+        case 0x2C: return 76 // / (KEYCODE_SLASH)
+        case 0x32: return 68 // ` (KEYCODE_GRAVE)
+        default:
+            return nil
+        }
+    }
+
+    private static func mapSingleASCIILetter(_ chars: String?) -> Int32? {
+        guard let chars, chars.unicodeScalars.count == 1, let scalar = chars.unicodeScalars.first else {
+            return nil
+        }
+        let v = scalar.value
+        if v >= 65 && v <= 90 { // 'A'...'Z'
+            return Int32(29 + (v - 65))
+        }
+        if v >= 97 && v <= 122 { // 'a'...'z'
+            return Int32(29 + (v - 97))
+        }
+        return nil
+    }
+
+    private static func mapFallbackCharacter(_ chars: String?) -> Int32? {
+        guard let chars, chars.unicodeScalars.count == 1, let scalar = chars.unicodeScalars.first else {
+            return nil
+        }
+        if let letter = mapSingleASCIILetter(chars) {
+            return letter
+        }
+        let v = scalar.value
+        if v >= 48 && v <= 57 { // '0'...'9'
+            return Int32(7 + (v - 48))
+        }
+        switch scalar {
+        case "\r", "\n": return 66
+        case "\t": return 61
+        case " ": return 62
+        case "\u{7F}", "\u{08}": return 67
+        case "\u{1B}": return 111
+        case "-": return 69
+        case "=": return 70
+        case "[": return 71
+        case "]": return 72
+        case "\\": return 73
+        case ";": return 74
+        case "'": return 75
+        case ",": return 55
+        case ".": return 56
+        case "/": return 76
+        case "`": return 68
+        case "@": return 77
+        case "+": return 81
+        default:
+            return nil
+        }
+    }
+}
+
 // MARK: - Big-Endian Helpers
 
 @inline(__always)

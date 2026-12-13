@@ -425,6 +425,9 @@ struct InstanceSidebarView: View {
                 viewModel.selectedInstanceName = instance.name
                 viewModel.selectedTab = .hardware
             },
+            onOpenScreen: viewModel.canOpenScreen(instance) ? {
+                viewModel.openMirroringWindow(for: instance)
+            } : nil,
             onPlayStop: {
                 Task {
                     if instance.state == .running || instance.state == .booting {
@@ -439,6 +442,11 @@ struct InstanceSidebarView: View {
             }
         )
         .contextMenu {
+            if instance.state == .running {
+                Button(localization.tr("打开镜像窗口", "Open Mirroring Window"), systemImage: "macwindow") {
+                    viewModel.openMirroringWindow(for: instance)
+                }
+            }
             if instance.state == .running || instance.state == .booting {
                 Button(s.actionStop) {
                     Task { await viewModel.stopInstance(instance) }
@@ -544,6 +552,7 @@ private struct InstanceSidebarCard: View {
     let localization: LocalizationStore
     let onSelect: () -> Void
     let onOpenSettings: () -> Void
+    let onOpenScreen: (() -> Void)?
     let onPlayStop: () -> Void
     let onDropAPK: @MainActor ([URL]) -> Void
 
@@ -637,6 +646,13 @@ private struct InstanceSidebarCard: View {
                         }
                         .help(localization.tr("硬件与实例配置", "Instance Hardware & Configuration"))
 
+                        if let onOpenScreen {
+                            NexusIconButton(systemImage: "iphone.gen3", dimension: 22, iconSize: 12, isActive: true) {
+                                onOpenScreen()
+                            }
+                            .accessibilityLabel(localization.tr("打开屏幕", "Open Screen"))
+                            .help(localization.tr("打开屏幕", "Open Screen"))
+                        }
                         if isBusy {
                             ProgressView()
                                 .controlSize(.small)

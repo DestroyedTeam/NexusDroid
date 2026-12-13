@@ -89,7 +89,8 @@ struct MainWindowView: View {
                         errorBannerView(errorText)
                     }
 
-                    if let axNotice = viewModel.accessibilityNotice, !viewModel.macShortcutBridgeEnabled {
+                    if viewModel.mirroringPreferences.displayBackend == .classicQtWindow,
+                       let axNotice = viewModel.accessibilityNotice, !viewModel.macShortcutBridgeEnabled {
                         accessibilityNoticeStrip(axNotice)
                     }
 

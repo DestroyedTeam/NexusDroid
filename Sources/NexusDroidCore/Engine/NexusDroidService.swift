@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import Synchronization
 
 public struct EndToEndVerificationReport: Codable, Equatable, Sendable {
     public let avdName: String
@@ -73,8 +74,13 @@ public final class NexusDroidService: @unchecked Sendable {
 
     private let compositeBootstrapLock = NSLock()
     private var activeCompositeBootstrapTask: Task<BootstrapResult, Error>?
+    private final class ActiveMirroringBox: Sendable {
+        let mutex = Mutex<String?>(nil)
+    }
+
     private let interopServerLock = NSLock()
     private var activeInteropServer: InteropBridgeServer?
+    private let activeMirroringAVD = ActiveMirroringBox()
 
     public init(
         paths: SDKPaths = SDKLocator.detect(),
@@ -97,12 +103,17 @@ public final class NexusDroidService: @unchecked Sendable {
         let metaStore = self.metadataStore
         let adbCtrl = self.adb
         let sdkPaths = self.paths
+        let activeAVDMutex = self.activeMirroringAVD
         self.pasteInterop = PasteInteropEngine(
             adb: self.adb,
             clipboard: self.clipboard,
             stagingDirectory: paths.appSupportDir.appendingPathComponent("tmp/interop-stage", isDirectory: true),
             targetResolver: { targetPID in
                 guard targetPID > 0, targetPID <= Int64(Int32.max) else { return nil }
+                if Int32(targetPID) == getpid() {
+                    guard let activeName = activeAVDMutex.mutex.withLock({ $0 }) else { return nil }
+                    return await avdMgr.resolveRunningTarget(forAVDName: activeName)
+                }
                 return await avdMgr.resolveRunningTarget(forPID: Int32(targetPID))
             },
             jobVerifier: { job in
@@ -571,6 +582,171 @@ public final class NexusDroidService: @unchecked Sendable {
             throw NexusDroidError.avdNotRunning(avdName)
         }
         return await GRPCScreenshotFallback.fetchPNG(serial: serial, expectedAVDName: avdName, timeout: timeout)
+    }
+
+    public func setActiveMirroringAVDName(_ avdName: String?) {
+        let normalized: String?
+        if let raw = avdName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           (try? ProtectedAVDGuard.validateAVDName(raw)) != nil {
+            normalized = raw
+        } else {
+            normalized = nil
+        }
+        activeMirroringAVD.mutex.withLock { $0 = normalized }
+    }
+
+    public func activeMirroringAVDName() -> String? {
+        activeMirroringAVD.mutex.withLock { $0 }
+    }
+
+    /// Inspects `dumpsys window windows` on a running AVD and returns `true` strictly when the focused
+    /// window block contains `FLAG_SECURE` (never false-positiving on background hidden windows or dark UI).
+    public func detectFlagSecureOnScreen(avdName: String) async -> Bool {
+        guard (try? ProtectedAVDGuard.validateAVDName(avdName)) != nil else {
+            return false
+        }
+        let serial: String
+        if let exact = try? await runningSerial(for: avdName) {
+            serial = exact
+        } else if let running = try? await adb.mapRunningAVDs(),
+                  let ciKey = running.keys.sorted().first(where: { $0.lowercased() == avdName.lowercased() }),
+                  let ciRuntime = running[ciKey] {
+            serial = ciRuntime.serial
+        } else {
+            return false
+        }
+        guard let result = try? await adb.runADB(
+            ["-s", serial, "shell", "dumpsys window windows"],
+            timeout: 3
+        ), result.succeeded else {
+            return false
+        }
+        return Self.parseFocusedWindowFlagSecure(from: result.stdout)
+    }
+
+    internal static func parseFocusedWindowFlagSecure(from dumpsysOutput: String) -> Bool {
+        let lines = dumpsysOutput.components(separatedBy: .newlines)
+        guard let focus = extractFocusedWindowToken(from: lines) else {
+            return false
+        }
+
+        let fullToken = "Window{\(focus.inner)}"
+        let windowHash = focus.inner.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+
+        var matchedBlocks: [[String]] = []
+        var idx = 0
+        while idx < lines.count {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let isWindowHeader = (trimmed.hasPrefix("Window #") || trimmed.hasPrefix("Window{"))
+                && trimmed.contains("Window{")
+            if isWindowHeader {
+                let matchesToken = trimmed.contains(fullToken)
+                    || (!windowHash.isEmpty && (trimmed.contains("Window{\(windowHash) ") || trimmed.contains("Window{\(windowHash)}")))
+                if matchesToken {
+                    let headerIndent = line.prefix(while: { $0 == " " || $0 == "\t" }).count
+                    var block: [String] = [line]
+                    var nextIdx = idx + 1
+                    while nextIdx < lines.count {
+                        let nextLine = lines[nextIdx]
+                        let nextTrimmed = nextLine.trimmingCharacters(in: .whitespaces)
+                        if nextTrimmed.isEmpty {
+                            nextIdx += 1
+                            continue
+                        }
+                        if nextTrimmed.hasPrefix("Window #") || nextTrimmed.hasPrefix("Window{") {
+                            break
+                        }
+                        let nextIndent = nextLine.prefix(while: { $0 == " " || $0 == "\t" }).count
+                        if headerIndent > 0 && nextIndent <= headerIndent {
+                            break
+                        }
+                        if headerIndent == 0 && (
+                            nextTrimmed.hasPrefix("mCurrentFocus=")
+                            || nextTrimmed.hasPrefix("mFocusedWindow=")
+                            || nextTrimmed.hasPrefix("mFocusedApp=")
+                            || nextTrimmed.hasPrefix("mGlobalConfiguration=")
+                            || nextTrimmed.hasPrefix("Display:")
+                            || nextTrimmed.hasPrefix("WINDOW MANAGER")
+                        ) {
+                            break
+                        }
+                        block.append(nextLine)
+                        nextIdx += 1
+                    }
+                    matchedBlocks.append(block)
+                    idx = nextIdx
+                    continue
+                }
+            }
+            idx += 1
+        }
+
+        if matchedBlocks.isEmpty {
+            return windowBlockContainsFlagSecure([focus.line])
+        }
+        return matchedBlocks.contains(where: { windowBlockContainsFlagSecure($0) })
+    }
+
+    private static func extractFocusedWindowToken(from lines: [String]) -> (inner: String, line: String)? {
+        for key in ["mCurrentFocus=", "mFocusedWindow="] {
+            var sawKey = false
+            for line in lines where line.contains(key) {
+                sawKey = true
+                guard let keyRange = line.range(of: key) else { continue }
+                let afterKey = line[keyRange.upperBound...]
+                guard let winRange = afterKey.range(of: "Window{") else { continue }
+                let afterWin = afterKey[winRange.upperBound...]
+                if let closeIdx = afterWin.firstIndex(of: "}") {
+                    let inner = String(afterWin[..<closeIdx]).trimmingCharacters(in: .whitespaces)
+                    if !inner.isEmpty {
+                        return (inner, line)
+                    }
+                }
+            }
+            if sawKey {
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func windowBlockContainsFlagSecure(_ blockLines: [String]) -> Bool {
+        for line in blockLines {
+            if line.contains("FLAG_SECURE") {
+                return true
+            }
+            var searchStart = line.startIndex
+            while let flRange = line.range(of: "fl=", range: searchStart..<line.endIndex) {
+                let validPrefix: Bool
+                if flRange.lowerBound == line.startIndex {
+                    validPrefix = true
+                } else {
+                    let prev = line[line.index(before: flRange.lowerBound)]
+                    validPrefix = prev.isWhitespace || prev == "{" || prev == ","
+                }
+                searchStart = flRange.upperBound
+                guard validPrefix else { continue }
+
+                let tail = line[flRange.upperBound...]
+                for rawToken in tail.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "|" }) {
+                    if rawToken.contains("=") {
+                        break
+                    }
+                    let cleaned = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "{}();"))
+                    if cleaned == "SECURE" || cleaned == "FLAG_SECURE" {
+                        return true
+                    }
+                    if cleaned.hasPrefix("0x") || cleaned.hasPrefix("0X"),
+                       let mask = UInt64(cleaned.dropFirst(2), radix: 16),
+                       (mask & 0x2000) != 0 {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     public func stopInstance(avdName: String) async throws {
