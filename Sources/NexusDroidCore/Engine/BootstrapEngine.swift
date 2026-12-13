@@ -1713,7 +1713,9 @@ enum BootstrapIO {
         // Ensure process group cleanup & reap BEFORE releasing childPID so PGID cannot be recycled.
         if control.shouldStop {
             _ = kill(-childPID, SIGTERM)
-            _ = kill(childPID, SIGTERM)
+            if !childExited {
+                _ = kill(childPID, SIGTERM)
+            }
             let deadline = Date().addingTimeInterval(2.0)
             while Date() < deadline {
                 let leaderDone = pollChildExited()

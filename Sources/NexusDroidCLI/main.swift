@@ -2288,11 +2288,28 @@ enum CLI {
             expectedPID = parsed
         }
 
-        // Bounded stdin read (<= 2 MiB) so malformed/DoS input cannot exhaust memory
+        // Bounded stdin read (<= 2 MiB, 2s monotonic total deadline via poll() — R15-P2-03)
         let maxBytes = PasteInteropValidator.maxFrameBytes
+        let readDeadlineNs = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
         var input = Data()
         var buf = [UInt8](repeating: 0, count: 16_384)
         while true {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            guard nowNs < readDeadlineNs else {
+                writeInteropResponse(.fallback(reason: "Stdin JSON read timed out"))
+                return 0
+            }
+            let remainingMs = Int32(min(Int64(Int32.max), Int64((readDeadlineNs - nowNs) / 1_000_000) + 1))
+            var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            let pollRC = Darwin.poll(&pfd, 1, remainingMs)
+            if pollRC == 0 {
+                writeInteropResponse(.fallback(reason: "Stdin JSON read timed out"))
+                return 0
+            }
+            if pollRC < 0 {
+                if errno == EINTR { continue }
+                break
+            }
             let n = buf.withUnsafeMutableBytes { raw -> ssize_t in
                 guard let base = raw.baseAddress else { return -1 }
                 return Darwin.read(STDIN_FILENO, base, raw.count)
@@ -2336,13 +2353,17 @@ enum CLI {
 
         let service = NexusDroidService()
 
-        // Fast-path: if the host app's UDS bridge is running, forward over verified 0600 UDS.
+        // Fast-path: if the host app's UDS bridge is running, re-encode compact single-line JSON (R15-P2-01)
+        // so multi-line / pretty-printed stdin payloads are never truncated at line 1!
         // Only fall through to direct CLI execution on confirmed pre-submission `.unavailable` (`ENOENT`/`ECONNREFUSED`)
         // so post-submission read timeout/close NEVER duplicates delivery!
         if !noUDSForward {
             do {
+                let compactEncoder = JSONEncoder()
+                compactEncoder.outputFormatting = [.withoutEscapingSlashes]
+                let compactLine = try compactEncoder.encode(request)
                 let sendResult = try PasteInteropUDSClient.sendDetailed(
-                    requestLineData: input,
+                    requestLineData: compactLine,
                     to: service.paths.interopSocketURL,
                     connectTimeoutMs: 500,
                     readTimeoutMs: 4_500
@@ -2368,7 +2389,7 @@ enum CLI {
             }
         }
 
-        // Direct CLI fallback execution (synchronously for text/small files; detached worker for large `.zip` batches)
+        // Direct CLI fallback execution (synchronously for text/small files; detached worker for large `.zip` batches & delayed clear)
         let outcome = await service.pasteInterop.deliver(
             request,
             allowInProcessAsyncQueue: false,
@@ -2379,12 +2400,18 @@ enum CLI {
             do {
                 try spawnDetachedInteropWorker(job: job, appSupportDir: service.paths.appSupportDir)
             } catch {
-                writeInteropResponse(.fallback(
-                    requestId: request.requestId,
-                    avdName: job.avdName,
-                    reason: "Failed to queue detached interop worker: \(error.localizedDescription)"
-                ))
-                return 0
+                // R15-P2-03: If sync delivery ALREADY succeeded (queued != true) and only delayed-clear spawn failed,
+                // keep `delivered` (log warning to stderr) so NemessixPaste does NOT double-paste via Ctrl+V!
+                if outcome.response.isDelivered && outcome.response.queued != true {
+                    Output.error("Warning: failed to schedule delayed guest clipboard clear: \(error.localizedDescription)")
+                } else if outcome.response.queued == true {
+                    writeInteropResponse(.fallback(
+                        requestId: request.requestId,
+                        avdName: job.avdName,
+                        reason: "Failed to queue detached interop worker: \(error.localizedDescription)"
+                    ))
+                    return 0
+                }
             }
         }
 
@@ -2398,10 +2425,10 @@ enum CLI {
     }
 
     private static func spawnDetachedInteropWorker(job: PasteInteropBackgroundJob, appSupportDir: URL) throws {
-        let fm = FileManager.default
-        let tmpDir = appSupportDir.appendingPathComponent("tmp", isDirectory: true)
-        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmpDir.path)
+        // R15-P1-01: Validate tmpDir via InteropBridgeServer.prepareSecureParentDirectory (0700, non-symlink, same UID)
+        let tmpDir = try InteropBridgeServer.prepareSecureParentDirectory(
+            appSupportDir.appendingPathComponent("tmp", isDirectory: true)
+        )
 
         let jobURL = tmpDir.appendingPathComponent("interop-job-\(UUID().uuidString).json")
         let data = try JSONEncoder().encode(job)
@@ -2475,17 +2502,75 @@ enum CLI {
     }
 
     private static func runDetachedInteropJob(at jobURL: URL) async throws -> Int32 {
-        defer { _ = Darwin.unlink(jobURL.path) }
+        // R15-P1-01: NEVER register unconditional defer { unlink } before validation!
+        // 1) Strictly confine jobURL to canonical <appSupport>/tmp/interop-job-*.json
+        let service = NexusDroidService()
+        let canonicalTmpDir = try InteropBridgeServer.prepareSecureParentDirectory(
+            service.paths.appSupportDir.appendingPathComponent("tmp", isDirectory: true)
+        )
+        let fileName = jobURL.lastPathComponent
+        guard fileName.hasPrefix("interop-job-"),
+              fileName.hasSuffix(".json"),
+              !fileName.contains("/"),
+              !fileName.contains(".."),
+              !PasteInteropValidator.containsControlCharacters(fileName) else {
+            throw CLIError.failure("Refusing interop job file outside allowed naming pattern.")
+        }
+        let parentDir = jobURL.deletingLastPathComponent()
+        let canonicalParent: String = {
+            guard let ptr = Darwin.realpath(parentDir.path, nil) else { return parentDir.standardizedFileURL.path }
+            defer { free(ptr) }
+            return String(cString: ptr)
+        }()
+        guard canonicalParent == canonicalTmpDir.path else {
+            throw CLIError.failure("Refusing interop job file outside canonical appSupport/tmp directory.")
+        }
+        let verifiedJobPath = canonicalTmpDir.appendingPathComponent(fileName).path
+
+        // 2) Open via O_NOFOLLOW and verify fstat(fd) (closes lstat->read TOCTOU; never deletes rejected files!)
+        let fd = Darwin.open(verifiedJobPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            throw CLIError.failure("Refusing missing or symlinked interop job file.")
+        }
         var st = stat()
-        guard lstat(jobURL.path, &st) == 0,
+        guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_uid == geteuid(),
-              (st.st_mode & 0o077) == 0 else {
-            throw CLIError.failure("Refusing insecure or missing interop job file.")
+              (st.st_mode & 0o077) == 0,
+              st.st_size > 0,
+              Int(st.st_size) <= PasteInteropValidator.maxFrameBytes else {
+            _ = Darwin.close(fd)
+            throw CLIError.failure("Refusing insecure, oversized, or non-regular interop job file.")
         }
-        let data = try Data(contentsOf: jobURL)
+
+        // Bounded read directly from verified FD
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = buf.withUnsafeMutableBytes { raw -> ssize_t in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                _ = Darwin.close(fd)
+                throw CLIError.failure("Failed reading interop job file.")
+            }
+            if n == 0 { break }
+            if data.count + n > PasteInteropValidator.maxFrameBytes {
+                _ = Darwin.close(fd)
+                throw CLIError.failure("Interop job file exceeded maximum size.")
+            }
+            data.append(contentsOf: buf[0..<n])
+        }
+        _ = Darwin.close(fd)
+
         let job = try JSONDecoder().decode(PasteInteropBackgroundJob.self, from: data)
-        let service = NexusDroidService()
+
+        // 3) Only AFTER full confinement + fstat + decode pass: unlink immediately BEFORE running transfer
+        //    so rejected files are untouched AND a crash during long transfer leaves no plaintext job file behind!
+        _ = Darwin.unlink(verifiedJobPath)
+
         _ = try await service.pasteInterop.executeFileTransferJob(job)
         return 0
     }

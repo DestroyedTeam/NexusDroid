@@ -93,12 +93,33 @@ public final class NexusDroidService: @unchecked Sendable {
         self.bootstrapCoordinator = BootstrapCoordinatorActor(paths: paths)
         self.assetBootstrap = AssetBootstrapEngine(paths: paths)
         let avdMgr = self.avdManager
+        let metaStore = self.metadataStore
+        let adbCtrl = self.adb
+        let sdkPaths = self.paths
         self.pasteInterop = PasteInteropEngine(
             adb: self.adb,
             clipboard: self.clipboard,
+            stagingDirectory: paths.appSupportDir.appendingPathComponent("tmp/interop-stage", isDirectory: true),
             targetResolver: { targetPID in
                 guard targetPID > 0, targetPID <= Int64(Int32.max) else { return nil }
                 return await avdMgr.resolveRunningTarget(forPID: Int32(targetPID))
+            },
+            jobVerifier: { job in
+                try ProtectedAVDGuard.validateAVDName(job.avdName)
+                guard !metaStore.isProtectedRunningAVD(job.avdName, avdHome: sdkPaths.avdHome) else {
+                    throw NexusDroidError.protectedAVD(job.avdName)
+                }
+                let running = try await adbCtrl.mapRunningAVDs()
+                let matchedSerial: String? = {
+                    if let exact = running[job.avdName]?.serial { return exact }
+                    let lower = job.avdName.lowercased()
+                    return running.first(where: { $0.key.lowercased() == lower })?.value.serial
+                }()
+                guard matchedSerial == job.serial else {
+                    throw NexusDroidError.verificationFailed(
+                        "Interop job serial '\(job.serial)' does not match running AVD '\(job.avdName)'"
+                    )
+                }
             }
         )
         self.startupRecoveryReport = nil
@@ -110,6 +131,10 @@ public final class NexusDroidService: @unchecked Sendable {
         } catch {
             self.startupRecoveryError = SecretRedactor.redact(error.localizedDescription)
         }
+    }
+
+    deinit {
+        stopInteropBridge()
     }
 
     // MARK: - Unified Protection & Integrity Gates (F-P0-001 / RUNTIME-F-03)

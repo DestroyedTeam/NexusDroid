@@ -402,8 +402,10 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
         await state.setMac(text)
     }
 
-    /// Writes text to Android clipboard for `nexus.paste.interop.v1` delivery.
-    /// Non-explicit triggers still enforce full `ClipboardPrivacyFilter`; explicit user triggers enforce 256 KiB cap.
+    /// Writes text to Android clipboard for `nexus.paste.interop.v1` delivery (R15-P1-02).
+    /// Intentionally updates ONLY `state.setAndroid(text)` (NOT `state.setMac`) because NemessixPaste UDS
+    /// `delivered` does not rewrite `NSPasteboard.general`; keeping `lastMac` intact prevents the 0.75s
+    /// `startSync` loop from pushing stale Mac clipboard text back over Android!
     internal func writeTextForInterop(serial: String, text: String, bypassPrivacyFilter: Bool) async throws {
         if bypassPrivacyFilter {
             guard text.utf8.count <= ClipboardPrivacyFilter.maxPayloadBytes else {
@@ -415,8 +417,47 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
             }
         }
         try await writeAndroidClipboardRaw(serial: serial, text: text)
-        await state.setMac(text)
         await state.setAndroid(text)
+    }
+
+    /// Reads the current Android clipboard string without mutating sync state or failing privacy checks
+    /// (used strictly for SHA-256 equality verification before delayed clipboard clear — R15-P2-05).
+    internal func peekAndroidClipboardRaw(serial: String) async -> String? {
+        if let endpoint = EmulatorGRPCClipCodec.discoverGRPCEndpoint(forSerial: serial) {
+            let frame = EmulatorGRPCClipCodec.emptyGRPCFrame()
+            var args = [
+                "--http2-prior-knowledge", "-sS", "-X", "POST",
+                "http://127.0.0.1:\(endpoint.port)/android.emulation.control.EmulatorController/getClipboard",
+                "-H", "content-type: application/grpc",
+                "-H", "te: trailers",
+                "--data-binary", "@-"
+            ]
+            if let token = endpoint.token, !token.isEmpty {
+                args += ["-H", "authorization: Bearer \(token)"]
+            }
+            if let res = try? await runner.run(
+                executable: "/usr/bin/curl",
+                arguments: args,
+                environment: [:],
+                workingDirectory: nil,
+                stdinData: frame,
+                timeout: 10
+            ), res.succeeded, let decoded = EmulatorGRPCClipCodec.decodeClipDataFrame(res.stdoutData) {
+                return decoded
+            }
+        }
+        let script = """
+        if OUT=$(cmd clipboard get-text 2>/dev/null); then
+          printf '%s' "$OUT"
+        elif OUT=$(cmd clipboard get 2>/dev/null); then
+          printf '%s' "$OUT"
+        fi
+        """
+        guard let result = try? await adb.runADB(["-s", serial, "shell", "sh"], stdin: script + "\nexit\n", timeout: 15),
+              result.succeeded else {
+            return nil
+        }
+        return result.stdout.trimmingCharacters(in: .newlines)
     }
 
     private func writeAndroidClipboardRaw(serial: String, text: String) async throws {
@@ -629,6 +670,21 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
         }
     }
 
+    /// Executes one Mac → Android poll tick (exposed internally for deterministic loop-prevention tests — R15-P1-02).
+    @discardableResult
+    internal func syncMacToAndroidOnce(serial: String, pasteboardName: String? = nil) async throws -> Bool {
+        let mac: String? = await MainActor.run {
+            let pb = pasteboardName.map { NSPasteboard(name: NSPasteboard.Name($0)) } ?? NSPasteboard.general
+            return ClipboardPrivacyFilter.readSafeMacPasteboardText(pb, backgroundSync: true)
+        }
+        guard let mac else { return false }
+        let current = await self.state.snapshot()
+        guard current.mac != mac, current.android != mac else { return false }
+        try await self.pushMacTextToAndroid(serial: serial, text: mac)
+        await self.state.setAndroid(mac)
+        return true
+    }
+
     /// Starts single-target bidirectional clipboard sync for the explicitly selected/focused AVD.
     /// Supports empty-string `""` round-trip by tracking optional last values (F-P2-001) and ignores
     /// `dev.nexus.droid.origin` / `dev.nexus.paste.origin` / `com.destroyedteam.nemessixpaste` in background polling (FR-17).
@@ -639,14 +695,7 @@ public final class ClipboardSyncEngine: @unchecked Sendable {
             while !Task.isCancelled {
                 do {
                     _ = try await self.syncAndroidToMacOnce(serial: serial, avdName: avdName)
-
-                    if let mac = await MainActor.run(body: { ClipboardPrivacyFilter.readSafeMacPasteboardText(backgroundSync: true) }) {
-                        let current = await self.state.snapshot()
-                        if current.mac != mac, current.android != mac {
-                            try await self.pushMacTextToAndroid(serial: serial, text: mac)
-                            await self.state.setAndroid(mac)
-                        }
-                    }
+                    _ = try await self.syncMacToAndroidOnce(serial: serial)
                 } catch {
                     // Device may be booting or blocked by privacy filter
                 }

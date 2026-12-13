@@ -383,7 +383,18 @@ final class PasteInteropTests: XCTestCase {
         XCTAssertEqual(nonExplicitAPK.response.status, "fallback")
         XCTAssertFalse(runner.calls.contains { $0.arguments.contains("install") })
 
-        // APK auto_install WITH explicitUserTrigger on non-protected AVD installs
+        // APK auto_install WITH explicitUserTrigger on non-protected AVD queues under async mode (R15-P2-03) and installs under sync mode
+        let queuedAPK = await engine.deliver(PasteInteropRequest(
+            requestId: "apk-auto-queued",
+            targetPid: 5555,
+            explicitUserTrigger: true,
+            kind: .files,
+            filePaths: [apkFile.path],
+            apkInstallPolicy: .autoInstall
+        ))
+        XCTAssertEqual(queuedAPK.response.status, "delivered")
+        XCTAssertEqual(queuedAPK.response.queued, true)
+
         let explicitAPK = await engine.deliver(PasteInteropRequest(
             requestId: "apk-auto-ok",
             targetPid: 5555,
@@ -391,7 +402,7 @@ final class PasteInteropTests: XCTestCase {
             kind: .files,
             filePaths: [apkFile.path],
             apkInstallPolicy: .autoInstall
-        ))
+        ), allowInProcessAsyncQueue: false)
         XCTAssertEqual(explicitAPK.response.status, "delivered")
         XCTAssertNil(explicitAPK.response.apkPendingPaths)
         XCTAssertTrue(runner.calls.contains { $0.arguments.contains("install") })
@@ -704,5 +715,338 @@ final class PasteInteropTests: XCTestCase {
         XCTAssertNil(MacShortcutMatcher.match(type: .keyDown, flags: .maskCommand, keyCode: 12)) // Cmd+Q
         XCTAssertNil(MacShortcutMatcher.match(type: .keyDown, flags: .maskCommand, keyCode: 13)) // Cmd+W
         XCTAssertNil(MacShortcutMatcher.match(type: .keyUp, flags: .maskCommand, keyCode: MacShortcutMatcher.keyCodeV))
+    }
+
+    // MARK: - 9. R15 Regression Matrix (P1-01..P1-05, P2-01..P2-07, P3-01..P3-03)
+
+    func testR15P101RunJobRejectsUnsafeFilesWithoutDeletingAndBlocksProtectedAVD() throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let appDir = root.appendingPathComponent("app", isDirectory: true)
+        let tmpDir = appDir.appendingPathComponent("tmp", isDirectory: true)
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+        let bundleURL = Bundle(for: PasteInteropTests.self).bundleURL
+        let cliURL = bundleURL.deletingLastPathComponent().appendingPathComponent("nexus-droid")
+        guard fm.isExecutableFile(atPath: cliURL.path) else {
+            XCTFail("Expected nexus-droid CLI at \(cliURL.path)")
+            return
+        }
+
+        func runJob(_ path: String) throws -> Int32 {
+            let p = Process()
+            p.executableURL = cliURL
+            p.arguments = ["interop-deliver", "--run-job", path]
+            p.environment = [
+                "HOME": root.path,
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                SDKLocator.appSupportEnvironmentKey: appDir.path
+            ]
+            p.standardOutput = Pipe()
+            p.standardError = Pipe()
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+
+        // 1) File outside appSupport/tmp -> MUST fail AND MUST NOT be deleted!
+        let outsideFile = root.appendingPathComponent("important-user-file.txt")
+        let sentinel = Data("keep-me".utf8)
+        try sentinel.write(to: outsideFile)
+        XCTAssertNotEqual(try runJob(outsideFile.path), 0)
+        XCTAssertEqual(try Data(contentsOf: outsideFile), sentinel, "Rejected outside file must NEVER be deleted")
+
+        // 2) World-readable 0644 file inside tmp -> MUST fail AND MUST NOT be deleted!
+        let looseJob = tmpDir.appendingPathComponent("interop-job-loose.json")
+        try sentinel.write(to: looseJob)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: looseJob.path)
+        XCTAssertNotEqual(try runJob(looseJob.path), 0)
+        XCTAssertEqual(try Data(contentsOf: looseJob), sentinel, "Rejected 0644 file must NEVER be deleted")
+
+        // 3) Symlink inside tmp -> MUST fail AND neither symlink nor target deleted!
+        let symJob = tmpDir.appendingPathComponent("interop-job-sym.json")
+        try fm.createSymbolicLink(atPath: symJob.path, withDestinationPath: outsideFile.path)
+        XCTAssertNotEqual(try runJob(symJob.path), 0)
+        XCTAssertEqual(try Data(contentsOf: outsideFile), sentinel)
+        var symSt = stat()
+        XCTAssertEqual(lstat(symJob.path, &symSt), 0, "Rejected symlink must NEVER be unlinked")
+
+        // 4) Valid 0600 job targeting protected AVD (Pixel_9_API_36_Daily) -> fails V2 gate AND job file unlinked before execution
+        let sampleFile = root.appendingPathComponent("doc.txt")
+        try Data("hello".utf8).write(to: sampleFile)
+        let protJob = PasteInteropBackgroundJob(
+            requestId: "r15-prot-job",
+            avdName: "Pixel_9_API_36_Daily",
+            serial: "emulator-5554",
+            files: [
+                ValidatedInteropFile(
+                    localPath: sampleFile.path,
+                    remoteDirectory: PasteInteropValidator.downloadsRemoteDir,
+                    remoteFileName: "r15_0_doc.txt",
+                    remotePath: "\(PasteInteropValidator.downloadsRemoteDir)/r15_0_doc.txt",
+                    sizeBytes: 5,
+                    category: .genericFile
+                )
+            ],
+            autoInstallAPKs: false
+        )
+        let protJobURL = tmpDir.appendingPathComponent("interop-job-prot.json")
+        try JSONEncoder().encode(protJob).write(to: protJobURL)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: protJobURL.path)
+        XCTAssertNotEqual(try runJob(protJobURL.path), 0, "Protected AVD job must be blocked by V2 gate")
+        XCTAssertFalse(fm.fileExists(atPath: protJobURL.path), "Verified job file should be unlinked before execution")
+    }
+
+    func testR15P102StartSyncDoesNotOverwriteInteropTextWithStaleMacClipboard() async throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = makeSandboxPaths(root: root)
+        let runner = RecordingProcessRunner()
+        let adb = ADBController(paths: paths, runner: runner)
+        let clipboard = ClipboardSyncEngine(adb: adb, runner: runner)
+        let pbName = "dev.nexus.droid.r15p102.\(UUID().uuidString)"
+
+        // Populate Mac pasteboard with M_old and run one normal Mac->Android sync tick
+        await MainActor.run {
+            let pb = NSPasteboard(name: NSPasteboard.Name(pbName))
+            pb.clearContents()
+            pb.setString("M_old_mac_text", forType: .string)
+        }
+        let firstPush = try await clipboard.syncMacToAndroidOnce(serial: "emulator-5554", pasteboardName: pbName)
+        XCTAssertTrue(firstPush)
+
+        // NemessixPaste UDS delivers NEW_INTEROP_TEXT directly to Android without altering Mac pasteboard (still M_old)
+        try await clipboard.writeTextForInterop(serial: "emulator-5554", text: "NEW_INTEROP_TEXT", bypassPrivacyFilter: true)
+        let callsAfterInterop = runner.calls.count
+
+        // Next startSync tick MUST NOT overwrite Android with stale M_old_mac_text!
+        let secondPush = try await clipboard.syncMacToAndroidOnce(serial: "emulator-5554", pasteboardName: pbName)
+        XCTAssertFalse(secondPush, "startSync must NOT re-push stale Mac clipboard after writeTextForInterop")
+        XCTAssertEqual(runner.calls.count, callsAfterInterop)
+    }
+
+    func testR15P103PIDResolutionAndFailClosedRunningAVDProtection() throws {
+        // Command-line parser covers -avd, -avd=, @avdName, and *.avd/userdata-qemu.img
+        XCTAssertEqual(AVDManager.parseAVDName(fromCommandLine: "/sdk/emulator -avd Pixel_Work -no-boot-anim"), "Pixel_Work")
+        XCTAssertEqual(AVDManager.parseAVDName(fromCommandLine: "/sdk/emulator -avd=Pixel_Eq"), "Pixel_Eq")
+        XCTAssertEqual(AVDManager.parseAVDName(fromCommandLine: "/sdk/emulator @AVD_KR_Seoul"), "AVD_KR_Seoul")
+        XCTAssertEqual(AVDManager.parseAVDName(fromCommandLine: "/sdk/qemu-system-aarch64 -drive file=/Users/u/.android/avd/AVD_UK.avd/userdata-qemu.img"), "AVD_UK")
+
+        // O(1) pid_<pid>.ini direct reader
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runningDir = root.appendingPathComponent("running", isDirectory: true)
+        try FileManager.default.createDirectory(at: runningDir, withIntermediateDirectories: true)
+        let pidINI = runningDir.appendingPathComponent("pid_42424.ini")
+        try "port.serial=5558\navd.name=AVD_Fast_Lookup\ngrpc.port=8556\n".write(to: pidINI, atomically: true, encoding: .utf8)
+        let fast = AVDManager.readRunningPIDINI(forPID: 42424, searchDirs: [runningDir])
+        XCTAssertEqual(fast?.avdName, "AVD_Fast_Lookup")
+        XCTAssertEqual(fast?.serial, "emulator-5558")
+
+        // Fail-closed protection for running external AVD outside default avdHome
+        let paths = makeSandboxPaths(root: root)
+        let store = MetadataStore(baseDirectory: paths.appSupportDir, avdHome: paths.avdHome)
+        XCTAssertTrue(store.isProtectedRunningAVD("External_Custom_Home_AVD", avdHome: paths.avdHome))
+        var managedMeta = InstanceMetadata(avdName: "Managed_AVD")
+        managedMeta.managedByNexusDroid = true
+        try store.save(managedMeta)
+        XCTAssertFalse(store.isProtectedRunningAVD("Managed_AVD", avdHome: paths.avdHome))
+    }
+
+    func testR15P104FDStagingIsolatesSourceDeletionAndP105MediaScannerPercentEncoding() async throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let paths = makeSandboxPaths(root: root)
+        let stageDir = paths.appSupportDir.appendingPathComponent("tmp/interop-stage", isDirectory: true)
+
+        // Filename with spaces, #, %, Unicode RLO (U+202E), and CJK
+        let weirdName = "Screenshot 2026 #1 %50 \u{202E}截图.png"
+        let srcURL = root.appendingPathComponent(weirdName)
+        try Data("STAGED-PNG-BYTES".utf8).write(to: srcURL)
+
+        let (validated, _) = try PasteInteropValidator.validateSourceFiles(
+            [srcURL.path],
+            requestId: "r15-stage",
+            kind: .image,
+            stagingDirectory: stageDir
+        )
+        let item = try XCTUnwrap(validated.first)
+        let stagedPath = try XCTUnwrap(item.stagedPath)
+        XCTAssertTrue(fm.fileExists(atPath: stagedPath))
+        XCTAssertFalse(item.remoteFileName.contains("#"))
+        XCTAssertFalse(item.remoteFileName.contains("%"))
+        XCTAssertFalse(item.remoteFileName.contains("\u{202E}"))
+
+        // Verify MediaScanner URI percent-encodes spaces & non-ASCII cleanly
+        let uri = PasteInteropValidator.mediaScannerFileURI(forRemotePath: item.remotePath)
+        XCTAssertTrue(uri.hasPrefix("file:///sdcard/Pictures/NexusPaste/"))
+        XCTAssertFalse(uri.contains(" "), "MediaScanner URI must percent-encode spaces: \(uri)")
+        XCTAssertTrue(uri.contains("%20"), "Expected %20 in URI: \(uri)")
+
+        // Delete original source BEFORE executing transfer: staged 0600 copy still pushes intact and cleans up afterward!
+        try fm.removeItem(at: srcURL)
+        let runner = RecordingProcessRunner()
+        let adb = ADBController(paths: paths, runner: runner)
+        let clipboard = ClipboardSyncEngine(adb: adb, runner: runner)
+        let engine = PasteInteropEngine(adb: adb, clipboard: clipboard, stagingDirectory: stageDir) { _ in nil }
+        let job = PasteInteropBackgroundJob(
+            requestId: "r15-stage",
+            avdName: "AVD_Work",
+            serial: "emulator-5554",
+            files: [item],
+            autoInstallAPKs: false
+        )
+        _ = try await engine.executeFileTransferJob(job)
+        XCTAssertTrue(runner.calls.contains { $0.arguments.contains("push") && $0.arguments.contains(stagedPath) })
+        XCTAssertTrue(runner.calls.contains { $0.arguments.joined(separator: " ").contains("%20") })
+        XCTAssertFalse(fm.fileExists(atPath: stagedPath), "Staged file must be cleaned up in defer after transfer")
+    }
+
+    func testR15P201MultiLineJSONUDSForwardAndAmbiguousNoDoubleExec() throws {
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let appDir = root.appendingPathComponent("app", isDirectory: true)
+        let sockURL = appDir.appendingPathComponent("interop.sock")
+
+        let bundleURL = Bundle(for: PasteInteropTests.self).bundleURL
+        let cliURL = bundleURL.deletingLastPathComponent().appendingPathComponent("nexus-droid")
+        guard FileManager.default.isExecutableFile(atPath: cliURL.path) else {
+            XCTFail("Expected nexus-droid CLI at \(cliURL.path)")
+            return
+        }
+
+        // 1) Pretty-printed multi-line JSON forwarded cleanly via compact single-line re-encode to UDS server
+        let server = InteropBridgeServer(socketURL: sockURL) { req in
+            .delivered(requestId: req.requestId, avdName: "AVD_MultiLine")
+        }
+        try server.start()
+
+        let prettyJSON = """
+        {
+          "schema": "nexus.paste.interop.v1",
+          "requestId": "multiline-1",
+          "sourceApp": "dev.nexus.paste",
+          "targetPid": 77777,
+          "explicitUserTrigger": true,
+          "kind": "text",
+          "text": "多行 JSON 测试",
+          "filePaths": []
+        }
+        """
+        let p = Process()
+        p.executableURL = cliURL
+        p.arguments = ["interop-deliver", "--pid", "77777", "--stdin-json"]
+        p.environment = [
+            "HOME": root.path,
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            SDKLocator.appSupportEnvironmentKey: appDir.path
+        ]
+        let outPipe = Pipe()
+        let inPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = Pipe()
+        p.standardInput = inPipe
+        try p.run()
+        inPipe.fileHandleForWriting.write(Data(prettyJSON.utf8))
+        try? inPipe.fileHandleForWriting.close()
+        p.waitUntilExit()
+        let outStr = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let resp = try JSONDecoder().decode(PasteInteropResponse.self, from: Data(outStr.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
+        XCTAssertEqual(resp.status, "delivered")
+        XCTAssertEqual(resp.avdName, "AVD_MultiLine")
+        server.stop()
+
+        // 2) Server accepts & closes immediately without reply -> sendDetailed returns .ambiguous (NOT .unavailable)
+        let silentSock = appDir.appendingPathComponent("silent.sock")
+        let silentServer = InteropBridgeServer(socketURL: silentSock, peerUIDProvider: { _ in geteuid() &+ 1 }) { _ in
+            .delivered(requestId: "x", avdName: "x")
+        }
+        try silentServer.start()
+        defer { silentServer.stop() }
+        let sendRes = try PasteInteropUDSClient.sendDetailed(
+            requestLineData: Data("{\"schema\":\"nexus.paste.interop.v1\"}\n".utf8),
+            to: silentSock
+        )
+        if case .ambiguous = sendRes {
+            // Expected: never falls back to duplicate direct CLI execution
+        } else {
+            XCTFail("Expected .ambiguous on silent close after submission, got: \(sendRes)")
+        }
+    }
+
+    func testR15P205AndP207ClearHashCheckAPKAliasesMultiAPKAndUTF8OriginCap() async throws {
+        // APK policy aliases: "never" -> .pushOnly, "install" -> .autoInstall
+        let neverPolicy = try JSONDecoder().decode(PasteInteropAPKPolicy.self, from: Data("\"never\"".utf8))
+        let installPolicy = try JSONDecoder().decode(PasteInteropAPKPolicy.self, from: Data("\"install\"".utf8))
+        XCTAssertEqual(neverPolicy, .pushOnly)
+        XCTAssertEqual(installPolicy, .autoInstall)
+
+        // Multi-byte UTF-8 CJK avdName in dev.nexus.droid.origin stays strictly <= 4096 bytes
+        let cjkOrigin = NexusDroidClipboardOrigin(
+            avdName: String(repeating: "中文测试模拟器", count: 2000),
+            kind: "text",
+            serial: "emulator-5554"
+        )
+        let cjkData = cjkOrigin.encodedJSONData()
+        XCTAssertLessThanOrEqual(cjkData.count, 4096)
+        _ = try JSONDecoder().decode(NexusDroidClipboardOrigin.self, from: cjkData)
+
+        // SecretRedactor possessive quantifier redacts >1000-char URL password in linear time without 512B truncation
+        let longPass = String(repeating: "s", count: 1200)
+        let redacted = SecretRedactor.redact("Failed: https://alice:\(longPass)@proxy.example.com/p " + String(repeating: "X", count: 50_000))
+        XCTAssertFalse(redacted.contains(longPass))
+        XCTAssertTrue(redacted.contains("https://<REDACTED>:<REDACTED>@proxy.example.com/p"))
+
+        // Multi-APK installs individually (not install-multiple) and .xapk is NEVER auto-installed
+        let root = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let apk1 = root.appendingPathComponent("one.apk")
+        let apk2 = root.appendingPathComponent("two.apk")
+        let xapk = root.appendingPathComponent("bundle.xapk")
+        try Data("A1".utf8).write(to: apk1)
+        try Data("A2".utf8).write(to: apk2)
+        try Data("XA".utf8).write(to: xapk)
+
+        let paths = makeSandboxPaths(root: root)
+        // Simulate Android clipboard already changed to "NEWER_USER_COPY" so hash-checked clear MUST NOT clobber it!
+        let runner = RecordingProcessRunner(clipboardPullText: "NEWER_USER_COPY")
+        let adb = ADBController(paths: paths, runner: runner)
+        let clipboard = ClipboardSyncEngine(adb: adb, runner: runner)
+        let engine = PasteInteropEngine(adb: adb, clipboard: clipboard) { pid in
+            pid == 8888 ? PasteInteropTarget(avdName: "AVD_MultiAPK", serial: "emulator-5554", pid: 8888, isProtected: false) : nil
+        }
+
+        let (files, _) = try PasteInteropValidator.validateSourceFiles(
+            [apk1.path, apk2.path, xapk.path],
+            requestId: "multi-apk",
+            kind: .files
+        )
+        let job = PasteInteropBackgroundJob(
+            requestId: "multi-apk",
+            avdName: "AVD_MultiAPK",
+            serial: "emulator-5554",
+            text: "ORIGINAL_TEMP_TEXT",
+            explicitUserTrigger: true,
+            files: files,
+            autoInstallAPKs: true,
+            clearGuestClipboardAfterSec: 1,
+            expectedClearTextSHA256: PasteInteropValidator.sha256Hex(of: "ORIGINAL_TEMP_TEXT")
+        )
+        let (_, pending) = try await engine.executeFileTransferJob(job, performClearSynchronously: true)
+        XCTAssertEqual(pending.count, 1, ".xapk must remain pending and never auto-installed")
+        let installCalls = runner.calls.filter { $0.arguments.contains("install") }
+        XCTAssertEqual(installCalls.count, 2, "Two standalone APKs must be installed individually, not via install-multiple")
+        XCTAssertFalse(runner.calls.contains { $0.arguments.contains("install-multiple") })
+
+        // Verify delayed clear did NOT overwrite "NEWER_USER_COPY" with empty string
+        let emptyClearWrites = runner.calls.filter { call in
+            guard call.arguments.contains("sh"),
+                  let stdin = call.stdin,
+                  let script = String(data: stdin, encoding: .utf8) else { return false }
+            return script.contains("printf '%s' '' | base64 -d")
+        }
+        XCTAssertTrue(emptyClearWrites.isEmpty, "Hash-checked clear must NOT clobber newer Android clipboard text")
     }
 }

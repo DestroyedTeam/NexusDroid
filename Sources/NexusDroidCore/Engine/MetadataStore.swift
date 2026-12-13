@@ -199,6 +199,32 @@ public final class MetadataStore: @unchecked Sendable {
         return false
     }
 
+    /// Fail-closed protection check for an ALREADY-RUNNING AVD (e.g. interop / detached workers — R15-P1-03).
+    /// Even if the AVD lives outside `paths.avdHome`, any running AVD lacking explicit `managedByNexusDroid == true`
+    /// (and not explicitly unlocked) is treated as protected (`true`).
+    public func isProtectedRunningAVD(_ avdName: String, avdHome: URL? = nil) -> Bool {
+        if isExplicitlyUnlocked(avdName) {
+            return false
+        }
+        if isProtected(avdName, avdHome: avdHome) {
+            return true
+        }
+        if hasSidecarMetadata(for: avdName) {
+            return !load(avdName: avdName).managedByNexusDroid
+        }
+        // Case-insensitive lookup in instancesDir for APFS
+        let key = avdName.lowercased()
+        if let entries = try? FileManager.default.contentsOfDirectory(at: instancesDir, includingPropertiesForKeys: nil) {
+            for entry in entries where entry.pathExtension.lowercased() == "json" {
+                let stem = entry.deletingPathExtension().lastPathComponent
+                if stem.lowercased() == key {
+                    return !load(avdName: stem).managedByNexusDroid
+                }
+            }
+        }
+        return true
+    }
+
     public func allProtectedAVDNames(in avdHome: URL? = nil) -> Set<String> {
         let home = avdHome ?? self.avdHome
         var names = ProtectedAVDGuard.defaultProtectedNames

@@ -183,6 +183,9 @@ final class DroidViewModel {
     @ObservationIgnored
     private var lastBootstrapSequence: UInt64 = 0
 
+    @ObservationIgnored
+    private var willTerminateObserver: NSObjectProtocol? = nil
+
     var appVersion: String {
         NexusDroidVersion.current
     }
@@ -336,18 +339,33 @@ final class DroidViewModel {
             macShortcutBridgeEnabled = started
             accessibilityNotice = started ? nil : shortcutBridge.accessibilityWarning
         }
-        try? service.startInteropBridge { [weak self] notification in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let kind: DroidToast.Kind
-                switch notification.level {
-                case .info: kind = .info
-                case .success: kind = .success
-                case .warning: kind = .warning
-                case .error: kind = .error
+        if willTerminateObserver == nil {
+            willTerminateObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.stopPolling()
                 }
-                self.showToast(notification.message, kind: kind)
             }
+        }
+        do {
+            try service.startInteropBridge { [weak self] notification in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let kind: DroidToast.Kind
+                    switch notification.level {
+                    case .info: kind = .info
+                    case .success: kind = .success
+                    case .warning: kind = .warning
+                    case .error: kind = .error
+                    }
+                    self.showToast(notification.message, kind: kind)
+                }
+            }
+        } catch {
+            NSLog("NexusDroid interop bridge start failed: %@", SecretRedactor.redact(error.localizedDescription))
         }
         guard pollingTask == nil else { return }
         pollingTask = Task { [weak self] in
@@ -370,6 +388,10 @@ final class DroidViewModel {
         companionDockManager?.stopTracking()
         companionDockManager = nil
         service.stopInteropBridge()
+        if let obs = willTerminateObserver {
+            NotificationCenter.default.removeObserver(obs)
+            willTerminateObserver = nil
+        }
     }
 
     func refreshAll() async {
