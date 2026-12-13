@@ -794,10 +794,10 @@ final class BootstrapAndAssetTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: sandbox.root) }
         let fm = FileManager.default
 
-        XCTAssertEqual(BuiltInAssetCatalog.all.count, 4)
+        XCTAssertEqual(BuiltInAssetCatalog.all.count, 5)
         XCTAssertEqual(
             Set(BuiltInAssetCatalog.all.map(\.id)),
-            Set([.magisk, .rootAVD, .cmfa, .adbkeyboard])
+            Set([.magisk, .rootAVD, .cmfa, .adbkeyboard, .scrcpyServer])
         )
 
         let lowerHexChars = CharacterSet(charactersIn: "0123456789abcdef")
@@ -864,9 +864,9 @@ final class BootstrapAndAssetTests: XCTestCase {
 
         let engine = AssetBootstrapEngine(paths: sandbox.paths)
 
-        // 1. Empty sandbox -> all 4 assets report "missing"
+        // 1. Empty sandbox -> all 5 assets report "missing"
         let initialStatuses = await engine.listStatuses()
-        XCTAssertEqual(initialStatuses.count, 4)
+        XCTAssertEqual(initialStatuses.count, 5)
         for status in initialStatuses {
             XCTAssertFalse(status.installed)
             XCTAssertEqual(status.source, "missing")
@@ -879,12 +879,14 @@ final class BootstrapAndAssetTests: XCTestCase {
         let stagedCMFA = stagingDir.appendingPathComponent("cmfa.apk")
         let stagedADBKeyboard = stagingDir.appendingPathComponent("ADBKeyboard.apk")
         let stagedRootAVDScript = stagingDir.appendingPathComponent("rootAVD/rootAVD.sh")
+        let stagedScrcpyJar = stagingDir.appendingPathComponent("scrcpy-server-5.1.jar")
 
         try fm.createDirectory(at: stagedRootAVDScript.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("staged-magisk".utf8).write(to: stagedMagisk)
         try Data("staged-cmfa".utf8).write(to: stagedCMFA)
         try Data("staged-adbkeyboard".utf8).write(to: stagedADBKeyboard)
         try Data("#!/bin/sh\necho staged\n".utf8).write(to: stagedRootAVDScript)
+        try Data("staged-scrcpy-jar".utf8).write(to: stagedScrcpyJar)
 
         let fallbackStatuses = await engine.listStatuses()
         for status in fallbackStatuses {
@@ -899,6 +901,7 @@ final class BootstrapAndAssetTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: stagedCMFA.path))
         XCTAssertTrue(fm.fileExists(atPath: stagedADBKeyboard.path))
         XCTAssertTrue(fm.fileExists(atPath: stagedRootAVDScript.path))
+        XCTAssertTrue(fm.fileExists(atPath: stagedScrcpyJar.path))
 
         // 3. importLocalAsset: rejects mismatched SHA-256 when allowUnverifiedChecksum == false
         let localSourceAPK = sandbox.root.appendingPathComponent("custom-local-adbkeyboard.apk")

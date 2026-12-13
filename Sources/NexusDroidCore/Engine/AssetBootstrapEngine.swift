@@ -9,6 +9,7 @@ public enum ManagedAssetID: String, Codable, CaseIterable, Identifiable, Sendabl
     case rootAVD = "rootAVD"
     case cmfa = "cmfa"
     case adbkeyboard = "adbkeyboard"
+    case scrcpyServer = "scrcpyServer"
 
     public var id: String { rawValue }
 }
@@ -133,11 +134,31 @@ public enum BuiltInAssetCatalog {
         requiredArchiveEntries: []
     )
 
+    private static let scrcpyServerSpec = BuiltInAssetSpec(
+        id: .scrcpyServer,
+        displayName: "scrcpy-server",
+        version: "5.1",
+        primaryURL: "https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1",
+        mirrorURLs: [],
+        allowedHosts: [
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com"
+        ],
+        expectedSHA256: "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739",
+        expectedSizeBytes: 734_514,
+        licenseName: "Apache-2.0",
+        relativeInstallPath: "scrcpy-server-5.1.jar",
+        isTarGzArchive: false,
+        requiredArchiveEntries: []
+    )
+
     public static let all: [BuiltInAssetSpec] = [
         magiskSpec,
         rootAVDSpec,
         cmfaSpec,
-        adbKeyboardSpec
+        adbKeyboardSpec,
+        scrcpyServerSpec
     ]
 
     public static func spec(for id: ManagedAssetID) -> BuiltInAssetSpec {
@@ -150,6 +171,8 @@ public enum BuiltInAssetCatalog {
             return cmfaSpec
         case .adbkeyboard:
             return adbKeyboardSpec
+        case .scrcpyServer:
+            return scrcpyServerSpec
         }
     }
 }
@@ -1205,6 +1228,15 @@ public actor AssetBootstrapEngine {
             return (fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue) ? url : nil
         case .adbkeyboard:
             for candidateName in ["ADBKeyboard.apk", "adbkeyboard.apk"] {
+                let url = stagingAssetsDir.appendingPathComponent(candidateName)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+                    return url
+                }
+            }
+            return nil
+        case .scrcpyServer:
+            for candidateName in ["scrcpy-server-5.1.jar", "scrcpy-server-v5.1", "scrcpy-server"] {
                 let url = stagingAssetsDir.appendingPathComponent(candidateName)
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {

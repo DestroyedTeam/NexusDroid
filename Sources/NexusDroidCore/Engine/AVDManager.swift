@@ -83,6 +83,75 @@ public final class AVDManager: @unchecked Sendable {
     private var stoppingAVDs: Set<String> = []
     private var startingAVDs: Set<String> = []
     private var seenRunningPIDs: [String: Int32] = [:]
+    private var allocatedSerials: [String: String] = [:]
+
+    /// Returns the tracked console serial (`emulator-<port>`) for a booting or running AVD even before `adbd` is online.
+    public func trackedSerial(for avdName: String) async -> String? {
+        if let serial = stateLock.withLock({ allocatedSerials[avdName] }) {
+            return serial
+        }
+        if let telemetry = await currentHostTelemetry()[avdName] {
+            let fm = FileManager.default
+            for dir in [
+                fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TemporaryItems/avd/running", isDirectory: true),
+                URL(fileURLWithPath: "/tmp/android-\(NSUserName())/avd/running", isDirectory: true)
+            ] {
+                let ini = dir.appendingPathComponent("pid_\(telemetry.pid).ini")
+                if let text = try? String(contentsOf: ini, encoding: .utf8) {
+                    for line in text.components(separatedBy: .newlines) where line.hasPrefix("port.serial=") {
+                        if let port = Int(line.dropFirst("port.serial=".count).trimmingCharacters(in: .whitespaces)),
+                           port >= 5554 {
+                            return "emulator-\(port)"
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func terminatePIDIfAlive(_ pid: Int32, avdName: String) async {
+        let signalFn = processSignalHandler ?? { Darwin.kill($0, $1) }
+        func isAlive(_ p: Int32) -> Bool {
+            Darwin.kill(p, 0) == 0 || errno == EPERM
+        }
+        if isAlive(pid) {
+            _ = signalFn(pid, SIGTERM)
+            let deadline = Date().addingTimeInterval(min(3.0, stopSignalTimeoutSeconds))
+            while Date() < deadline && isAlive(pid) {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            if isAlive(pid) {
+                _ = signalFn(pid, SIGKILL)
+                let killDeadline = Date().addingTimeInterval(1.5)
+                while Date() < killDeadline && isAlive(pid) {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+        }
+        // Also terminate any reparented qemu-system-* child discovered via telemetry
+        if let live = await currentHostTelemetry()[avdName], live.pid != pid {
+            _ = signalFn(live.pid, SIGTERM)
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline, await currentHostTelemetry()[avdName] != nil {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            if let stillLive = await currentHostTelemetry()[avdName] {
+                _ = signalFn(stillLive.pid, SIGKILL)
+            }
+        }
+    }
+
+    private func ensureEmulatorExitedBeforeFallback(avdName: String) async -> Bool {
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if await currentHostTelemetry()[avdName] == nil {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        return await currentHostTelemetry()[avdName] == nil
+    }
 
     /// Internal seams for deterministic lifecycle unit tests (default to real Darwin/ps probes in production).
     internal var liveTelemetryOverride: (@Sendable () async -> [String: HostProcessTelemetry])?
@@ -360,13 +429,74 @@ public final class AVDManager: @unchecked Sendable {
         metadata.delete(avdName: avdName)
     }
 
+    /// Builds exact Android Emulator CLI arguments enforcing RFC §3.2 launch flag contract (`UX-07`):
+    /// - Under `.nativeMirroring` (`-no-window`) or `.hiddenQtMirroring` (`-qt-hide-window`), `-gpu auto` is
+    ///   NEVER emitted (upgraded to `-gpu host` so Apple Silicon does not silently degrade to SwiftShader).
+    /// - Explicit `swiftshader_indirect` hardware preferences are respected.
+    public static func buildEmulatorLaunchArguments(
+        avdName: String,
+        port: Int,
+        grpcPort: Int,
+        hardware: HardwareSpec,
+        displayMode: DisplayBackendMode,
+        coldBoot: Bool = false,
+        httpProxy: String? = nil,
+        timezone: String? = nil,
+        ramdiskPath: String? = nil
+    ) -> [String] {
+        let resolvedGPU: String = {
+            switch displayMode {
+            case .nativeMirroring, .hiddenQtMirroring:
+                return (hardware.gpuMode == .auto) ? GPUMode.host.rawValue : hardware.gpuMode.rawValue
+            case .classicQtWindow:
+                return hardware.gpuMode.rawValue
+            }
+        }()
+        var args = [
+            "-avd", avdName,
+            "-port", String(port),
+            "-grpc", String(grpcPort),
+            "-grpc-use-token",
+            "-gpu", resolvedGPU,
+            "-no-boot-anim",
+            "-no-audio"
+        ]
+        switch displayMode {
+        case .nativeMirroring:
+            args.append("-no-window")
+        case .hiddenQtMirroring:
+            args.append("-qt-hide-window")
+        case .classicQtWindow:
+            if hardware.headless {
+                args.append("-no-window")
+            }
+        }
+        if coldBoot { args.append("-no-snapshot-load") }
+        if let httpProxy, !httpProxy.isEmpty { args += ["-http-proxy", httpProxy] }
+        if let timezone, !timezone.isEmpty { args += ["-timezone", timezone] }
+        if let ramdiskPath, !ramdiskPath.isEmpty { args += ["-ramdisk", ramdiskPath] }
+        return args
+    }
+
+    /// Detects emulator log signatures indicating headless GPU or Quick Boot incompatibility that warrants
+    /// a one-shot automatic hot-fallback from `-no-window -gpu host` to `-qt-hide-window -gpu host` (`RFC §3.2`).
+    public static func shouldFallbackToHiddenQt(fromEmulatorLog logText: String) -> Bool {
+        let lower = logText.lowercased()
+        return lower.contains("cannot initialize host gpu in headless mode")
+            || lower.contains("failed to initialize opengl")
+            || lower.contains("unable to load quick boot snapshot")
+            || lower.contains("snapshot load failed")
+            || lower.contains("could not initialize opengles emulation")
+    }
+
     public func startInstance(
         avdName: String,
         coldBoot: Bool = false,
         headless: Bool = false,
         httpProxy: String? = nil,
         waitForBoot: Bool = true,
-        useIsolatedRamdisk: Bool = true
+        useIsolatedRamdisk: Bool = true,
+        displayMode: DisplayBackendMode? = nil
     ) async throws -> AVDInstance {
         try ProtectedAVDGuard.validateAVDName(avdName)
         guard !metadata.isProtected(avdName, avdHome: paths.avdHome) else { throw NexusDroidError.protectedAVD(avdName) }
@@ -414,21 +544,16 @@ public final class AVDManager: @unchecked Sendable {
         }
         defer { stateLock.withLock { _ = startingAVDs.remove(avdName) } }
 
+        let resolvedDisplayMode: DisplayBackendMode = displayMode ?? ((headless || hardware.headless) ? .nativeMirroring : .classicQtWindow)
         let usedConsolePorts = Set((try await adb.mapRunningAVDs()).values.map(\.port))
         let (port, grpcPort) = try portAllocator.allocateFreePorts(usedConsolePorts: usedConsolePorts)
-        var args = ["-avd", avdName, "-port", String(port), "-grpc", String(grpcPort), "-grpc-use-token", "-gpu", hardware.gpuMode.rawValue, "-no-boot-anim", "-no-audio"]
-        if headless || hardware.headless { args.append("-no-window") }
-        if coldBoot { args.append("-no-snapshot-load") }
-        if let httpProxy { args += ["-http-proxy", httpProxy] }
-        if let city = instanceMetadata.boundCityPreset {
-            args += ["-timezone", city.timezone]
-        }
 
         // Strict per-instance + SHA-256 manifest-verified isolated ramdisk attachment (RUNTIME-F-07)
+        var verifiedRamdiskPath: String? = nil
         if useIsolatedRamdisk, !metadata.isProtected(avdName, avdHome: paths.avdHome), instanceMetadata.rootEnabled {
             let rootEngine = MagiskRootEngine(paths: paths, adb: adb, runner: runner)
             if let verifiedRamdisk = rootEngine.verifiedCachedRamdiskURL(for: hardware) {
-                args += ["-ramdisk", verifiedRamdisk.path]
+                verifiedRamdiskPath = verifiedRamdisk.path
             }
         }
 
@@ -440,38 +565,83 @@ public final class AVDManager: @unchecked Sendable {
             try? preLaunchConfig.write(to: configURL)
         }
 
-        clearSeenRunning(avdName)
+        let serial = "emulator-\(port)"
+        stateLock.withLock { allocatedSerials[avdName] = serial }
         let log = try metadata.logFileURL(for: avdName)
-        var launchedPID: Int32?
-        if let systemRunner = runner as? SystemProcessRunner {
-            launchedPID = try systemRunner.launchDetached(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, logFileURL: log)
-        } else {
-            _ = try await runner.run(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, stdinData: nil, timeout: 10)
+
+        func launchAndOptionallyWait(mode: DisplayBackendMode) async throws {
+            let args = Self.buildEmulatorLaunchArguments(
+                avdName: avdName,
+                port: port,
+                grpcPort: grpcPort,
+                hardware: hardware,
+                displayMode: mode,
+                coldBoot: coldBoot,
+                httpProxy: httpProxy,
+                timezone: instanceMetadata.boundCityPreset?.timezone,
+                ramdiskPath: verifiedRamdiskPath
+            )
+
+            clearSeenRunning(avdName)
+            var launchedPID: Int32?
+            if let systemRunner = runner as? SystemProcessRunner {
+                launchedPID = try systemRunner.launchDetached(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, logFileURL: log)
+            } else {
+                _ = try await runner.run(executable: paths.emulatorURL.path, arguments: args, environment: paths.baseEnvironment, workingDirectory: paths.sdkRoot, stdinData: nil, timeout: 10)
+            }
+
+            if waitForBoot {
+                let aliveProbe: (@Sendable () async -> Bool)?
+                if let pid = launchedPID {
+                    aliveProbe = { [weak self] in
+                        if kill(pid, 0) == 0 || errno == EPERM {
+                            return true
+                        }
+                        // On macOS, `emulator` wrapper spawns `qemu-system-*` and may exec/reparent; double-check telemetry.
+                        if let self, await self.currentHostTelemetry()[avdName] != nil {
+                            return true
+                        }
+                        return false
+                    }
+                } else if liveTelemetryOverride != nil {
+                    aliveProbe = { [weak self] in
+                        guard let self else { return false }
+                        return await self.currentHostTelemetry()[avdName] != nil
+                    }
+                } else {
+                    aliveProbe = nil
+                }
+                do {
+                    try await adb.waitForBootCompleted(serial: serial, isProcessAlive: aliveProbe)
+                } catch {
+                    if let pid = launchedPID, mode == .nativeMirroring, !(error is CancellationError), !Task.isCancelled {
+                        await terminatePIDIfAlive(pid, avdName: avdName)
+                    }
+                    throw error
+                }
+            }
         }
 
-        let serial = "emulator-\(port)"
-        if waitForBoot {
-            let aliveProbe: (@Sendable () async -> Bool)?
-            if let pid = launchedPID {
-                aliveProbe = { [weak self] in
-                    if kill(pid, 0) == 0 || errno == EPERM {
-                        return true
-                    }
-                    // On macOS, `emulator` wrapper spawns `qemu-system-*` and may exec/reparent; double-check telemetry.
-                    if let self, await self.currentHostTelemetry()[avdName] != nil {
-                        return true
-                    }
-                    return false
-                }
-            } else if liveTelemetryOverride != nil {
-                aliveProbe = { [weak self] in
-                    guard let self else { return false }
-                    return await self.currentHostTelemetry()[avdName] != nil
-                }
+        do {
+            try await launchAndOptionallyWait(mode: resolvedDisplayMode)
+        } catch {
+            // Automatic one-shot hot-fallback from `-no-window -gpu host` to `-qt-hide-window -gpu host`
+            // if the headless emulator failed GPU init or Quick Boot snapshot loading (`RFC §3.2`).
+            // Never retry on cancellation, and confirm the original emulator exited before relaunching on the same ports.
+            let cancelled = (error is CancellationError) || Task.isCancelled
+            if !cancelled,
+               resolvedDisplayMode == .nativeMirroring,
+               let logText = try? String(contentsOf: log, encoding: .utf8),
+               Self.shouldFallbackToHiddenQt(fromEmulatorLog: logText),
+               await ensureEmulatorExitedBeforeFallback(avdName: avdName) {
+                try await launchAndOptionallyWait(mode: .hiddenQtMirroring)
             } else {
-                aliveProbe = nil
+                stateLock.withLock { _ = allocatedSerials.removeValue(forKey: avdName) }
+                throw error
             }
-            try await adb.waitForBootCompleted(serial: serial, isProcessAlive: aliveProbe)
+        }
+
+        if waitForBoot {
             if !metadata.isProtected(avdName, avdHome: paths.avdHome) {
                 if hardware.disableAnimations {
                     try? await adb.disableAnimations(serial: serial)
@@ -516,6 +686,7 @@ public final class AVDManager: @unchecked Sendable {
 
         setStopping(avdName, true, pid: targetPID)
         defer {
+            stateLock.withLock { _ = allocatedSerials.removeValue(forKey: avdName) }
             setStopping(avdName, false)
             if let targetPID {
                 clearSeenRunningIfMatches(avdName, pid: targetPID)
