@@ -49,13 +49,6 @@ final class MacShortcutBridge {
     /// Fallback active AVD name if a frontmost `qemu-system-*` process matches the only running managed AVD.
     private var fallbackSingleRunningAVD: String? = nil
 
-    // macOS US-ANSI virtual keycodes (HIToolbox Events.h)
-    private static let keyCodeA: Int64 = 0
-    private static let keyCodeZ: Int64 = 6
-    private static let keyCodeX: Int64 = 7
-    private static let keyCodeC: Int64 = 8
-    private static let keyCodeV: Int64 = 9
-
     deinit {
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
@@ -158,28 +151,18 @@ final class MacShortcutBridge {
             return false
         }
 
-        guard isEnabled, type == .keyDown else {
-            return false
-        }
-
-        // Only match pure Command (no Shift, Control, or Option modifiers) so system/app
-        // chord shortcuts like Cmd+Shift+V or Cmd+Opt+C are never altered.
-        let relevantModifiers: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate]
-        let activeModifiers = flags.intersection(relevantModifiers)
-        guard activeModifiers == .maskCommand else {
+        guard isEnabled,
+              let matched = MacShortcutMatcher.match(type: type, flags: flags, keyCode: keyCode) else {
             return false
         }
 
         let shortcut: Shortcut
-        switch keyCode {
-        case Self.keyCodeC: shortcut = .copy
-        case Self.keyCodeV: shortcut = .paste
-        case Self.keyCodeX: shortcut = .cut
-        case Self.keyCodeA: shortcut = .selectAll
-        case Self.keyCodeZ: shortcut = .undo
-        default:
-            // Never intercept Cmd+Q, Cmd+W, Cmd+Tab, Cmd+Space, etc.
-            return false
+        switch matched {
+        case .copy: shortcut = .copy
+        case .paste: shortcut = .paste
+        case .cut: shortcut = .cut
+        case .selectAll: shortcut = .selectAll
+        case .undo: shortcut = .undo
         }
 
         guard let avdName = frontmostManagedEmulatorAVD() else {

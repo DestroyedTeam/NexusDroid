@@ -806,16 +806,20 @@ sequenceDiagram
 ```
 
 #### 2. 共享 `NSPasteboard` 来源标记与双边防回环协议
-- **统一 UTI 标记（平滑兼容更名）**：
-  - Nexus Paste 出站标记：`com.destroyedteam.nemessixpaste`（现有）+ `dev.nexus.paste.origin`（0.3.x 新增）；
-  - Nexus Droid 出站标记（Android → Mac）：`dev.nexus.droid.origin`（UTF-8 JSON：`{"avdName":"...","kind":"text|image|file","ts":...}`）。
+- **统一 UTI 标记（平滑兼容更名 · 已由 NemessixPaste `v0.3.1+` / `c516fb09` 锁定上线）**：
+  - Nexus Paste 出站标记：`com.destroyedteam.nemessixpaste` + `dev.nexus.paste.origin`；
+  - Nexus Droid 出站标记（Android → Mac 文本/截屏/文件）：`dev.nexus.droid.origin`（UTF-8 JSON：`{"avdName":"...","kind":"text|image|file","serial":"...","ts":...}`，**单条目负载严格 `<= 4096 bytes`**，支持多条目粘贴板；NemessixPaste 侧 `parseNexusDroidOrigin` 读取 `avdName` 与 `kind` 并忽略未知字段）。
 - **双边防碰撞规则**：
   1. **Nexus Droid 侧**：保留 `ConcealedType` / 密码管理器 / 敏感凭据正则硬拦截；对携带 `com.destroyedteam.nemessixpaste` / `dev.nexus.paste.origin` 的非敏感条目允许同步（不被 `TransientType` 误杀）；自动忽略自身 `dev.nexus.droid.origin` 防回环；
   2. **Nexus Paste 侧**：读取到 `dev.nexus.droid.origin` 时正常入库并展示 `Nexus Droid · {avdName}` 来源徽章，绝不回推到源 AVD，且不因 `LazyFilePasteboardProvider` 触发重复采集。
 
-#### 3. 本地互通桥接口规范 (`~/Library/Application Support/NexusDroid/interop.sock`)
-- **安全边界**：Unix Domain Socket 权限 `0600`，`accept` 时通过 `getpeereid(fd, &euid, &egid)` 强制校验 `euid == geteuid()`（仅限本机同用户进程），绝不监听 TCP；CLI 降级入口 `nexus-droid interop-deliver --pid <emuPid> --stdin-json`。
-- **请求/响应载荷（`schema: "nexus.paste.interop.v1"`）**：
+#### 3. 本地互通桥接口规范 (`~/Library/Application Support/NexusDroid/interop.sock`，NemessixPaste `v0.3.1+` / `c516fb09` 已锁定线级契约)
+- **目录与 Socket 权限硬要求**：
+  - 父目录 `~/Library/Application Support/NexusDroid` **必须属主为当前用户、无组/其他写权限（`0700`）、无符号链接**；
+  - Socket 路径必须为 `S_IFSOCK` 且权限 **`0600`**，服务端与客户端均在连接后强制校验 `getpeereid == geteuid()`（仅限本机同用户进程），绝不监听 TCP；
+  - **CLI 降级入口**（客户端仅在 `ENOENT`/`ECONNREFUSED` 时触发，**5 秒超时**，无 shell 拼接；PR #48 已放行 `~/.local/bin/nexus-droid` 符号链接 `toRealPath()` 校验）：`nexus-droid interop-deliver --pid <emuPid> --stdin-json`。
+- **线级帧格式与响应契约（`schema: "nexus.paste.interop.v1"`）**：
+  - **请求帧**：单行 JSON + `\n`，客户端发送完毕后立即调用 **`shutdown(SHUT_WR)`**；精确字段名（核验自 `NexusDroidInterop.kt:78-89`）：`schema`、`requestId`、`sourceApp`（`"dev.nexus.paste"`）、`targetPid`（camelCase `Int64`）、`explicitUserTrigger`（`Bool`，为 `true`）、`kind`（`text|image|files|composite`）、可选 `text`（为 null 时省略）、`filePaths`（字符串数组，纯文本时为 `[]`）、`apkInstallPolicy`（默认 `"ask"`）、`clearGuestClipboardAfterSec`（默认 `0`）：
   ```json
   {
     "schema": "nexus.paste.interop.v1",
@@ -824,12 +828,20 @@ sequenceDiagram
     "targetPid": 66531,
     "explicitUserTrigger": true,
     "kind": "text | image | files | composite",
-    "text": "UTF-8 string (optional)",
-    "filePaths": ["/abs/path/to/img_or_file"],
-    "apkInstallPolicy": "ask | push_only | auto_install",
+    "text": "UTF-8 string (omitted when null)",
+    "filePaths": [],
+    "apkInstallPolicy": "ask",
     "clearGuestClipboardAfterSec": 0
   }
   ```
+  - **响应帧（单行 JSON + `\n`）**：
+    - `{"status":"delivered"}\n`：服务端已接管/完成投递，NemessixPaste 立即结束（**绝不补发 `Cmd+V` 或 `Ctrl+V`**）；
+    - `{"status":"fallback"}\n`：服务端要求降级，NemessixPaste 写入原生剪贴板、轮询确认焦点后注入 **`Ctrl+V`**（绝不发 `Cmd+V`）。
+  - **超时预算、大文件异步确认与 `Ctrl+V` 共存（实勘 `NexusDroidInterop.kt:40-42`）**：
+    - 客户端 UDS 限制 `CONNECT_TIMEOUT = 500ms`、`READ_TIMEOUT = 8,000ms`、`MAX_RESPONSE_BYTES = 64 KiB`（CLI 降级 `5,000ms`）；
+    - 纯文本与常规图片/小文件在 `< 1s` 内同步完成并返回 `{"status":"delivered"}\n`；
+    - 大体积 `.zip` / 视频 / 多文件批次（`adb push` 耗时可能接近或超过 8 秒），UDS 服务端在完成 `targetPid`、文件存在性、路径安全与大小上限校验并入队后台传输后，须在 `< 500ms` 内返回 `{"status":"delivered","queued":true}\n`（并通过 macOS Toast 提示进度与最终落盘路径），避免客户端超时误触发 `Ctrl+V` 纯文本降级；
+    - `MacShortcutBridge` 仅拦截 `Cmd+C/V/X/A/Z`，对 NemessixPaste 降级注入的 `Ctrl+V` 事件**严格原样透传、绝不二次拦截**。
 - **安全校验铁律**：
   - 校验 `targetPid` 必须属于运行中的 `qemu-system` / `emulator` 且非 `externalProtected`（外部受保护 AVD 仅允许纯文本剪贴板，禁止未经授权的 APK 自动安装与磁盘写入）；
   - 所有推送至 `/sdcard/Pictures/NexusPaste/` 与 `/sdcard/Download/NexusPaste/` 的文件名严格剥离路径分隔符与 `..`（防路径穿越），单文件大小与总批次受显式上限保护；

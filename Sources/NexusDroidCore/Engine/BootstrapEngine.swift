@@ -1236,7 +1236,7 @@ final class ChildProcessControl: Sendable {
             if case .running(let p) = s.run { return p }
             return nil
         }
-        guard let pid else { return }
+        guard let pid, pid > 0 else { return }
         _ = kill(-pid, SIGTERM)
         _ = kill(pid, SIGTERM)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [self] in
@@ -1679,6 +1679,7 @@ enum BootstrapIO {
         let fd = reader.fileDescriptor
         var readBuf = [UInt8](repeating: 0, count: 65_536)
         while true {
+            if control.shouldStop { break }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let pollRC = poll(&pfd, 1, 250)
             if pollRC > 0 {
@@ -1712,7 +1713,9 @@ enum BootstrapIO {
         // Ensure process group cleanup & reap BEFORE releasing childPID so PGID cannot be recycled.
         if control.shouldStop {
             _ = kill(-childPID, SIGTERM)
-            _ = kill(childPID, SIGTERM)
+            if !childExited {
+                _ = kill(childPID, SIGTERM)
+            }
             let deadline = Date().addingTimeInterval(2.0)
             while Date() < deadline {
                 let leaderDone = pollChildExited()
@@ -1722,7 +1725,9 @@ enum BootstrapIO {
             }
             if !childExited || kill(-childPID, 0) == 0 || errno == EPERM {
                 _ = kill(-childPID, SIGKILL)
-                _ = kill(childPID, SIGKILL)
+                if !childExited {
+                    _ = kill(childPID, SIGKILL)
+                }
             }
         }
 
@@ -1736,9 +1741,15 @@ enum BootstrapIO {
                 _ = kill(-childPID, SIGKILL)
                 _ = kill(childPID, SIGKILL)
                 var st: Int32 = 0
-                if waitpid(childPID, &st, 0) == childPID {
-                    childExited = true
-                    childExitStatus = st
+                while true {
+                    let wp = waitpid(childPID, &st, 0)
+                    if wp == childPID {
+                        childExited = true
+                        childExitStatus = st
+                        break
+                    }
+                    if wp < 0 && errno == EINTR { continue }
+                    break
                 }
             }
         }

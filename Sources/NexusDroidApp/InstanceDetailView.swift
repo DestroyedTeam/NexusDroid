@@ -753,8 +753,12 @@ private struct InstanceOverviewTab: View {
                             .textSelection(.enabled)
                         Spacer()
                         NexusIconButton(systemImage: "doc.on.doc", dimension: 20, iconSize: 10) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(pulledClip, forType: .string)
+                            ClipboardPrivacyFilter.writeAndroidOriginTextToPasteboard(
+                                pulledClip,
+                                avdName: instance.name,
+                                serial: instance.adbSerial,
+                                kind: "text"
+                            )
                             viewModel.showToast(localization.tr("已复制到 Mac 剪贴板", "Copied to Mac pasteboard"), kind: .info)
                         }
                     }

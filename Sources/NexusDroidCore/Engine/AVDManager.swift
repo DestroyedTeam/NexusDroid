@@ -849,6 +849,140 @@ public final class AVDManager: @unchecked Sendable {
         return found.serial
     }
 
+    /// Lightweight, kernel-verified running-emulator PID lookup for `nexus.paste.interop.v1` (R15-P1-03):
+    /// 1) Verifies `proc_pidinfo` `pbi_uid == geteuid()` and `proc_pidpath` is `qemu-system*`/`emulator*`.
+    /// 2) Reads `avd/running/pid_<pid>.ini` directly in O(1) (`< 5ms`) to bind `(avdName, port.serial)` without scanning all AVDs.
+    /// 3) Falls back to `ps -p <pid> -o command=` (supporting `-avd`, `@<avdName>`, `<name>.avd/userdata*`) + case-insensitive APFS lookup.
+    /// 4) Fails closed (`isProtected = true`) for any external running AVD without explicit `managedByNexusDroid == true`.
+    public func resolveRunningTarget(forPID pid: Int32) async -> PasteInteropTarget? {
+        guard pid > 0 else { return nil }
+
+        // 1. Kernel UID verification (prevents spoofing / cross-user targeting)
+        var bsdInfo = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize) == bsdSize,
+              bsdInfo.pbi_uid == geteuid() else {
+            return nil
+        }
+
+        // 2. Kernel executable path verification (`qemu-system*` or `emulator*` only)
+        var pathBuf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+        guard pathLen > 0 else { return nil }
+        let execPath = pathBuf.withUnsafeBufferPointer { buf -> String in
+            guard let base = buf.baseAddress else { return "" }
+            return String(cString: base)
+        }
+        let execBase = URL(fileURLWithPath: execPath).lastPathComponent.lowercased()
+        guard execBase.hasPrefix("qemu-system") || execBase == "emulator" || execBase.hasPrefix("emulator-") else {
+            return nil
+        }
+
+        // 3. O(1) fast-path: inspect `avd/running/pid_<pid>.ini` directly
+        if let iniMatch = Self.readRunningPIDINI(forPID: pid) {
+            let isProtected = metadata.isProtectedRunningAVD(iniMatch.avdName, avdHome: paths.avdHome)
+            return PasteInteropTarget(
+                avdName: iniMatch.avdName,
+                serial: iniMatch.serial,
+                pid: pid,
+                isProtected: isProtected
+            )
+        }
+
+        // 4. Fallback: parse `ps -p <pid> -o command=` supporting `-avd`, `@<avdName>`, and `*.avd/...`
+        guard let psRes = try? await runner.run(
+            executable: "/bin/ps",
+            arguments: ["-p", String(pid), "-o", "command="],
+            environment: [:],
+            timeout: 1
+        ), psRes.succeeded else {
+            return nil
+        }
+        let command = psRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedName = Self.parseAVDName(fromCommandLine: command),
+              (try? ProtectedAVDGuard.validateAVDName(parsedName)) != nil else {
+            return nil
+        }
+        guard let runningMap = try? await adb.mapRunningAVDs() else { return nil }
+        let resolvedEntry: (name: String, serial: String)? = {
+            if let exact = runningMap[parsedName] {
+                return (parsedName, exact.serial)
+            }
+            let lower = parsedName.lowercased()
+            if let ci = runningMap.first(where: { $0.key.lowercased() == lower }) {
+                return (ci.key, ci.value.serial)
+            }
+            return nil
+        }()
+        guard let resolvedEntry else { return nil }
+        let isProtected = metadata.isProtectedRunningAVD(resolvedEntry.name, avdHome: paths.avdHome)
+        return PasteInteropTarget(
+            avdName: resolvedEntry.name,
+            serial: resolvedEntry.serial,
+            pid: pid,
+            isProtected: isProtected
+        )
+    }
+
+    internal static func parseAVDName(fromCommandLine command: String) -> String? {
+        let parts = command.split(separator: " ").map(String.init)
+        for (idx, part) in parts.enumerated() {
+            if part == "-avd", idx + 1 < parts.count {
+                let candidate = parts[idx + 1]
+                if !candidate.isEmpty { return candidate }
+            }
+            if part.hasPrefix("-avd=") {
+                let candidate = String(part.dropFirst("-avd=".count))
+                if !candidate.isEmpty { return candidate }
+            }
+            if part.hasPrefix("@"), part.count > 1, !part.contains("/") {
+                return String(part.dropFirst())
+            }
+            // Support both `.../Foo.avd` and `.../Foo.avd/userdata-qemu.img`
+            for seg in part.split(separator: "/") where seg.hasSuffix(".avd") {
+                let stem = String(seg.dropLast(".avd".count))
+                if !stem.isEmpty { return stem }
+            }
+        }
+        return nil
+    }
+
+    internal static func readRunningPIDINI(forPID pid: Int32, searchDirs: [URL]? = nil) -> (avdName: String, serial: String)? {
+        let fm = FileManager.default
+        let dirs = searchDirs ?? [
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/TemporaryItems/avd/running", isDirectory: true),
+            URL(fileURLWithPath: "/tmp/android-\(NSUserName())/avd/running", isDirectory: true)
+        ]
+        for dir in dirs {
+            let file = dir.appendingPathComponent("pid_\(pid).ini")
+            var st = stat()
+            guard lstat(file.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == geteuid(),
+                  st.st_size > 0, st.st_size <= 65_536,
+                  let text = try? String(contentsOf: file, encoding: .utf8) else {
+                continue
+            }
+            var map: [String: String] = [:]
+            for line in text.components(separatedBy: .newlines) {
+                if let eq = line.firstIndex(of: "=") {
+                    let k = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+                    let v = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+                    map[k] = v
+                }
+            }
+            guard let portStr = map["port.serial"], let port = Int(portStr), port > 0 else { continue }
+            var avdName = map["avd.name"] ?? map["avd.id"]
+            if (avdName == nil || avdName?.isEmpty == true), let dirVal = map["avd.dir"] {
+                avdName = parseAVDName(fromCommandLine: dirVal)
+            }
+            if let avdName, !avdName.isEmpty, (try? ProtectedAVDGuard.validateAVDName(avdName)) != nil {
+                return (avdName, "emulator-\(port)")
+            }
+        }
+        return nil
+    }
+
     private func hostTelemetry() async -> [String: HostProcessTelemetry] {
         guard let result = try? await runner.run(executable: "/bin/ps", arguments: ["-axo", "pid=,rss=,%cpu=,command="], environment: [:], timeout: 10) else { return [:] }
         var answer: [String: HostProcessTelemetry] = [:]
@@ -857,6 +991,8 @@ public final class AVDManager: @unchecked Sendable {
             let fields = text.split(maxSplits: 3, whereSeparator: \.isWhitespace)
             guard fields.count == 4, let pid = Int32(fields[0]), let rssKB = Double(fields[1]), let cpu = Double(fields[2]) else { continue }
             let command = String(fields[3])
+            let lowerCmd = command.lowercased()
+            guard lowerCmd.contains("qemu-system") || lowerCmd.contains("emulator") else { continue }
             let rssMB = rssKB / 1024.0
             var matchedName: String?
             let parts = command.split(separator: " ")

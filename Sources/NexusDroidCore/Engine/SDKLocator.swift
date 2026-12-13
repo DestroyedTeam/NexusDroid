@@ -99,6 +99,11 @@ public struct SDKPaths: Sendable, Equatable {
         appSupportDir.appendingPathComponent("assets", isDirectory: true)
     }
 
+    /// Local Unix Domain Socket for NemessixPaste / Nexus Paste interop (`<appSupport>/interop.sock`).
+    public var interopSocketURL: URL {
+        appSupportDir.appendingPathComponent("interop.sock")
+    }
+
     /// ADBKeyboard APK: managed `assets/adbkeyboard.apk` first; legacy `staging/ADBKeyboard.apk` only when the
     /// managed copy is absent and the staged copy exists.
     public var adbKeyboardAPKURL: URL {
