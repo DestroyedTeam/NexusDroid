@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Foundation
 
@@ -188,6 +189,189 @@ public enum DisplayBackendMode: String, Codable, CaseIterable, Identifiable, Sen
     case classicQtWindow = "classic_qt_window"
 
     public var id: String { rawValue }
+}
+
+public enum MirroringCloseBehavior: String, Codable, CaseIterable, Identifiable, Sendable {
+    case hideKeepRunning
+    case stopInstance
+
+    public var id: String { rawValue }
+}
+
+public enum FlagSecurePreviewPolicy: String, Codable, CaseIterable, Identifiable, Sendable {
+    case bannerPrompt
+    case autoFallback
+    case stayBlank
+
+    public var id: String { rawValue }
+}
+
+public struct MirroringPreferences: Codable, Equatable, Sendable {
+    public var displayBackend: DisplayBackendMode
+    public var closeBehavior: MirroringCloseBehavior
+    public var flagSecurePolicy: FlagSecurePreviewPolicy
+    public var maxFPS: Int {
+        didSet {
+            let clamped = Self.clampFPS(maxFPS)
+            if maxFPS != clamped {
+                maxFPS = clamped
+            }
+        }
+    }
+    public var enableAudio: Bool
+    public var throttleWhenOccluded: Bool
+    public var showRightQuickRail: Bool
+
+    public init(
+        displayBackend: DisplayBackendMode = .nativeMirroring,
+        closeBehavior: MirroringCloseBehavior = .hideKeepRunning,
+        flagSecurePolicy: FlagSecurePreviewPolicy = .bannerPrompt,
+        maxFPS: Int = 60,
+        enableAudio: Bool = true,
+        throttleWhenOccluded: Bool = true,
+        showRightQuickRail: Bool = false
+    ) {
+        self.displayBackend = displayBackend
+        self.closeBehavior = closeBehavior
+        self.flagSecurePolicy = flagSecurePolicy
+        self.maxFPS = Self.clampFPS(maxFPS)
+        self.enableAudio = enableAudio
+        self.throttleWhenOccluded = throttleWhenOccluded
+        self.showRightQuickRail = showRightQuickRail
+    }
+
+    private static func clampFPS(_ fps: Int) -> Int {
+        min(max(fps, 15), 120)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case displayBackend
+        case closeBehavior
+        case flagSecurePolicy
+        case maxFPS
+        case enableAudio
+        case throttleWhenOccluded
+        case showRightQuickRail
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            displayBackend: try c.decodeIfPresent(DisplayBackendMode.self, forKey: .displayBackend) ?? .nativeMirroring,
+            closeBehavior: try c.decodeIfPresent(MirroringCloseBehavior.self, forKey: .closeBehavior) ?? .hideKeepRunning,
+            flagSecurePolicy: try c.decodeIfPresent(FlagSecurePreviewPolicy.self, forKey: .flagSecurePolicy) ?? .bannerPrompt,
+            maxFPS: try c.decodeIfPresent(Int.self, forKey: .maxFPS) ?? 60,
+            enableAudio: try c.decodeIfPresent(Bool.self, forKey: .enableAudio) ?? true,
+            throttleWhenOccluded: try c.decodeIfPresent(Bool.self, forKey: .throttleWhenOccluded) ?? true,
+            showRightQuickRail: try c.decodeIfPresent(Bool.self, forKey: .showRightQuickRail) ?? false
+        )
+    }
+}
+
+public struct HoverRevealStateMachine: Equatable, Sendable {
+    public static let topShellHeight: CGFloat = 38
+    public static let phoneTopTriggerHeight: CGFloat = 28
+    public static let immediateEdgeHeight: CGFloat = 10
+    public static let topTriggerHeight: CGFloat = 36
+    public static let exitHysteresisHeight: CGFloat = 46
+    public static let hoverIntentDelayMs: Int = 120
+    public static let exitDelayMs: Int = 1600
+
+    public private(set) var isVisible: Bool
+    public var isRevealLocked: Bool
+
+    public enum Action: Equatable, Sendable {
+        case none
+        case showImmediately
+        case scheduleShow(delayMs: Int)
+        case cancelPendingShow
+        case scheduleHide(delayMs: Int)
+        case cancelPendingHide
+        case hideImmediately
+    }
+
+    public init(isVisible: Bool = false, isRevealLocked: Bool = false) {
+        self.isVisible = isVisible
+        self.isRevealLocked = isRevealLocked
+    }
+
+    public mutating func handlePointerMoved(distanceFromTop: CGFloat, insideBounds: Bool) -> Action {
+        guard insideBounds, distanceFromTop.isFinite else {
+            return handlePointerExited()
+        }
+        // Negative values (-topShellHeight...0) represent pointer hover inside the upward-extending shell above the phone.
+        if distanceFromTop <= Self.immediateEdgeHeight {
+            if !isVisible {
+                isVisible = true
+                return .showImmediately
+            } else {
+                return .cancelPendingHide
+            }
+        }
+        if distanceFromTop <= Self.topTriggerHeight {
+            if !isVisible {
+                return .scheduleShow(delayMs: Self.hoverIntentDelayMs)
+            } else {
+                return .cancelPendingHide
+            }
+        }
+        if distanceFromTop > Self.exitHysteresisHeight {
+            if isRevealLocked {
+                return .cancelPendingHide
+            }
+            if isVisible {
+                return .scheduleHide(delayMs: Self.exitDelayMs)
+            } else {
+                return .cancelPendingShow
+            }
+        }
+        // Buffer zone (36 < distanceFromTop <= 46): hysteresis prevents flicker.
+        if !isVisible {
+            return .cancelPendingShow
+        } else {
+            return .cancelPendingHide
+        }
+    }
+
+    public mutating func handlePointerExited() -> Action {
+        if isRevealLocked {
+            return .none
+        }
+        if isVisible {
+            return .scheduleHide(delayMs: Self.exitDelayMs)
+        } else {
+            return .cancelPendingShow
+        }
+    }
+
+    public mutating func handleLockChanged(_ locked: Bool) -> Action {
+        isRevealLocked = locked
+        if locked {
+            if !isVisible {
+                isVisible = true
+                return .showImmediately
+            } else {
+                return .cancelPendingHide
+            }
+        }
+        return .none
+    }
+
+    public mutating func commitScheduledShow() -> Bool {
+        if !isVisible {
+            isVisible = true
+            return true
+        }
+        return false
+    }
+
+    public mutating func commitScheduledHide() -> Bool {
+        if !isRevealLocked && isVisible {
+            isVisible = false
+            return true
+        }
+        return false
+    }
 }
 
 // MARK: - Scenario Presets

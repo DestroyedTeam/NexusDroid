@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 public struct GoogleAppCheckResult: Codable, Equatable, Sendable {
@@ -226,6 +227,12 @@ public final class ADBController: @unchecked Sendable {
 
     internal func installAPK(serial: String, paths apkPaths: [URL]) async throws {
         guard !apkPaths.isEmpty else { throw NexusDroidError.assetMissing("No APK supplied") }
+        for url in apkPaths {
+            var st = stat()
+            guard Darwin.lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                throw NexusDroidError.invalidConfig("APK path must be a regular non-symlink file: '\(url.lastPathComponent)'")
+            }
+        }
         var apks = apkPaths
         if apkPaths.count == 1, apkPaths[0].pathExtension.lowercased() == "xapk" {
             let temp = FileManager.default.temporaryDirectory.appendingPathComponent("nexus-xapk-\(UUID().uuidString)", isDirectory: true)
@@ -238,6 +245,12 @@ public final class ADBController: @unchecked Sendable {
             apks = FileManager.default.enumerator(at: temp, includingPropertiesForKeys: nil)?
                 .compactMap { $0 as? URL }
                 .filter { $0.pathExtension.lowercased() == "apk" } ?? []
+            for extractedURL in apks {
+                var st = stat()
+                guard Darwin.lstat(extractedURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                    throw NexusDroidError.invalidConfig("Extracted XAPK entry must be a regular non-symlink file: '\(extractedURL.lastPathComponent)'")
+                }
+            }
         }
         if apks.count == 1 {
             _ = try await runADB(["-s", serial, "install", "-r", apks[0].path], timeout: 180)

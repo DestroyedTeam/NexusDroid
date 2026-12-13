@@ -1153,6 +1153,38 @@ public final class AVDManager: @unchecked Sendable {
         )
     }
 
+    /// Resolves a running AVD by name for in-process native `MirroringNSWindow` `nexus.paste.interop.v1` routing (`UX-07` Phase 2).
+    public func resolveRunningTarget(forAVDName avdName: String) async -> PasteInteropTarget? {
+        guard (try? ProtectedAVDGuard.validateAVDName(avdName)) != nil else {
+            return nil
+        }
+        let running = (try? await adb.mapRunningAVDs()) ?? [:]
+        let matched: (name: String, serial: String)? = {
+            if let exact = running[avdName] {
+                return (avdName, exact.serial)
+            }
+            let lower = avdName.lowercased()
+            if let key = running.keys.sorted().first(where: { $0.lowercased() == lower }),
+               let runtime = running[key] {
+                return (key, runtime.serial)
+            }
+            return nil
+        }()
+        guard let matched else { return nil }
+        let telemetry = await currentHostTelemetry()
+        let pid: Int32 = telemetry[matched.name]?.pid
+            ?? telemetry.first(where: { $0.key.lowercased() == matched.name.lowercased() })?.value.pid
+            ?? 0
+        let isProtected = metadata.isProtectedRunningAVD(matched.name, avdHome: paths.avdHome)
+            || metadata.isProtectedRunningAVD(avdName, avdHome: paths.avdHome)
+        return PasteInteropTarget(
+            avdName: matched.name,
+            serial: matched.serial,
+            pid: pid,
+            isProtected: isProtected
+        )
+    }
+
     internal static func parseAVDName(fromCommandLine command: String) -> String? {
         let parts = command.split(separator: " ").map(String.init)
         for (idx, part) in parts.enumerated() {

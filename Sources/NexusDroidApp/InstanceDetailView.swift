@@ -298,6 +298,11 @@ struct InstanceDetailView: View {
 
                         HStack(spacing: 6) {
                             if isRunning {
+                                if viewModel.canOpenScreen(instance) {
+                                    NexusActionButton(localization.tr("打开屏幕", "Open Screen"), systemImage: "iphone.gen3", variant: .primary, size: .compact) {
+                                        viewModel.openMirroringWindow(for: instance)
+                                    }
+                                }
                                 NexusChipToggle(
                                     title: localization.tr("剪贴板同步", "Clip Sync"),
                                     activeIcon: "doc.on.clipboard.fill",

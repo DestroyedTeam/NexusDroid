@@ -105,6 +105,85 @@ public final class WindowTiler: @unchecked Sendable {
         tileRunningEmulators(options: options)
     }
 
+    @discardableResult
+    @MainActor
+    public func tileNativeWindows(
+        _ windows: [NSWindow],
+        options: WindowTilingOptions = WindowTilingOptions()
+    ) -> WindowTilingResult {
+        var seen = Set<ObjectIdentifier>()
+        let active = windows.filter { window in
+            guard window.isVisible && !window.isMiniaturized else { return false }
+            return seen.insert(ObjectIdentifier(window)).inserted
+        }
+        guard !active.isEmpty else {
+            return WindowTilingResult(tiledCount: 0, accessibilityGranted: true, warning: nil)
+        }
+
+        let frame = options.displayFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let padding = options.padding.isFinite ? max(0, options.padding) : 12
+        let count = active.count
+        let requestedColumns = options.columns.map { max(1, $0) }
+        let columns = max(1, min(count, requestedColumns ?? Int(ceil(sqrt(Double(count))))))
+        let rows = max(1, Int(ceil(Double(count) / Double(columns))))
+        let cellWidth = max(64, (frame.width - CGFloat(columns + 1) * padding) / CGFloat(columns))
+        let cellHeight = max(64, (frame.height - CGFloat(rows + 1) * padding) / CGFloat(rows))
+
+        for (index, window) in active.enumerated() {
+            let col = index % columns
+            let row = index / columns
+            let cellX = frame.minX + padding + CGFloat(col) * (cellWidth + padding)
+            let cellY = frame.maxY - padding - CGFloat(row + 1) * cellHeight - CGFloat(row) * padding
+            let cellRect = CGRect(x: cellX, y: cellY, width: cellWidth, height: cellHeight)
+
+            let ratio = window.contentAspectRatio
+            let fittedRect: CGRect
+            if ratio.width.isFinite, ratio.height.isFinite, ratio.width > 0, ratio.height > 0 {
+                let scale = min(cellRect.width / ratio.width, cellRect.height / ratio.height)
+                let fittedW = (ratio.width * scale).rounded()
+                let fittedH = (ratio.height * scale).rounded()
+                let fittedX = (cellRect.minX + (cellRect.width - fittedW) * 0.5).rounded()
+                let fittedY = (cellRect.minY + (cellRect.height - fittedH) * 0.5).rounded()
+                fittedRect = CGRect(x: fittedX, y: fittedY, width: max(1, fittedW), height: max(1, fittedH))
+            } else if let delegate = window.delegate,
+                      let proposed = delegate.windowWillResize?(window, to: cellRect.size),
+                      proposed.width.isFinite, proposed.height.isFinite,
+                      proposed.width > 0, proposed.height > 0 {
+                // Honor delegate-computed aspect-locked size (e.g. MirroringWindowController chrome+phone geometry),
+                // clamped proportionally into `cellRect` and centered (`R22-P2-01`).
+                let clampScale = min(1.0, min(cellRect.width / proposed.width, cellRect.height / proposed.height))
+                let fittedW = (proposed.width * clampScale).rounded()
+                let fittedH = (proposed.height * clampScale).rounded()
+                let fittedX = (cellRect.minX + (cellRect.width - fittedW) * 0.5).rounded()
+                let fittedY = (cellRect.minY + (cellRect.height - fittedH) * 0.5).rounded()
+                fittedRect = CGRect(x: fittedX, y: fittedY, width: max(1, fittedW), height: max(1, fittedH))
+            } else if window.frame.width.isFinite, window.frame.height.isFinite,
+                      window.frame.width > 0, window.frame.height > 0 {
+                // Fallback to preserving the window's current frame aspect ratio inside `cellRect` (`R22-P2-01`).
+                let currentSize = window.frame.size
+                let scale = min(cellRect.width / currentSize.width, cellRect.height / currentSize.height)
+                let fittedW = (currentSize.width * scale).rounded()
+                let fittedH = (currentSize.height * scale).rounded()
+                let fittedX = (cellRect.minX + (cellRect.width - fittedW) * 0.5).rounded()
+                let fittedY = (cellRect.minY + (cellRect.height - fittedH) * 0.5).rounded()
+                fittedRect = CGRect(x: fittedX, y: fittedY, width: max(1, fittedW), height: max(1, fittedH))
+            } else {
+                fittedRect = cellRect.integral
+            }
+
+            window.setFrame(fittedRect, display: true, animate: true)
+            window.orderFront(nil)
+        }
+
+        return WindowTilingResult(
+            tiledCount: active.count,
+            accessibilityGranted: true,
+            warning: nil
+        )
+    }
+
     private func moveProcessWindow(pid: Int32, to rect: CGRect) -> String? {
         let script = """
         tell application "System Events"

@@ -21,6 +21,7 @@ struct NexusDroidApp: App {
         .defaultSize(width: 1320, height: 780)
         .windowStyle(.hiddenTitleBar)
         .commands {
+            // Leave SwiftUI's Edit groups intact so AppKit routes editing to the first responder.
             CommandGroup(replacing: .newItem) {
                 Button(localization.strings.sidebarNewInstance) {
                     viewModel.showCreationWizard = true
@@ -33,17 +34,41 @@ struct NexusDroidApp: App {
                 }
                 .keyboardShortcut("r", modifiers: .command)
 
-                Button(localization.tr("平铺模拟器窗口", "Tile Emulator Windows")) {
-                    viewModel.tileWindows()
-                }
-                .keyboardShortcut("t", modifiers: [.command, .shift])
-
                 Divider()
 
                 Button(localization.strings.doctorTitle) {
                     viewModel.showSettingsDoctor = true
                 }
                 .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandMenu(localization.tr("镜像窗口", "Mirroring")) {
+                Button(localization.tr("主页", "Home")) {
+                    guard viewModel.mirroringWindowManager.hasFocusedMirroringWindow else { return }
+                    viewModel.mirroringWindowManager.sendHardwareActionToActiveWindow(.home)
+                }
+                .keyboardShortcut("1", modifiers: .command)
+                .disabled(!viewModel.isMirroringWindowFocused)
+                Button(localization.tr("最近任务", "Recents")) {
+                    guard viewModel.mirroringWindowManager.hasFocusedMirroringWindow else { return }
+                    viewModel.mirroringWindowManager.sendHardwareActionToActiveWindow(.recents)
+                }
+                .keyboardShortcut("2", modifiers: .command)
+                .disabled(!viewModel.isMirroringWindowFocused)
+                Button(localization.tr("返回", "Back")) {
+                    guard viewModel.mirroringWindowManager.hasFocusedMirroringWindow else { return }
+                    viewModel.mirroringWindowManager.sendHardwareActionToActiveWindow(.back)
+                }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!viewModel.isMirroringWindowFocused)
+                Divider()
+                Button(localization.tr("平铺镜像窗口", "Tile Mirroring Windows")) {
+                    viewModel.tileWindows()
+                }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                Button(localization.tr("前置所有镜像窗口", "Bring All Mirroring Windows to Front")) {
+                    viewModel.mirroringWindowManager.bringAllToFront()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
             }
             CommandMenu(localization.tr("设备控制", "Device")) {
                 Button(localization.tr("粘贴 Mac 剪贴板到安卓 (UTF-8)", "Paste Mac Clipboard to Android")) {

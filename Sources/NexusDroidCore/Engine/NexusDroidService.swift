@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Foundation
+import Synchronization
 
 public struct EndToEndVerificationReport: Codable, Equatable, Sendable {
     public let avdName: String
@@ -73,8 +74,13 @@ public final class NexusDroidService: @unchecked Sendable {
 
     private let compositeBootstrapLock = NSLock()
     private var activeCompositeBootstrapTask: Task<BootstrapResult, Error>?
+    private final class ActiveMirroringBox: Sendable {
+        let mutex = Mutex<String?>(nil)
+    }
+
     private let interopServerLock = NSLock()
     private var activeInteropServer: InteropBridgeServer?
+    private let activeMirroringAVD = ActiveMirroringBox()
 
     public init(
         paths: SDKPaths = SDKLocator.detect(),
@@ -82,7 +88,7 @@ public final class NexusDroidService: @unchecked Sendable {
         runner: any ProcessRunning = SystemProcessRunner.shared
     ) {
         self.paths = paths
-        self.metadataStore = metadataStore ?? MetadataStore(baseDirectory: paths.appSupportDir)
+        self.metadataStore = metadataStore ?? MetadataStore(baseDirectory: paths.appSupportDir, avdHome: paths.avdHome)
         self.rollbackJournal = RollbackJournal(baseDirectory: paths.appSupportDir)
         self.adb = ADBController(paths: paths, runner: runner)
         self.avdManager = AVDManager(paths: paths, metadata: self.metadataStore, runner: runner)
@@ -97,12 +103,17 @@ public final class NexusDroidService: @unchecked Sendable {
         let metaStore = self.metadataStore
         let adbCtrl = self.adb
         let sdkPaths = self.paths
+        let activeAVDMutex = self.activeMirroringAVD
         self.pasteInterop = PasteInteropEngine(
             adb: self.adb,
             clipboard: self.clipboard,
             stagingDirectory: paths.appSupportDir.appendingPathComponent("tmp/interop-stage", isDirectory: true),
             targetResolver: { targetPID in
                 guard targetPID > 0, targetPID <= Int64(Int32.max) else { return nil }
+                if Int32(targetPID) == getpid() {
+                    guard let activeName = activeAVDMutex.mutex.withLock({ $0 }) else { return nil }
+                    return await avdMgr.resolveRunningTarget(forAVDName: activeName)
+                }
                 return await avdMgr.resolveRunningTarget(forPID: Int32(targetPID))
             },
             jobVerifier: { job in
@@ -573,6 +584,268 @@ public final class NexusDroidService: @unchecked Sendable {
         return await GRPCScreenshotFallback.fetchPNG(serial: serial, expectedAVDName: avdName, timeout: timeout)
     }
 
+    public func setActiveMirroringAVDName(_ avdName: String?) {
+        let normalized: String?
+        if let raw = avdName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           (try? ProtectedAVDGuard.validateAVDName(raw)) != nil {
+            normalized = raw
+        } else {
+            normalized = nil
+        }
+        activeMirroringAVD.mutex.withLock { $0 = normalized }
+    }
+
+    public func activeMirroringAVDName() -> String? {
+        activeMirroringAVD.mutex.withLock { $0 }
+    }
+
+    /// Inspects `dumpsys window displays; dumpsys window windows` on a running AVD and returns `true`
+    /// strictly when the focused window's WindowState definition block carries `FLAG_SECURE` (`R21-P1-06`).
+    private static func isValidADBSerial(_ serial: String) -> Bool {
+        guard !serial.isEmpty, serial.count <= 128, !serial.hasPrefix("-") else { return false }
+        return serial.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "a" && scalar <= "z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "." || scalar == "_" || scalar == ":" || scalar == "-"
+        }
+    }
+
+    public func detectFlagSecureOnScreen(avdName: String, knownSerial: String? = nil) async -> Bool {
+        guard (try? ProtectedAVDGuard.validateAVDName(avdName)) != nil else {
+            return false
+        }
+        let serial: String
+        if let trimmedKnown = knownSerial?.trimmingCharacters(in: .whitespacesAndNewlines),
+           Self.isValidADBSerial(trimmedKnown) {
+            serial = trimmedKnown
+        } else if let exact = try? await runningSerial(for: avdName) {
+            serial = exact
+        } else if let running = try? await adb.mapRunningAVDs(),
+                  let ciKey = running.keys.sorted().first(where: { $0.lowercased() == avdName.lowercased() }),
+                  let ciRuntime = running[ciKey] {
+            serial = ciRuntime.serial
+        } else {
+            return false
+        }
+        guard let result = try? await adb.runADB(
+            ["-s", serial, "shell", "dumpsys window displays; dumpsys window windows"],
+            timeout: 3
+        ), result.succeeded else {
+            return false
+        }
+        return Self.parseFlagSecureFromWindowDump(result.stdout)
+    }
+
+    internal static func parseFocusedWindowFlagSecure(from dumpsysOutput: String) -> Bool {
+        parseFlagSecureFromWindowDump(dumpsysOutput)
+    }
+
+    /// Parses Android 13–16 `dumpsys window` output for `FLAG_SECURE` on the active focused window,
+    /// matching strictly by unique `Window{<hex> ...}` identity hash and inspecting only WindowState
+    /// attribute lines so spoofed activity/window titles can never trigger false positives (`R21-P1-06`).
+    public static func parseFlagSecureFromWindowDump(_ dump: String) -> Bool {
+        let lines = dump.components(separatedBy: .newlines)
+        guard let focusHash = extractFocusedWindowIdentityHash(from: lines) else {
+            return false
+        }
+
+        var matchedAttributeBlocks: [[String]] = []
+        var idx = 0
+        while idx < lines.count {
+            let line = lines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let isWindowHeader = (trimmed.hasPrefix("Window #") || trimmed.hasPrefix("Window{"))
+                && trimmed.contains("Window{")
+            if isWindowHeader,
+               let headerHash = extractFirstWindowIdentityHash(in: trimmed[...]),
+               headerHash.caseInsensitiveCompare(focusHash) == .orderedSame {
+                let headerIndent = line.prefix(while: { $0 == " " || $0 == "\t" }).count
+                // Exclude the window header line itself so a spoofed activity/window title in `Window{...}` is never parsed as flags.
+                var attributeLines: [String] = []
+                var nextIdx = idx + 1
+                while nextIdx < lines.count {
+                    let nextLine = lines[nextIdx]
+                    let nextTrimmed = nextLine.trimmingCharacters(in: .whitespaces)
+                    if nextTrimmed.isEmpty {
+                        break
+                    }
+                    if nextTrimmed.hasPrefix("Window #")
+                        || nextTrimmed.hasPrefix("Window{")
+                        || nextTrimmed.hasPrefix("mCurrentFocus=")
+                        || nextTrimmed.hasPrefix("mFocusedWindow=")
+                        || nextTrimmed.hasPrefix("mFocusedApp=")
+                        || nextTrimmed.hasPrefix("mGlobalConfiguration=")
+                        || nextTrimmed.hasPrefix("mTopFocusedDisplayId=")
+                        || nextTrimmed.hasPrefix("Display:")
+                        || nextTrimmed.hasPrefix("Display #")
+                        || nextTrimmed.hasPrefix("DisplayContent{")
+                        || nextTrimmed.hasPrefix("RootWindowContainer")
+                        || nextTrimmed.hasPrefix("WINDOW MANAGER") {
+                        break
+                    }
+                    let nextIndent = nextLine.prefix(while: { $0 == " " || $0 == "\t" }).count
+                    if headerIndent > 0 && nextIndent <= headerIndent {
+                        break
+                    }
+                    attributeLines.append(nextLine)
+                    nextIdx += 1
+                }
+                matchedAttributeBlocks.append(attributeLines)
+                idx = nextIdx
+                continue
+            }
+            idx += 1
+        }
+
+        guard !matchedAttributeBlocks.isEmpty else {
+            return false
+        }
+        return matchedAttributeBlocks.contains(where: { windowAttributeLinesContainFlagSecure($0) })
+    }
+
+    private static func extractFocusedWindowIdentityHash(from lines: [String]) -> String? {
+        for prefix in ["mCurrentFocus=", "mFocusedWindow="] {
+            for line in lines {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.hasPrefix(prefix) else { continue }
+                let valueSlice = trimmed.dropFirst(prefix.count)
+                if valueSlice.trimmingCharacters(in: .whitespaces).hasPrefix("null") {
+                    continue
+                }
+                if let hash = extractFirstWindowIdentityHash(in: valueSlice) {
+                    return hash
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractFirstWindowIdentityHash(in slice: Substring) -> String? {
+        guard let winRange = slice.range(of: "Window{") else { return nil }
+        let afterWin = slice[winRange.upperBound...]
+        guard let closeIdx = afterWin.firstIndex(of: "}") else { return nil }
+        let inner = afterWin[..<closeIdx].trimmingCharacters(in: .whitespaces)
+        guard let firstToken = inner.split(whereSeparator: \.isWhitespace).first,
+              !firstToken.isEmpty,
+              firstToken.allSatisfy(\.isHexDigit) else {
+            return nil
+        }
+        return String(firstToken)
+    }
+
+    private static func windowAttributeLinesContainFlagSecure(_ attributeLines: [String]) -> Bool {
+        for line in attributeLines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("mActivityRecord=")
+                || trimmed.hasPrefix("mToken=")
+                || trimmed.hasPrefix("WindowToken{")
+                || trimmed.hasPrefix("ActivityRecord{")
+                || trimmed.hasPrefix("mSurfaceController=")
+                || trimmed.hasPrefix("mTitle=")
+                || trimmed.hasPrefix("title=") {
+                continue
+            }
+            let isCandidateAttrLine = trimmed.contains("mAttrs=")
+                || trimmed.contains("fl=")
+                || trimmed.contains("isSecure=")
+                || trimmed.contains("ty=")
+            guard isCandidateAttrLine else { continue }
+
+            // 1. Android WindowState `isSecure=true` field (case-sensitive, exact token boundaries)
+            if containsExactKeyValueToken("isSecure=true", in: trimmed) {
+                return true
+            }
+
+            // 2. WindowManager.LayoutParams `fl=` (`fl=#<hex>`, `fl=0x<hex>`, `fl=[... SECURE ...]`, `fl=FLAG_SECURE ...`)
+            var searchStart = trimmed.startIndex
+            while let flRange = trimmed.range(of: "fl=", range: searchStart..<trimmed.endIndex) {
+                let validPrefix: Bool
+                if flRange.lowerBound == trimmed.startIndex {
+                    validPrefix = true
+                } else {
+                    let prev = trimmed[trimmed.index(before: flRange.lowerBound)]
+                    validPrefix = prev.isWhitespace || prev == "{" || prev == "," || prev == ";"
+                }
+                searchStart = flRange.upperBound
+                guard validPrefix else { continue }
+
+                let tail = trimmed[flRange.upperBound...].drop(while: { $0 == " " || $0 == "\t" })
+                if tail.first == "[" {
+                    let inside: Substring
+                    if let closeBracket = tail.firstIndex(of: "]") {
+                        inside = tail[tail.index(after: tail.startIndex)..<closeBracket]
+                    } else {
+                        inside = tail.dropFirst()
+                    }
+                    for rawToken in inside.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "|" }) {
+                        if flagTokenIndicatesSecure(rawToken) {
+                            return true
+                        }
+                    }
+                } else {
+                    for rawToken in tail.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "|" }) {
+                        if rawToken.contains("=") {
+                            break
+                        }
+                        if flagTokenIndicatesSecure(rawToken) {
+                            return true
+                        }
+                        if rawToken.contains("}") {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func containsExactKeyValueToken(_ token: String, in line: String) -> Bool {
+        var searchStart = line.startIndex
+        while let range = line.range(of: token, range: searchStart..<line.endIndex) {
+            let validBefore: Bool
+            if range.lowerBound == line.startIndex {
+                validBefore = true
+            } else {
+                let prev = line[line.index(before: range.lowerBound)]
+                validBefore = prev.isWhitespace || prev == "{" || prev == "," || prev == ";"
+            }
+            let validAfter: Bool
+            if range.upperBound == line.endIndex {
+                validAfter = true
+            } else {
+                let next = line[range.upperBound]
+                validAfter = next.isWhitespace || next == "}" || next == "," || next == ";"
+            }
+            if validBefore && validAfter {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    private static func flagTokenIndicatesSecure(_ rawToken: Substring) -> Bool {
+        let cleaned = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "{}()[];"))
+        if cleaned == "SECURE" || cleaned == "FLAG_SECURE" {
+            return true
+        }
+        if cleaned.hasPrefix("#") {
+            let hex = cleaned.dropFirst()
+            if !hex.isEmpty, let mask = UInt64(hex, radix: 16), (mask & 0x2000) != 0 {
+                return true
+            }
+        } else if cleaned.hasPrefix("0x") || cleaned.hasPrefix("0X") {
+            let hex = cleaned.dropFirst(2)
+            if !hex.isEmpty, let mask = UInt64(hex, radix: 16), (mask & 0x2000) != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     public func stopInstance(avdName: String) async throws {
         try assertJournalHealthy()
         try assertMutable(avdName)
@@ -860,6 +1133,104 @@ public final class NexusDroidService: @unchecked Sendable {
         try assertMutable(avdName)
         let serial = try await runningSerial(for: avdName)
         try await adb.installAPK(serial: serial, paths: apkPaths)
+    }
+
+    /// Safely unlinks a caller-created temporary paste file ONLY if:
+    /// 1) `url.isFileURL`,
+    /// 2) `Darwin.lstat` confirms it is a regular non-symlink file (`S_IFREG`),
+    /// 3) its parent directory's canonical `realpath` is strictly inside canonical `FileManager.default.temporaryDirectory`,
+    /// 4) its filename carries the controlled `nexus-droid-paste-` prefix (`R22-P1-01`).
+    public static func safeUnlinkTemporaryPasteFile(_ url: URL) {
+        guard url.isFileURL else { return }
+        let path = url.path
+        let filename = url.lastPathComponent
+        guard filename.hasPrefix("nexus-droid-paste-") else { return }
+
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return
+        }
+
+        let tempDirPath = FileManager.default.temporaryDirectory.path
+        let parentPath = url.deletingLastPathComponent().path
+        guard let canonicalTempPtr = Darwin.realpath(tempDirPath, nil) else { return }
+        defer { free(canonicalTempPtr) }
+        guard let canonicalParentPtr = Darwin.realpath(parentPath, nil) else { return }
+        defer { free(canonicalParentPtr) }
+
+        let canonicalTemp = String(cString: canonicalTempPtr)
+        let canonicalParent = String(cString: canonicalParentPtr)
+        let tempPrefix = canonicalTemp.hasSuffix("/") ? canonicalTemp : canonicalTemp + "/"
+        guard canonicalParent == canonicalTemp || canonicalParent.hasPrefix(tempPrefix) else {
+            return
+        }
+        _ = Darwin.unlink(path)
+    }
+
+    /// Validates, `O_NOFOLLOW` FD-stages, and pushes local files to a running managed AVD (`R21-P1-07`, `R22-P1-01`).
+    /// Enforces `ProtectedAVDGuard` + fail-closed `isProtectedRunningAVD` and safely cleans up controlled
+    /// `nexus-droid-paste-*` temporary files inside `temporaryDirectory` (`deleteSourceTempFiles`) plus private `0600` staged copies.
+    public func pushFilesToInstance(
+        avdName: String,
+        urls: [URL],
+        deleteSourceTempFiles: Bool = false
+    ) async throws -> [String] {
+        defer {
+            if deleteSourceTempFiles {
+                for url in urls {
+                    Self.safeUnlinkTemporaryPasteFile(url)
+                }
+            }
+        }
+        try assertJournalHealthy()
+        try ProtectedAVDGuard.validateAVDName(avdName)
+        guard !metadataStore.isProtectedRunningAVD(avdName, avdHome: paths.avdHome) else {
+            throw NexusDroidError.protectedAVD(avdName)
+        }
+        guard !urls.isEmpty else {
+            throw NexusDroidError.invalidConfig("No files supplied to push")
+        }
+        guard urls.allSatisfy(\.isFileURL) else {
+            throw NexusDroidError.invalidConfig("All pushed URLs must be local file URLs")
+        }
+
+        return try await withProtectedBaselineGate {
+            let serial = try await runningSerial(for: avdName)
+            let stagingDir = pasteInterop.stagingDirectory
+                ?? paths.appSupportDir.appendingPathComponent("tmp/interop-stage", isDirectory: true)
+            let reqToken = "push\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())"
+            let (validatedFiles, _) = try PasteInteropValidator.validateSourceFiles(
+                urls.map(\.path),
+                requestId: reqToken,
+                kind: .files,
+                stagingDirectory: stagingDir
+            )
+            defer {
+                PasteInteropEngine.cleanupStagedFiles(validatedFiles, stagingDirectory: stagingDir)
+            }
+
+            var createdRemoteDirs = Set<String>()
+            var deliveredPaths: [String] = []
+            deliveredPaths.reserveCapacity(validatedFiles.count)
+
+            for file in validatedFiles {
+                try Task.checkCancellation()
+                try PasteInteropValidator.verifyTransferFileForExecution(file, stagingDirectory: stagingDir)
+                if createdRemoteDirs.insert(file.remoteDirectory).inserted {
+                    _ = try await adb.runADB(["-s", serial, "shell", "mkdir", "-p", file.remoteDirectory], timeout: 15)
+                }
+                _ = try await adb.runADB(["-s", serial, "push", file.effectiveTransferPath, file.remotePath], timeout: 120)
+                let scanURI = PasteInteropValidator.singleQuoteShellEscape(
+                    PasteInteropValidator.mediaScannerFileURI(forRemotePath: file.remotePath)
+                )
+                _ = try? await adb.runADB(
+                    ["-s", serial, "shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d \(scanURI)"],
+                    timeout: 15
+                )
+                deliveredPaths.append(file.remotePath)
+            }
+            return deliveredPaths
+        }
     }
 
     public func captureScreenshot(avdName: String, to outputURL: URL) async throws {

@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreGraphics
 import CoreMedia
@@ -817,5 +818,811 @@ final class MirroringCoreTests: XCTestCase {
         )
         XCTAssertFalse(classicArgs.contains("-no-window"))
         XCTAssertFalse(classicArgs.contains("-qt-hide-window"))
+    }
+
+    // MARK: - 8. UX-07 Phase 2 Regression Tests (Preferences, Hover Hysteresis, KeyMapper, Interop PID Routing, FLAG_SECURE, Native Tiler)
+
+    func testPhase2MirroringPreferencesDefaultsClampingAndCodable() throws {
+        // Verify the 3 user-approved default policies (RFC §9)
+        let defaults = MirroringPreferences()
+        XCTAssertEqual(defaults.displayBackend, .nativeMirroring)
+        XCTAssertEqual(defaults.closeBehavior, .hideKeepRunning)
+        XCTAssertEqual(defaults.flagSecurePolicy, .bannerPrompt)
+        XCTAssertEqual(defaults.maxFPS, 60)
+        XCTAssertTrue(defaults.enableAudio)
+        XCTAssertTrue(defaults.throttleWhenOccluded)
+
+        // FPS clamping on init, mutation, and JSON decode
+        var clamped = MirroringPreferences(maxFPS: 999)
+        XCTAssertEqual(clamped.maxFPS, 120)
+        clamped.maxFPS = 5
+        XCTAssertEqual(clamped.maxFPS, 15)
+
+        let rawJSON = Data(#"{"displayBackend":"classic_qt_window","closeBehavior":"stopInstance","flagSecurePolicy":"autoFallback","maxFPS":240,"enableAudio":false,"throttleWhenOccluded":false}"#.utf8)
+        let decoded = try JSONDecoder().decode(MirroringPreferences.self, from: rawJSON)
+        XCTAssertEqual(decoded.displayBackend, .classicQtWindow)
+        XCTAssertEqual(decoded.closeBehavior, .stopInstance)
+        XCTAssertEqual(decoded.flagSecurePolicy, .autoFallback)
+        XCTAssertEqual(decoded.maxFPS, 120)
+        XCTAssertFalse(decoded.enableAudio)
+        XCTAssertFalse(decoded.throttleWhenOccluded)
+    }
+
+    func testPhase2HoverRevealStateMachineHysteresisAndLockContract() {
+        XCTAssertEqual(HoverRevealStateMachine.topShellHeight, 38)
+        XCTAssertEqual(HoverRevealStateMachine.phoneTopTriggerHeight, 28)
+        XCTAssertEqual(HoverRevealStateMachine.immediateEdgeHeight, 10)
+        XCTAssertEqual(HoverRevealStateMachine.topTriggerHeight, 36)
+        XCTAssertEqual(HoverRevealStateMachine.exitHysteresisHeight, 46)
+        XCTAssertEqual(HoverRevealStateMachine.hoverIntentDelayMs, 120)
+        XCTAssertEqual(HoverRevealStateMachine.exitDelayMs, 1600)
+
+        var sm = HoverRevealStateMachine()
+        XCTAssertFalse(sm.isVisible)
+        XCTAssertFalse(sm.isRevealLocked)
+
+        // Middle of phone screen -> no reveal
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 200, insideBounds: true), .cancelPendingShow)
+        XCTAssertFalse(sm.isVisible)
+
+        // Hover intent zone (10 < y <= 36) -> schedule 120ms delay (prevents flicker on quick pass)
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 24, insideBounds: true), .scheduleShow(delayMs: 120))
+        XCTAssertFalse(sm.isVisible)
+        XCTAssertTrue(sm.commitScheduledShow())
+        XCTAssertTrue(sm.isVisible)
+
+        // Buffer zone (36 < y <= 46) while visible -> stays visible (hysteresis!)
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 44, insideBounds: true), .cancelPendingHide)
+        XCTAssertTrue(sm.isVisible)
+
+        // Exit below 46pt -> schedule 1600ms calm settle before hiding
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 80, insideBounds: true), .scheduleHide(delayMs: 1600))
+        XCTAssertTrue(sm.commitScheduledHide())
+        XCTAssertFalse(sm.isVisible)
+
+        // Negative upward-extending shell (-topShellHeight...0, e.g. -20pt) -> show immediately & cancel hide
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: -20, insideBounds: true), .showImmediately)
+        XCTAssertTrue(sm.isVisible)
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: -20, insideBounds: true), .cancelPendingHide)
+        XCTAssertTrue(sm.isVisible)
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 90, insideBounds: true), .scheduleHide(delayMs: 1600))
+        XCTAssertTrue(sm.commitScheduledHide())
+        XCTAssertFalse(sm.isVisible)
+
+        // Immediate top edge (<= 10pt) -> show immediately with 0ms delay
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 6, insideBounds: true), .showImmediately)
+        XCTAssertTrue(sm.isVisible)
+
+        // Lock while popover is open -> moving away or exiting window NEVER hides top bar
+        XCTAssertEqual(sm.handleLockChanged(true), .cancelPendingHide)
+        XCTAssertEqual(sm.handlePointerMoved(distanceFromTop: 300, insideBounds: true), .cancelPendingHide)
+        XCTAssertEqual(sm.handlePointerExited(), .none)
+        XCTAssertFalse(sm.commitScheduledHide())
+        XCTAssertTrue(sm.isVisible)
+
+        // Unlock -> exiting now schedules 1600ms hide cleanly
+        XCTAssertEqual(sm.handleLockChanged(false), .none)
+        XCTAssertEqual(sm.handlePointerExited(), .scheduleHide(delayMs: 1600))
+        XCTAssertTrue(sm.commitScheduledHide())
+        XCTAssertFalse(sm.isVisible)
+    }
+
+    func testPhase2AndroidKeyCodeMapperNavigationLettersModifiersAndCommandExclusion() {
+        // Return / Backspace / Escape / Arrows
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 36, charactersIgnoringModifiers: "\r", modifierFlagsRaw: 0)?.keyCode, 66) // KEYCODE_ENTER
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 51, charactersIgnoringModifiers: nil, modifierFlagsRaw: 0)?.keyCode, 67) // KEYCODE_DEL
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 53, charactersIgnoringModifiers: nil, modifierFlagsRaw: 0)?.keyCode, 111) // KEYCODE_ESCAPE
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 123, charactersIgnoringModifiers: nil, modifierFlagsRaw: 0)?.keyCode, 21) // DPAD_LEFT
+        XCTAssertEqual(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 126, charactersIgnoringModifiers: nil, modifierFlagsRaw: 0)?.keyCode, 19) // DPAD_UP
+
+        // Shift + A -> KEYCODE_A (29) with META_SHIFT_ON
+        let shiftFlag = NSEvent.ModifierFlags.shift.rawValue
+        let mappedA = AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 0, charactersIgnoringModifiers: "a", modifierFlagsRaw: shiftFlag)
+        XCTAssertEqual(mappedA?.keyCode, 29)
+        XCTAssertNotEqual((mappedA?.metaState ?? 0) & 0x1, 0)
+
+        // Command chords must NOT be mapped as raw Android keystrokes (handled by NSResponder menu chain)
+        let cmdFlag = NSEvent.ModifierFlags.command.rawValue
+        XCTAssertNil(AndroidKeyCodeMapper.mapMacKeyEvent(keyCode: 8, charactersIgnoringModifiers: "c", modifierFlagsRaw: cmdFlag))
+    }
+
+    func testPhase2ServiceActiveMirroringSelfPIDInteropRoutingAndFlagSecureDetection() async throws {
+        // Mock ProcessRunner simulating 1 running managed AVD (`AVD_Mirror_Test` on `emulator-5564`)
+        // plus `dumpsys window windows` with FLAG_SECURE on background window vs focused window.
+        final class Phase2MockRunner: ProcessRunning, @unchecked Sendable {
+            let dumpsysMode = Mutex<String>("background_only")
+            func run(
+                executable: String,
+                arguments: [String],
+                environment: [String: String],
+                workingDirectory: URL?,
+                stdinData: Data?,
+                timeout: TimeInterval
+            ) async throws -> ProcessResult {
+                let joined = arguments.joined(separator: " ")
+                if arguments == ["devices"] {
+                    return ProcessResult(exitCode: 0, stdout: "List of devices attached\nemulator-5564\tdevice\n", stderr: "")
+                }
+                if joined.contains("emu avd name") {
+                    return ProcessResult(exitCode: 0, stdout: "AVD_Mirror_Test\nOK\n", stderr: "")
+                }
+                if joined.contains("dumpsys window windows") {
+                    let mode = dumpsysMode.withLock { $0 }
+                    if mode == "background_only" {
+                        let out = """
+                          Window #1 Window{aaaa111 u0 com.bank.hidden/SecureActivity}:
+                            mAttrs={(0,0)(fillxfill) fl=FLAG_SECURE}
+                          Window #2 Window{bbbb222 u0 com.android.launcher3/Launcher}:
+                            mAttrs={(0,0)(fillxfill) fl=FLAG_LAYOUT_IN_SCREEN}
+                          mCurrentFocus=Window{bbbb222 u0 com.android.launcher3/Launcher}
+                        """
+                        return ProcessResult(exitCode: 0, stdout: out, stderr: "")
+                    } else {
+                        let out = """
+                          Window #1 Window{cccc333 u0 com.bank.pay/PayActivity}:
+                            mAttrs={(0,0)(fillxfill) fl=FLAG_SECURE FLAG_DIM_BEHIND}
+                          mCurrentFocus=Window{cccc333 u0 com.bank.pay/PayActivity}
+                        """
+                        return ProcessResult(exitCode: 0, stdout: out, stderr: "")
+                    }
+                }
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+        }
+
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nexus-droid-p2-service-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let paths = SDKLocator.detect(environment: [
+            "HOME": sandbox.path,
+            "ANDROID_HOME": sandbox.appendingPathComponent("sdk").path,
+            "ANDROID_AVD_HOME": sandbox.appendingPathComponent("avd").path,
+            "NEXUS_DROID_APP_SUPPORT": sandbox.appendingPathComponent("app-support").path
+        ])
+        let runner = Phase2MockRunner()
+        let service = NexusDroidService(paths: paths, runner: runner)
+
+        // Register AVD_Mirror_Test as managed by Nexus Droid
+        var meta = InstanceMetadata(avdName: "AVD_Mirror_Test")
+        meta.managedByNexusDroid = true
+        try service.metadataStore.save(meta)
+
+        // 1. With no active mirroring window, targetPid == getpid() must return fallback (never hijack Control Center!)
+        XCTAssertNil(service.activeMirroringAVDName())
+        let reqNoActive = PasteInteropRequest(
+            requestId: "req-no-active",
+            targetPid: Int64(getpid()),
+            explicitUserTrigger: true,
+            kind: .text,
+            text: "Hello"
+        )
+        let respNoActive = await service.deliverPasteInterop(reqNoActive, allowAsyncQueue: false)
+        XCTAssertFalse(respNoActive.isDelivered)
+
+        // 2. With AVD_Mirror_Test active in a native mirroring window, targetPid == getpid() resolves AVD_Mirror_Test!
+        service.setActiveMirroringAVDName("AVD_Mirror_Test")
+        XCTAssertEqual(service.activeMirroringAVDName(), "AVD_Mirror_Test")
+        let resolved = await service.avdManager.resolveRunningTarget(forAVDName: "AVD_Mirror_Test")
+        XCTAssertEqual(resolved?.avdName, "AVD_Mirror_Test")
+        XCTAssertEqual(resolved?.serial, "emulator-5564")
+        XCTAssertEqual(resolved?.isProtected, false)
+
+        // 3. FLAG_SECURE detection must ignore background windows and trigger ONLY on mCurrentFocus
+        let bgFlagSecure = await service.detectFlagSecureOnScreen(avdName: "AVD_Mirror_Test")
+        XCTAssertFalse(bgFlagSecure, "Background hidden FLAG_SECURE window must NOT trigger false positive")
+
+        runner.dumpsysMode.withLock { $0 = "focused_secure" }
+        let focusedFlagSecure = await service.detectFlagSecureOnScreen(avdName: "AVD_Mirror_Test")
+        XCTAssertTrue(focusedFlagSecure, "Focused FLAG_SECURE window must be detected accurately")
+
+        service.setActiveMirroringAVDName(nil)
+        XCTAssertNil(service.activeMirroringAVDName())
+    }
+
+    @MainActor
+    func testPhase2WindowTilerNativeWindowsRequiresZeroAccessibilityPermission() {
+        let tiler = WindowTiler()
+        let empty = tiler.tileNativeWindows([])
+        XCTAssertEqual(empty.tiledCount, 0)
+        XCTAssertTrue(empty.accessibilityGranted)
+        XCTAssertNil(empty.warning)
+    }
+
+    // MARK: - 9. R21 Remediation Regression Suite (P1 + P2)
+
+    func testR21PasteInteropSelfPIDPositiveAndProtectedRejection() async throws {
+        final class R21InteropMockRunner: ProcessRunning, @unchecked Sendable {
+            let pushedArgs = Mutex<[[String]]>([])
+            func run(
+                executable: String,
+                arguments: [String],
+                environment: [String: String],
+                workingDirectory: URL?,
+                stdinData: Data?,
+                timeout: TimeInterval
+            ) async throws -> ProcessResult {
+                let joined = arguments.joined(separator: " ")
+                if arguments == ["devices"] {
+                    let out = """
+                    List of devices attached
+                    emulator-5614\tdevice
+                    emulator-5616\tdevice
+                    emulator-5618\tdevice
+                    """
+                    return ProcessResult(exitCode: 0, stdout: out, stderr: "")
+                }
+                if joined.contains("emulator-5614 emu avd name") {
+                    return ProcessResult(exitCode: 0, stdout: "AVD_R21_Managed\nOK\n", stderr: "")
+                }
+                if joined.contains("emulator-5616 emu avd name") {
+                    return ProcessResult(exitCode: 0, stdout: "AVD_R21_ExternalProtected\nOK\n", stderr: "")
+                }
+                if joined.contains("emulator-5618 emu avd name") {
+                    return ProcessResult(exitCode: 0, stdout: "Pixel_9_API_36_Daily\nOK\n", stderr: "")
+                }
+                if arguments.contains("push") {
+                    pushedArgs.withLock { $0.append(arguments) }
+                }
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+        }
+
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nexus-droid-r21-interop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let paths = SDKLocator.detect(environment: [
+            "HOME": sandbox.path,
+            "ANDROID_HOME": sandbox.appendingPathComponent("sdk").path,
+            "ANDROID_AVD_HOME": sandbox.appendingPathComponent("avd").path,
+            "NEXUS_DROID_APP_SUPPORT": sandbox.appendingPathComponent("app-support").path
+        ])
+        let runner = R21InteropMockRunner()
+        let service = NexusDroidService(paths: paths, runner: runner)
+
+        var managedMeta = InstanceMetadata(avdName: "AVD_R21_Managed")
+        managedMeta.managedByNexusDroid = true
+        try service.metadataStore.save(managedMeta)
+
+        let sampleFile = sandbox.appendingPathComponent("clip-photo.png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).write(to: sampleFile)
+
+        // 1. Positive self-PID delivery (text + file) to active managed mirroring AVD
+        service.setActiveMirroringAVDName("AVD_R21_Managed")
+        let textResp = await service.deliverPasteInterop(
+            PasteInteropRequest(
+                requestId: "r21-selfpid-text-ok",
+                targetPid: Int64(getpid()),
+                explicitUserTrigger: true,
+                kind: .text,
+                text: "Hello Native Mirroring"
+            ),
+            allowAsyncQueue: false
+        )
+        XCTAssertTrue(textResp.isDelivered)
+        XCTAssertEqual(textResp.avdName, "AVD_R21_Managed")
+
+        let fileResp = await service.deliverPasteInterop(
+            PasteInteropRequest(
+                requestId: "r21-selfpid-file-ok",
+                targetPid: Int64(getpid()),
+                explicitUserTrigger: true,
+                kind: .image,
+                filePaths: [sampleFile.path]
+            ),
+            allowAsyncQueue: false
+        )
+        XCTAssertTrue(fileResp.isDelivered)
+        XCTAssertEqual(fileResp.avdName, "AVD_R21_Managed")
+        XCTAssertEqual(fileResp.deliveredPaths?.count, 1)
+        XCTAssertEqual(runner.pushedArgs.withLock { $0.count }, 1)
+
+        // 2. Fail-closed rejection when active mirroring AVD is unmanaged/protected or Pixel_9_API_36_Daily
+        service.setActiveMirroringAVDName("AVD_R21_ExternalProtected")
+        let extProtectedResp = await service.deliverPasteInterop(
+            PasteInteropRequest(
+                requestId: "r21-selfpid-protected-ext",
+                targetPid: Int64(getpid()),
+                explicitUserTrigger: true,
+                kind: .files,
+                filePaths: [sampleFile.path]
+            ),
+            allowAsyncQueue: false
+        )
+        XCTAssertFalse(extProtectedResp.isDelivered)
+        XCTAssertEqual(extProtectedResp.status, "fallback")
+        XCTAssertTrue((extProtectedResp.reason ?? "").lowercased().contains("protected"))
+
+        service.setActiveMirroringAVDName("Pixel_9_API_36_Daily")
+        let dailyProtectedResp = await service.deliverPasteInterop(
+            PasteInteropRequest(
+                requestId: "r21-selfpid-protected-daily",
+                targetPid: Int64(getpid()),
+                explicitUserTrigger: true,
+                kind: .files,
+                filePaths: [sampleFile.path]
+            ),
+            allowAsyncQueue: false
+        )
+        XCTAssertFalse(dailyProtectedResp.isDelivered)
+        XCTAssertEqual(dailyProtectedResp.status, "fallback")
+        XCTAssertEqual(runner.pushedArgs.withLock { $0.count }, 1, "Protected AVDs must incur zero adb push calls")
+    }
+
+    func testR21FlagSecureParserAndroid13To16FormatsAndSpoofResistance() async throws {
+        // 1. Android 14–16 `fl=#<hex>` bitmask (`0x2000` set vs clear)
+        let hashHexSecure = """
+          Window #1 Window{a1b2c3d u0 com.bank.app/.VaultActivity}:
+            mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=#81812100 pfl=0x20000}
+          mCurrentFocus=Window{a1b2c3d u0 com.bank.app/.VaultActivity}
+        """
+        XCTAssertTrue(NexusDroidService.parseFlagSecureFromWindowDump(hashHexSecure))
+
+        let hashHexNonSecure = """
+          Window #1 Window{a1b2c3d u0 com.normal.app/.MainActivity}:
+            mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=#81810100 pfl=0x20000}
+          mCurrentFocus=Window{a1b2c3d u0 com.normal.app/.MainActivity}
+        """
+        XCTAssertFalse(NexusDroidService.parseFlagSecureFromWindowDump(hashHexNonSecure))
+
+        // 2. `fl=0x00002000` hex bitmask
+        let oxHexSecure = """
+          Window #1 Window{beef001 u0 com.otp.auth/.PinActivity}:
+            mAttrs={(0,0)(fillxfill) ty=1 fl=0x00002000}
+          mCurrentFocus=Window{beef001 u0 com.otp.auth/.PinActivity}
+        """
+        XCTAssertTrue(NexusDroidService.parseFlagSecureFromWindowDump(oxHexSecure))
+
+        // 3. Bracketed symbolic `fl=[SECURE]` (and word-boundary resistance against `INSECURE`)
+        let bracketSecure = """
+          Window #1 Window{cafe777 u0 com.wallet.pay/.CardActivity}:
+            mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION
+              fl=[LAYOUT_IN_SCREEN SECURE HARDWARE_ACCELERATED]}
+          mCurrentFocus=Window{cafe777 u0 com.wallet.pay/.CardActivity}
+        """
+        XCTAssertTrue(NexusDroidService.parseFlagSecureFromWindowDump(bracketSecure))
+
+        let bracketFalseWord = """
+          Window #1 Window{cafe778 u0 com.demo.app/.MainActivity}:
+            mAttrs={(0,0)(fillxfill) fl=[LAYOUT_IN_SCREEN INSECURE]}
+            mTitle=com.demo.app/FLAG_SECURE isSecure=true
+            title=FLAG_SECURE fl=#81812100
+          mCurrentFocus=Window{cafe778 u0 com.demo.app/.MainActivity}
+        """
+        XCTAssertFalse(NexusDroidService.parseFlagSecureFromWindowDump(bracketFalseWord))
+
+        // 4. WindowState `isSecure=true` + `mCurrentFocus=null` fallback to `mFocusedWindow=`
+        let nullFocusFallback = """
+          mCurrentFocus=null
+          mFocusedWindow=Window{dead999 u0 com.drm.player/.VideoActivity}
+          Window #1 Window{dead999 u0 com.drm.player/.VideoActivity}:
+            mHasSurface=true isSecure=true
+        """
+        XCTAssertTrue(NexusDroidService.parseFlagSecureFromWindowDump(nullFocusFallback))
+
+        // 5. Spoofed activity/window title containing `FLAG_SECURE` MUST return false
+        let spoofedTitleDump = """
+          Window #1 Window{1234 u0 com.evil/FLAG_SECURE_Activity}:
+            mActivityRecord=ActivityRecord{9999 u0 com.evil/.FLAG_SECURE_Activity t42}
+            mSurfaceController=WindowSurfaceController{surface=Surface(name=com.evil/FLAG_SECURE_Activity)}
+            mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=#81810100 packageName=com.evil}
+            isSecure=false
+          mCurrentFocus=Window{1234 u0 com.evil/FLAG_SECURE_Activity}
+        """
+        XCTAssertFalse(
+            NexusDroidService.parseFlagSecureFromWindowDump(spoofedTitleDump),
+            "Spoofed window title com.evil/FLAG_SECURE_Activity must never trigger FLAG_SECURE"
+        )
+
+        // 6. Verify `knownSerial` fast-path skips `adb devices` / `emu avd name`
+        final class KnownSerialRunner: ProcessRunning, @unchecked Sendable {
+            let dumpOutput: String
+            let calls = Mutex<[[String]]>([])
+            init(dumpOutput: String) {
+                self.dumpOutput = dumpOutput
+            }
+            func run(
+                executable: String,
+                arguments: [String],
+                environment: [String: String],
+                workingDirectory: URL?,
+                stdinData: Data?,
+                timeout: TimeInterval
+            ) async throws -> ProcessResult {
+                calls.withLock { $0.append(arguments) }
+                if arguments.joined(separator: " ").contains("dumpsys window") {
+                    return ProcessResult(exitCode: 0, stdout: dumpOutput, stderr: "")
+                }
+                return ProcessResult(exitCode: 1, stdout: "", stderr: "unexpected call")
+            }
+        }
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nexus-droid-r21-flagsecure-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let paths = SDKLocator.detect(environment: [
+            "HOME": sandbox.path,
+            "ANDROID_HOME": sandbox.appendingPathComponent("sdk").path,
+            "ANDROID_AVD_HOME": sandbox.appendingPathComponent("avd").path,
+            "NEXUS_DROID_APP_SUPPORT": sandbox.appendingPathComponent("app-support").path
+        ])
+        let serialRunner = KnownSerialRunner(dumpOutput: hashHexSecure)
+        let service = NexusDroidService(paths: paths, runner: serialRunner)
+        let detected = await service.detectFlagSecureOnScreen(avdName: "AVD_FastSerial", knownSerial: "emulator-5698")
+        XCTAssertTrue(detected)
+        let recorded = serialRunner.calls.withLock { $0 }
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertFalse(recorded.contains(where: { $0 == ["devices"] || $0.contains("emu") }))
+    }
+
+    func testR21PushFilesToInstanceSymlinkProtectedAndTempCleanup() async throws {
+        final class R21PushRunner: ProcessRunning, @unchecked Sendable {
+            let pushed = Mutex<[(local: String, remote: String)]>([])
+            func run(
+                executable: String,
+                arguments: [String],
+                environment: [String: String],
+                workingDirectory: URL?,
+                stdinData: Data?,
+                timeout: TimeInterval
+            ) async throws -> ProcessResult {
+                let joined = arguments.joined(separator: " ")
+                if arguments == ["devices"] {
+                    return ProcessResult(exitCode: 0, stdout: "List of devices attached\nemulator-5620\tdevice\n", stderr: "")
+                }
+                if joined.contains("emulator-5620 emu avd name") {
+                    return ProcessResult(exitCode: 0, stdout: "AVD_Push_Managed\nOK\n", stderr: "")
+                }
+                if let pushIdx = arguments.firstIndex(of: "push"), pushIdx + 2 < arguments.count {
+                    pushed.withLock { $0.append((arguments[pushIdx + 1], arguments[pushIdx + 2])) }
+                }
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+        }
+
+        let sandbox = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nexus-droid-r21-push-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        let paths = SDKLocator.detect(environment: [
+            "HOME": sandbox.path,
+            "ANDROID_HOME": sandbox.appendingPathComponent("sdk").path,
+            "ANDROID_AVD_HOME": sandbox.appendingPathComponent("avd").path,
+            "NEXUS_DROID_APP_SUPPORT": sandbox.appendingPathComponent("app-support").path
+        ])
+        let runner = R21PushRunner()
+        let service = NexusDroidService(paths: paths, runner: runner)
+
+        var managedMeta = InstanceMetadata(avdName: "AVD_Push_Managed")
+        managedMeta.managedByNexusDroid = true
+        try service.metadataStore.save(managedMeta)
+
+        // 1. Protected AVD is rejected AND deleteSourceTempFiles cleans up controlled `nexus-droid-paste-*` temp file inside temporaryDirectory
+        let tempForProtected = sandbox.appendingPathComponent("nexus-droid-paste-protected.png")
+        try Data("temp-protected".utf8).write(to: tempForProtected)
+        do {
+            _ = try await service.pushFilesToInstance(
+                avdName: "Pixel_9_API_36_Daily",
+                urls: [tempForProtected],
+                deleteSourceTempFiles: true
+            )
+            XCTFail("Expected protectedAVD rejection for Pixel_9_API_36_Daily")
+        } catch let error as NexusDroidError {
+            guard case .protectedAVD = error else {
+                return XCTFail("Expected .protectedAVD, got \(error)")
+            }
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: tempForProtected.path),
+            "deleteSourceTempFiles must delete controlled nexus-droid-paste-* temp file inside temporaryDirectory even when push fails"
+        )
+
+        // 1b. R22-P1-01 negative guard: files/directories OUTSIDE temporaryDirectory (or lacking controlled prefix) must NEVER be deleted!
+        let outsideDir = URL(fileURLWithPath: "/tmp/nexus-r22-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outsideDir) }
+        let outsideFile = outsideDir.appendingPathComponent("nexus-droid-paste-must-survive.png")
+        try Data("precious-user-file".utf8).write(to: outsideFile)
+        let unprefixedTempFile = sandbox.appendingPathComponent("user-photo-no-prefix.png")
+        try Data("keep-me".utf8).write(to: unprefixedTempFile)
+
+        do {
+            _ = try await service.pushFilesToInstance(
+                avdName: "Pixel_9_API_36_Daily",
+                urls: [outsideFile, outsideDir, unprefixedTempFile],
+                deleteSourceTempFiles: true
+            )
+            XCTFail("Expected protectedAVD rejection")
+        } catch {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideFile.path), "File outside temporaryDirectory must NEVER be deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideDir.path), "Directory outside temporaryDirectory must NEVER be deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unprefixedTempFile.path), "Unprefixed file inside temporaryDirectory must NEVER be deleted")
+
+        // 1c. Non-file URLs rejected explicitly (`R22-P1-01`)
+        do {
+            _ = try await service.pushFilesToInstance(
+                avdName: "AVD_Push_Managed",
+                urls: [URL(string: "https://example.com/file.png")!],
+                deleteSourceTempFiles: false
+            )
+            XCTFail("Expected invalidConfig rejection for non-file URL")
+        } catch let error as NexusDroidError {
+            guard case .invalidConfig = error else {
+                return XCTFail("Expected .invalidConfig, got \(error)")
+            }
+        }
+
+        // 2. Symlink source is rejected AND deleteSourceTempFiles cleans up controlled temp file while leaving symlink & target intact
+        let secretTarget = sandbox.appendingPathComponent("secret-target.txt")
+        try Data("sensitive".utf8).write(to: secretTarget)
+        let symlinkURL = sandbox.appendingPathComponent("nexus-droid-paste-evil-symlink.txt")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: secretTarget)
+        let tempAlongsideSymlink = sandbox.appendingPathComponent("nexus-droid-paste-fail.png")
+        try Data("temp-fail".utf8).write(to: tempAlongsideSymlink)
+
+        do {
+            _ = try await service.pushFilesToInstance(
+                avdName: "AVD_Push_Managed",
+                urls: [tempAlongsideSymlink, symlinkURL],
+                deleteSourceTempFiles: true
+            )
+            XCTFail("Expected symlink rejection in pushFilesToInstance")
+        } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempAlongsideSymlink.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: secretTarget.path), "Symlink target must remain untouched")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: symlinkURL.path), "Symlink itself must not be unlinked by safeUnlinkTemporaryPasteFile (S_IFREG only)")
+        XCTAssertEqual(runner.pushed.withLock { $0.count }, 0)
+
+        // 3. Valid managed push succeeds, deletes controlled temp file when requested, and cleans staged copy
+        let validTempImage = sandbox.appendingPathComponent("nexus-droid-paste-shot.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: validTempImage)
+        let delivered = try await service.pushFilesToInstance(
+            avdName: "AVD_Push_Managed",
+            urls: [validTempImage],
+            deleteSourceTempFiles: true
+        )
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertTrue(delivered[0].hasPrefix("/sdcard/Pictures/NexusPaste/"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: validTempImage.path))
+
+        // 4. ADBController.installAPK lstat guard rejects symlinks and directories (`R21-P2-02`)
+        let symlinkAPK = sandbox.appendingPathComponent("link.apk")
+        try FileManager.default.createSymbolicLink(at: symlinkAPK, withDestinationURL: secretTarget)
+        do {
+            try await service.adb.installAPK(serial: "emulator-5620", paths: [symlinkAPK])
+            XCTFail("Expected installAPK to reject symlink APK")
+        } catch let error as NexusDroidError {
+            guard case .invalidConfig = error else {
+                return XCTFail("Expected .invalidConfig for symlink APK, got \(error)")
+            }
+        }
+
+        let dirAPK = sandbox.appendingPathComponent("dir.apk", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirAPK, withIntermediateDirectories: true)
+        do {
+            try await service.adb.installAPK(serial: "emulator-5620", paths: [dirAPK])
+            XCTFail("Expected installAPK to reject directory APK")
+        } catch let error as NexusDroidError {
+            guard case .invalidConfig = error else {
+                return XCTFail("Expected .invalidConfig for directory APK, got \(error)")
+            }
+        }
+    }
+
+    @MainActor
+    func testR21TileNativeWindowsMultiWindowAspectFit() {
+        let w1 = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 800),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let w2 = NSWindow(
+            contentRect: NSRect(x: 40, y: 40, width: 360, height: 800),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        w1.isReleasedWhenClosed = false
+        w2.isReleasedWhenClosed = false
+        w1.alphaValue = 0.0
+        w2.alphaValue = 0.0
+        w1.contentAspectRatio = NSSize(width: 9, height: 20)
+        w2.contentAspectRatio = NSSize(width: 9, height: 20)
+        w1.orderFront(nil)
+        w2.orderFront(nil)
+        defer {
+            w1.orderOut(nil)
+            w2.orderOut(nil)
+            w1.close()
+            w2.close()
+        }
+
+        let targetDisplay = CGRect(x: 0, y: 0, width: 1200, height: 900)
+        let tiler = WindowTiler()
+        let result = tiler.tileNativeWindows(
+            [w1, w2],
+            options: WindowTilingOptions(columns: 2, padding: 16, displayFrame: targetDisplay)
+        )
+
+        XCTAssertEqual(result.tiledCount, 2)
+        XCTAssertTrue(result.accessibilityGranted)
+        XCTAssertNil(result.warning)
+        XCTAssertFalse(w1.frame.intersects(w2.frame), "Tiled native windows must not overlap: \(w1.frame) vs \(w2.frame)")
+        XCTAssertTrue(targetDisplay.contains(w1.frame))
+        XCTAssertTrue(targetDisplay.contains(w2.frame))
+        XCTAssertEqual(w1.frame.width / w1.frame.height, 9.0 / 20.0, accuracy: 0.02)
+        XCTAssertEqual(w2.frame.width / w2.frame.height, 9.0 / 20.0, accuracy: 0.02)
+
+        // R22-P2-01 regression: window with contentAspectRatio == .zero + windowWillResize delegate
+        // (matching MirroringNSWindow chrome + phone geometry) must stay portrait and centered inside cellRect!
+        final class PortraitMirrorDelegate: NSObject, NSWindowDelegate {
+            func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+                let hInset: CGFloat = 12
+                let vInset: CGFloat = 44
+                let ratio: CGFloat = 720.0 / 1600.0
+                let phoneH = max(100, frameSize.height - vInset)
+                let phoneW = phoneH * ratio
+                return NSSize(width: round(phoneW + hInset), height: round(phoneH + vInset))
+            }
+        }
+        let mirrorDelegate = PortraitMirrorDelegate()
+        let wZeroRatio = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 372, height: 844),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        wZeroRatio.isReleasedWhenClosed = false
+        wZeroRatio.alphaValue = 0.0
+        wZeroRatio.contentAspectRatio = .zero
+        wZeroRatio.delegate = mirrorDelegate
+        wZeroRatio.orderFront(nil)
+        defer {
+            wZeroRatio.delegate = nil
+            wZeroRatio.orderOut(nil)
+            wZeroRatio.close()
+        }
+
+        let r22Result = tiler.tileNativeWindows(
+            [wZeroRatio],
+            options: WindowTilingOptions(columns: 1, padding: 16, displayFrame: targetDisplay)
+        )
+        XCTAssertEqual(r22Result.tiledCount, 1)
+        XCTAssertTrue(targetDisplay.contains(wZeroRatio.frame))
+        // Must remain portrait (~390x868, NOT stretched to wide 1168x868!)
+        XCTAssertLessThan(wZeroRatio.frame.width, 500, "Portrait mirror window must not stretch across wide cell: \(wZeroRatio.frame)")
+        XCTAssertEqual((wZeroRatio.frame.width - 12) / (wZeroRatio.frame.height - 44), 720.0 / 1600.0, accuracy: 0.03)
+    }
+
+    func testR21MirroringPreferencesEmptyJSONDecodesDefaults() throws {
+        let decoded = try JSONDecoder().decode(MirroringPreferences.self, from: Data("{}".utf8))
+        XCTAssertEqual(decoded.displayBackend, .nativeMirroring)
+        XCTAssertEqual(decoded.closeBehavior, .hideKeepRunning)
+        XCTAssertEqual(decoded.flagSecurePolicy, .bannerPrompt)
+        XCTAssertEqual(decoded.maxFPS, 60)
+        XCTAssertTrue(decoded.enableAudio)
+        XCTAssertTrue(decoded.throttleWhenOccluded)
+        XCTAssertFalse(decoded.showRightQuickRail)
+
+        var customized = decoded
+        customized.showRightQuickRail = true
+        let encoded = try JSONEncoder().encode(customized)
+        let roundTrip = try JSONDecoder().decode(MirroringPreferences.self, from: encoded)
+        XCTAssertTrue(roundTrip.showRightQuickRail)
+    }
+
+    func testR21DualFingerPinchMoveCoalescingPreservesBothPointers() async throws {
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        var reuse: Int32 = 1
+        setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        _ = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(Darwin.listen(listenFD, 4), 0)
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(listenFD, $0, &boundLen)
+            }
+        }
+        let port = Int(UInt16(bigEndian: boundAddr.sin_port))
+
+        let receivedTouchPackets = Mutex<[Data]>([])
+        let doneSem = DispatchSemaphore(value: 0)
+        let serverFDs = Mutex<[Int32]>([])
+        defer {
+            Darwin.close(listenFD)
+            for fd in serverFDs.withLock({ $0 }) { Darwin.close(fd) }
+        }
+
+        DispatchQueue(label: "test.r21.pinch.server").async {
+            let vfd = Darwin.accept(listenFD, nil, nil)
+            guard vfd >= 0 else { return }
+            serverFDs.withLock { $0.append(vfd) }
+            _ = Data([0x00]).withUnsafeBytes { Darwin.write(vfd, $0.baseAddress!, 1) }
+
+            let cfd = Darwin.accept(listenFD, nil, nil)
+            guard cfd >= 0 else { return }
+            serverFDs.withLock { $0.append(cfd) }
+
+            var hdr = Data("Pixel_Pinch".utf8)
+            hdr.append(Data(repeating: 0, count: 64 - hdr.count))
+            appendBigEndian(ScrcpyProtocol.videoCodecH264, to: &hdr)
+            _ = hdr.withUnsafeBytes { Darwin.write(vfd, $0.baseAddress!, hdr.count) }
+
+            var stream = Data()
+            var buf = [UInt8](repeating: 0, count: 512)
+            var packets: [Data] = []
+            outer: while true {
+                let n = Darwin.read(cfd, &buf, buf.count)
+                if n <= 0 { break }
+                stream.append(contentsOf: buf[0..<n])
+                while !stream.isEmpty {
+                    let msgType = stream[stream.startIndex]
+                    if msgType == 2 { // TYPE_INJECT_TOUCH_EVENT (32 bytes)
+                        guard stream.count >= 32 else { break }
+                        let pkt = Data(stream.prefix(32))
+                        packets.append(pkt)
+                        stream.removeFirst(32)
+                    } else if msgType == 11 { // TYPE_ROTATE_DEVICE (1-byte end sentinel)
+                        stream.removeFirst(1)
+                        break outer
+                    } else {
+                        break outer
+                    }
+                }
+            }
+            receivedTouchPackets.withLock { $0 = packets }
+            doneSem.signal()
+        }
+
+        let session = ScrcpySession(avdName: "AVD_Pinch", serial: "emulator-5630")
+        try session.connectToLoopbackServer(port: port, enableAudio: false)
+
+        let p1Down = AndroidDevicePoint(x: 100, y: 300, screenWidth: 720, screenHeight: 1600)
+        let p2Down = AndroidDevicePoint(x: 600, y: 1300, screenWidth: 720, screenHeight: 1600)
+
+        // Enqueue an active pinch gesture burst where pointerId 1 `.move` is immediately followed by pointerId 2 `.move`
+        XCTAssertTrue(session.sendControl(.injectTouch(action: .down, pointerId: 1, position: p1Down, pressure: 1, actionButton: 1, buttons: 1)))
+        XCTAssertTrue(session.sendControl(.injectTouch(action: .down, pointerId: 2, position: p2Down, pressure: 1, actionButton: 0, buttons: 1)))
+        for step in 1...8 {
+            let p1Move = AndroidDevicePoint(x: Int32(100 + step * 10), y: Int32(300 + step * 10), screenWidth: 720, screenHeight: 1600)
+            let p2Move = AndroidDevicePoint(x: Int32(600 - step * 10), y: Int32(1300 - step * 10), screenWidth: 720, screenHeight: 1600)
+            XCTAssertTrue(session.sendControl(.injectTouch(action: .move, pointerId: 1, position: p1Move, pressure: 1, actionButton: 0, buttons: 1)))
+            XCTAssertTrue(session.sendControl(.injectTouch(action: .move, pointerId: 2, position: p2Move, pressure: 1, actionButton: 0, buttons: 1)))
+        }
+        XCTAssertTrue(session.sendControl(.rotateDevice))
+
+        let finished = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global().async {
+                cont.resume(returning: doneSem.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        XCTAssertTrue(finished)
+
+        let packets = receivedTouchPackets.withLock { $0 }
+        let movePointerIDs: [Int64] = packets.compactMap { pkt in
+            guard pkt.count == 32, pkt[1] == ScrcpyTouchAction.move.rawValue else { return nil }
+            return Int64(bitPattern: readBigEndianUInt64(pkt, offset: 2))
+        }
+        XCTAssertTrue(movePointerIDs.contains(1), "Pointer 1 .move must NOT be overwritten by Pointer 2 .move")
+        XCTAssertTrue(movePointerIDs.contains(2), "Pointer 2 .move must arrive cleanly alongside Pointer 1 .move")
+
+        session.stopSynchronouslyForTermination()
+        XCTAssertEqual(session.currentState, .stopped)
     }
 }

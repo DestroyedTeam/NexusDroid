@@ -89,7 +89,8 @@ struct MainWindowView: View {
                         errorBannerView(errorText)
                     }
 
-                    if let axNotice = viewModel.accessibilityNotice, !viewModel.macShortcutBridgeEnabled {
+                    if viewModel.mirroringPreferences.displayBackend == .classicQtWindow,
+                       let axNotice = viewModel.accessibilityNotice, !viewModel.macShortcutBridgeEnabled {
                         accessibilityNoticeStrip(axNotice)
                     }
 
@@ -305,16 +306,18 @@ struct MainWindowView: View {
             }
             .help("\(s.doctorTitle) & \(s.settingsTitle)")
 
-            // Floating Companion Dock (Right Edge of Android Emulator Windows) Toggle
-            NexusIconButton(
-                systemImage: "macwindow.on.rectangle",
-                dimension: 26,
-                iconSize: 12,
-                isActive: viewModel.emulatorCompanionDockEnabled
-            ) {
-                viewModel.setEmulatorCompanionDock(enabled: !viewModel.emulatorCompanionDockEnabled)
+            // Floating Companion Dock (Classic Qt Fallback Mode only — hidden in Native Mirroring mode, R21-P2-06)
+            if viewModel.mirroringPreferences.displayBackend == .classicQtWindow {
+                NexusIconButton(
+                    systemImage: "macwindow.on.rectangle",
+                    dimension: 26,
+                    iconSize: 12,
+                    isActive: viewModel.emulatorCompanionDockEnabled
+                ) {
+                    viewModel.setEmulatorCompanionDock(enabled: !viewModel.emulatorCompanionDockEnabled)
+                }
+                .help(localization.tr("切换模拟器右侧贴边控制条（自动贴合每个运行中的模拟器窗口）", "Toggle Floating Companion Dock on each Android Emulator window"))
             }
-            .help(localization.tr("切换模拟器右侧贴边控制条（自动贴合每个运行中的模拟器窗口）", "Toggle Floating Companion Dock on each Android Emulator window"))
 
             // Right-Side Device Control Rail Toggle (ON by default)
             NexusIconButton(

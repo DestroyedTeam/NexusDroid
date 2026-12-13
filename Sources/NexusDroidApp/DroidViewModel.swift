@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import NexusDroidCore
 import Observation
@@ -81,6 +82,12 @@ struct MuMuImportProfile: Identifiable, Equatable, Sendable {
 final class DroidViewModel {
     let service: NexusDroidService
 
+    private static let mirroringKey = "nexus.droid.mirroring.preferences.v1"
+    private(set) var mirroringPreferences: MirroringPreferences
+    @ObservationIgnored private(set) var mirroringWindowManager: MirroringWindowManager!
+    @ObservationIgnored private var attachments: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var serverFetch: Task<Void, Error>?
+
     // Core Data
     var instances: [AVDInstance] = []
     var selectedInstanceName: String? = nil
@@ -146,6 +153,7 @@ final class DroidViewModel {
     var provisioningStageText: String? = nil
     var errorBanner: String? = nil
     var toast: DroidToast? = nil
+    var isMirroringWindowFocused: Bool = false
 
     @ObservationIgnored
     private static let rightRailStorageKey = "nexusDroid.showRightControlRail"
@@ -210,6 +218,8 @@ final class DroidViewModel {
 
     init(service: NexusDroidService = NexusDroidService()) {
         self.service = service
+        mirroringPreferences = UserDefaults.standard.data(forKey: Self.mirroringKey)
+            .flatMap { try? JSONDecoder().decode(MirroringPreferences.self, from: $0) } ?? MirroringPreferences()
         let storedAppearance = UserDefaults.standard.string(forKey: AppAppearance.storageKey)
         self.appearance = storedAppearance.flatMap(AppAppearance.init(rawValue:)) ?? .system
         if UserDefaults.standard.object(forKey: Self.rightRailStorageKey) != nil {
@@ -226,6 +236,44 @@ final class DroidViewModel {
             self.emulatorCompanionDockEnabled = UserDefaults.standard.bool(forKey: Self.companionDockStorageKey)
         } else {
             self.emulatorCompanionDockEnabled = true
+        }
+        mirroringWindowManager = MirroringWindowManager(
+            service: service,
+            preferencesProvider: { [weak self] in self?.mirroringPreferences ?? MirroringPreferences() },
+            actions: .init(
+                onStopInstance: { [weak self] name in
+                    guard let self, let instance = self.managedInstance(name) else { return }
+                    Task { await self.stopInstance(instance) }
+                },
+                onInstallAPK: { [weak self] name, urls in
+                    self?.confirmInstallation(name, urls: urls)
+                },
+                onPushFiles: { [weak self] name, urls, deleteTemps in
+                    Task { await self?.pushFilesToInstance(avdName: name, urls: urls, deleteSourceTempFiles: deleteTemps) }
+                },
+                onTakeScreenshot: { [weak self] name, copy in
+                    guard let self, let instance = self.managedInstance(name) else { return }
+                    Task { await self.captureScreenshot(for: instance, copyToClipboard: copy) }
+                },
+                onToggleRecording: { [weak self] name in
+                    guard let self, let instance = self.managedInstance(name) else { return }
+                    Task { await self.toggleScreenRecording(for: instance) }
+                },
+                isRecordingProvider: { [weak self] name in self?.recordingAVDs.contains(name) ?? false },
+                onQuickSnapshot: { [weak self] name in
+                    guard let self, let instance = self.managedInstance(name) else { return }
+                    Task { await self.quickSnapshot(for: instance) }
+                },
+                onSwitchToClassicQt: { [weak self] name in self?.switchInstanceToClassicQt(avdName: name) },
+                onToggleRightQuickRail: { [weak self] enabled in
+                    self?.updateMirroringPreferences { $0.showRightQuickRail = enabled }
+                },
+                onWindowHidden: { [weak self] name in self?.attachments.removeValue(forKey: name)?.cancel() },
+                onToast: { [weak self] message, warning in self?.showToast(message, kind: warning ? .warning : .info) }
+            )
+        )
+        mirroringWindowManager.onFocusStateChanged = { [weak self] focused in
+            self?.isMirroringWindowFocused = focused
         }
         self.shortcutBridge.onShortcut = { [weak self] avdName, shortcut in
             guard let self else { return }
@@ -327,18 +375,43 @@ final class DroidViewModel {
 
     // MARK: - Polling & Initial Bootstrap
 
-    func startPolling() {
+    func updateMirroringPreferences(_ update: (inout MirroringPreferences) -> Void) {
+        update(&mirroringPreferences)
+        if let data = try? JSONEncoder().encode(mirroringPreferences) {
+            UserDefaults.standard.set(data, forKey: Self.mirroringKey)
+        }
+        mirroringWindowManager.updatePreferences(mirroringPreferences)
+        configureClassicIntegration()
+    }
+
+    private func stopClassicIntegration() {
+        companionDockManager?.stopTracking()
+        companionDockManager = nil
+        if shortcutBridge.isEnabled { shortcutBridge.stop() }
+        macShortcutBridgeEnabled = false
+        accessibilityNotice = nil
+    }
+
+    private func configureClassicIntegration() {
+        guard mirroringPreferences.displayBackend == .classicQtWindow else {
+            stopClassicIntegration()
+            return
+        }
         if companionDockManager == nil {
             let manager = EmulatorCompanionDockManager(viewModel: self, localization: LocalizationStore.shared)
             manager.isEnabled = emulatorCompanionDockEnabled
             manager.startTracking()
             companionDockManager = manager
         }
-        if macShortcutBridgePreferred {
+        if macShortcutBridgePreferred && !shortcutBridge.isEnabled {
             let started = shortcutBridge.start(promptForAccessibility: false)
             macShortcutBridgeEnabled = started
             accessibilityNotice = started ? nil : shortcutBridge.accessibilityWarning
         }
+    }
+
+    func startPolling() {
+        configureClassicIntegration()
         if willTerminateObserver == nil {
             willTerminateObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification,
@@ -385,8 +458,11 @@ final class DroidViewModel {
     func stopPolling() {
         pollingTask?.cancel()
         pollingTask = nil
-        companionDockManager?.stopTracking()
-        companionDockManager = nil
+        stopClassicIntegration()
+        for task in attachments.values { task.cancel() }
+        attachments.removeAll()
+        serverFetch?.cancel()
+        mirroringWindowManager.closeAllWindows(forTermination: true)
         service.stopInteropBridge()
         if let obs = willTerminateObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -441,6 +517,10 @@ final class DroidViewModel {
                     }
                 }
 
+                if item.isProtected || (!bootingAVDs.contains(item.name) && (copy.state == .stopped || copy.state == .error)) {
+                    closeMirroring(item.name)
+                }
+                mirroringWindowManager.updateProtection(for: item.name, isProtected: item.isProtected)
                 if copy.state == .running, let cachedEgress = egressByAVD[item.name] {
                     copy.egress = cachedEgress
                 }
@@ -452,27 +532,32 @@ final class DroidViewModel {
             if self.instances != merged {
                 self.instances = merged
             }
-
-            // Synchronize running emulator PIDs with MacShortcutBridge
-            var pidMap: [pid_t: String] = [:]
-            var runningManaged: [String] = []
-            for inst in merged where inst.state == .running && !inst.isProtected {
-                runningManaged.append(inst.name)
-                if let pid = inst.telemetry?.pid {
-                    pidMap[pid] = inst.name
-                }
+            for orphanName in mirroringWindowManager.openAVDNames.subtracting(merged.map(\.name)) {
+                closeMirroring(orphanName)
             }
-            shortcutBridge.updateRunningEmulators(pidToAVD: pidMap, runningManagedAVDs: runningManaged)
 
-            // Auto-activate MacShortcutBridge the instant Accessibility permission is granted
-            if macShortcutBridgePreferred && !shortcutBridge.isEnabled && MacShortcutBridge.isAccessibilityTrusted(prompt: false) {
-                let started = shortcutBridge.start(promptForAccessibility: false)
-                macShortcutBridgeEnabled = started
-                if started {
-                    accessibilityNotice = nil
+            if mirroringPreferences.displayBackend == .classicQtWindow {
+                // Synchronize running emulator PIDs with MacShortcutBridge
+                var pidMap: [pid_t: String] = [:]
+                var runningManaged: [String] = []
+                for inst in merged where inst.state == .running && !inst.isProtected {
+                    runningManaged.append(inst.name)
+                    if let pid = inst.telemetry?.pid {
+                        pidMap[pid] = inst.name
+                    }
                 }
+                shortcutBridge.updateRunningEmulators(pidToAVD: pidMap, runningManagedAVDs: runningManaged)
+
+                // Auto-activate MacShortcutBridge the instant Accessibility permission is granted
+                if macShortcutBridgePreferred && !shortcutBridge.isEnabled && MacShortcutBridge.isAccessibilityTrusted(prompt: false) {
+                    let started = shortcutBridge.start(promptForAccessibility: false)
+                    macShortcutBridgeEnabled = started
+                    if started {
+                        accessibilityNotice = nil
+                    }
+                }
+                companionDockManager?.syncNow()
             }
-            companionDockManager?.syncNow()
 
             if let selected = selectedInstanceName, !merged.contains(where: { $0.name == selected }) {
                 self.selectedInstanceName = merged.first?.name
@@ -832,9 +917,127 @@ final class DroidViewModel {
         }
     }
 
+    private func managedInstance(_ name: String) -> AVDInstance? {
+        instances.first { $0.name == name && !$0.isProtected && !isProtectedAVD(name) }
+    }
+
+    private func confirmInstallation(_ name: String, urls: [URL]) {
+        guard let instance = managedInstance(name), !urls.isEmpty else { return }
+        for url in urls {
+            var info = stat()
+            guard url.isFileURL, url.pathExtension.lowercased() == "apk",
+                  Darwin.lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                showToast(L10n.tr("请选择普通 APK 文件，不支持符号链接或目录。",
+                                  "Select regular APK files, not symlinks or directories."), kind: .warning)
+                return
+            }
+        }
+        let alert = NSAlert()
+        alert.messageText = L10n.tr("安装到 \(instance.effectiveDisplayName)？", "Install on \(instance.effectiveDisplayName)?")
+        alert.informativeText = urls.map(\.lastPathComponent).joined(separator: "\n")
+        alert.addButton(withTitle: L10n.tr("安装", "Install"))
+        alert.addButton(withTitle: L10n.tr("取消", "Cancel"))
+        let confirm: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self, let current = self.managedInstance(name) else { return }
+            Task { await self.installAPKs(for: current, urls: urls) }
+        }
+        if let targetWindow = mirroringWindowManager.window(for: name) ?? NSApp.keyWindow ?? NSApp.mainWindow {
+            alert.beginSheetModal(for: targetWindow, completionHandler: confirm)
+        } else {
+            Task { @MainActor in confirm(alert.runModal()) }
+        }
+    }
+
+    func pushFilesToInstance(avdName: String, urls: [URL], deleteSourceTempFiles: Bool = false) async {
+        do {
+            let paths = try await service.pushFilesToInstance(
+                avdName: avdName, urls: urls, deleteSourceTempFiles: deleteSourceTempFiles
+            )
+            showToast(L10n.tr("已发送 \(paths.count) 个文件", "Sent \(paths.count) files"), kind: .success)
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func canOpenScreen(_ instance: AVDInstance) -> Bool {
+        instance.state == .running && !instance.isProtected && (mirroringPreferences.displayBackend != .classicQtWindow ||
+            instance.hardware.headless || mirroringWindowManager.hasWindow(for: instance.name))
+    }
+
+    func openMirroringWindow(for instance: AVDInstance) {
+        guard instance.state == .running, !instance.isProtected, !stoppingAVDs.contains(instance.name) else { return }
+        mirroringWindowManager.openWindow(for: instance.name, displayName: instance.effectiveDisplayName,
+                                          isProtected: instance.isProtected, startInBootingMode: false)
+        attachMirroring(instance)
+    }
+
+    private func ensureServer() async throws {
+        if let serverFetch { return try await serverFetch.value }
+        let fetch = Task { [service] in
+            let statuses = await service.listManagedAssets()
+            if !statuses.contains(where: { $0.id == .scrcpyServer && $0.installed && $0.checksumValid }) {
+                _ = try await service.assetBootstrap.fetchAsset(.scrcpyServer)
+            }
+        }
+        serverFetch = fetch
+        defer { serverFetch = nil }
+        try await fetch.value
+    }
+
+    private func attachMirroring(_ instance: AVDInstance) {
+        let name = instance.name
+        // Cancel any stale in-flight attachment (e.g. from a previous hide/reopen cycle) before starting fresh.
+        attachments.removeValue(forKey: name)?.cancel()
+        var taskRef: Task<Void, Never>?
+        let task = Task {
+            defer {
+                if let current = attachments[name], let selfTask = taskRef, current == selfTask {
+                    attachments.removeValue(forKey: name)
+                }
+            }
+            do {
+                try await ensureServer()
+                guard !Task.isCancelled, mirroringWindowManager.hasWindow(for: name) else { return }
+                let current = instances.first { $0.name == name } ?? instance
+                await mirroringWindowManager.attachAndStartStreaming(
+                    for: name, displayName: current.effectiveDisplayName, isProtected: current.isProtected
+                )
+            } catch {
+                if !Task.isCancelled {
+                    mirroringWindowManager.closeWindow(for: name)
+                    reportError(error)
+                }
+            }
+        }
+        taskRef = task
+        attachments[name] = task
+    }
+
+    private func closeMirroring(_ name: String) {
+        attachments.removeValue(forKey: name)?.cancel()
+        mirroringWindowManager.closeWindow(for: name)
+    }
+
+    func switchInstanceToClassicQt(avdName: String) {
+        guard var instance = managedInstance(avdName), !stoppingAVDs.contains(avdName) else { return }
+        updateMirroringPreferences { $0.displayBackend = .classicQtWindow }
+        // Override the headless preset for this explicit fallback only.
+        instance.hardware.headless = false
+        Task {
+            guard await stopAndConfirm(instance), !Task.isCancelled,
+                  mirroringPreferences.displayBackend == .classicQtWindow else { return }
+            await startInstance(instance)
+        }
+    }
+
     func startInstance(_ instance: AVDInstance, coldBoot: Bool = false, headless: Bool? = nil) async {
         let avdName = instance.name
-        let useHeadless = headless ?? instance.hardware.headless
+        guard !instance.isProtected, !isProtectedAVD(avdName) else {
+            reportError(NexusDroidError.protectedAVD(avdName))
+            return
+        }
+        let displayMode: DisplayBackendMode = headless == true || instance.hardware.headless
+            ? .nativeMirroring : mirroringPreferences.displayBackend
         let label = L10n.tr("正在启动 \(avdName)…", "Starting \(avdName)…")
 
         // Cancel any previous in-flight start wait for the same AVD
@@ -845,13 +1048,21 @@ final class DroidViewModel {
         busyMessage = label
         setOptimisticState(.booting, for: avdName)
 
+        if displayMode != .classicQtWindow {
+            mirroringWindowManager.openWindow(for: avdName, displayName: instance.effectiveDisplayName,
+                                              isProtected: instance.isProtected, startInBootingMode: true)
+        } else {
+            configureClassicIntegration()
+        }
         let task = Task<AVDInstance?, Error> { [service] in
             try await service.startInstance(
                 avdName: avdName,
                 coldBoot: coldBoot,
-                headless: useHeadless,
+                headless: displayMode == .nativeMirroring,
+                httpProxy: nil,
                 waitForBoot: true,
-                useIsolatedRamdisk: true
+                useIsolatedRamdisk: true,
+                displayMode: displayMode
             )
         }
         startTasksByAVD[avdName] = task
@@ -859,7 +1070,12 @@ final class DroidViewModel {
         var started: AVDInstance?
         var wasCancelled = false
         do {
-            started = try await task.value
+            started = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            wasCancelled = task.isCancelled || Task.isCancelled
         } catch is CancellationError {
             wasCancelled = true
         } catch {
@@ -884,14 +1100,25 @@ final class DroidViewModel {
         busyAVDs.remove(avdName)
         if busyMessage == label { busyMessage = nil }
 
+        if displayMode != .classicQtWindow {
+            if let started, !wasCancelled {
+                attachMirroring(started)
+            } else {
+                closeMirroring(avdName)
+            }
+        }
         await refreshInstances(silent: true)
-        if !wasCancelled, started != nil {
+        if !wasCancelled, started != nil, !stoppingAVDs.contains(avdName) {
             showToast(L10n.tr("\(avdName) 已启动", "\(avdName) is running"), kind: .success)
             await inspectRootStatus(for: avdName, hardware: instance.hardware, silent: true)
         }
     }
 
     func stopInstance(_ instance: AVDInstance) async {
+        _ = await stopAndConfirm(instance)
+    }
+
+    private func stopAndConfirm(_ instance: AVDInstance) async -> Bool {
         let avdName = instance.name
         let label = L10n.tr("正在停止 \(avdName)…", "Stopping \(avdName)…")
 
@@ -909,6 +1136,7 @@ final class DroidViewModel {
         defer { stoppingAVDs.remove(avdName) }
 
         let ok = await withBusy(avdName: avdName, message: label) {
+            closeMirroring(avdName)
             try await service.stopInstance(avdName: avdName)
             return true
         }
@@ -922,11 +1150,13 @@ final class DroidViewModel {
         if ok == true {
             showToast(L10n.tr("\(avdName) 已停止", "\(avdName) stopped"), kind: .info)
         }
+        return ok == true
     }
 
     func restartInstance(_ instance: AVDInstance, coldBoot: Bool = false) async {
-        await stopInstance(instance)
+        guard await stopAndConfirm(instance) else { return }
         try? await Task.sleep(for: .milliseconds(700))
+        guard !Task.isCancelled else { return }
         await startInstance(instance, coldBoot: coldBoot)
     }
 
@@ -937,6 +1167,7 @@ final class DroidViewModel {
         }
         let label = L10n.tr("正在删除 \(instance.name)…", "Deleting \(instance.name)…")
         let ok = await withBusy(avdName: instance.name, message: label) {
+            closeMirroring(instance.name)
             try await service.deleteInstance(avdName: instance.name)
             return true
         }
@@ -979,6 +1210,9 @@ final class DroidViewModel {
                 clearCustomBrandIcon: clearCustomBrandIcon
             )
         }
+        if let updated {
+            mirroringWindowManager.updateDisplayName(for: instance.name, displayName: updated.effectiveDisplayName)
+        }
         await refreshInstances(silent: true)
         if let updated {
             showToast(L10n.tr("已更新显示名称：\(updated.effectiveDisplayName)", "Display name updated: \(updated.effectiveDisplayName)"), kind: .success)
@@ -986,30 +1220,15 @@ final class DroidViewModel {
     }
 
     func batchStartManaged() async {
-        let targets = instances.filter { $0.state != .running && !$0.isProtected }
+        let targets = instances.filter { ($0.state == .stopped || $0.state == .error) && !$0.isProtected && !isBusy($0.name) }
         guard !targets.isEmpty else {
             showToast(L10n.tr("没有可启动的已停止纳管实例", "No stopped managed instances to start"), kind: .info)
             return
         }
-        busyMessage = L10n.tr("批量启动 \(targets.count) 个实例…", "Starting \(targets.count) instances…")
-        defer { busyMessage = nil }
-        for inst in targets {
-            busyAVDs.insert(inst.name)
-            do {
-                _ = try await service.startInstance(
-                    avdName: inst.name,
-                    coldBoot: false,
-                    headless: inst.hardware.headless,
-                    waitForBoot: false,
-                    useIsolatedRamdisk: true
-                )
-            } catch {
-                reportError(error)
-            }
-            busyAVDs.remove(inst.name)
+        for instance in targets {
+            guard !Task.isCancelled else { return }
+            await startInstance(instance)
         }
-        await refreshInstances(silent: true)
-        showToast(L10n.tr("已触发批量启动", "Batch start launched"), kind: .success)
     }
 
     func batchStopAll() async {
@@ -1018,33 +1237,28 @@ final class DroidViewModel {
             showToast(L10n.tr("当前没有运行中的实例", "No running instances to stop"), kind: .info)
             return
         }
-        busyMessage = L10n.tr("正在停止 \(targets.count) 个运行中的实例…", "Stopping \(targets.count) running instances…")
-        defer { busyMessage = nil }
-        for inst in targets {
-            busyAVDs.insert(inst.name)
-            stoppingAVDs.insert(inst.name)
-            setOptimisticState(.stopping, for: inst.name)
-            do {
-                try await service.stopInstance(avdName: inst.name)
-            } catch {
-                reportError(error)
-            }
-            stoppingAVDs.remove(inst.name)
-            busyAVDs.remove(inst.name)
-            egressByAVD.removeValue(forKey: inst.name)
-            snapshotsByAVD.removeValue(forKey: inst.name)
-            installedAppsByAVD.removeValue(forKey: inst.name)
-            recordingAVDs.remove(inst.name)
-            recordingRemotePathsByAVD.removeValue(forKey: inst.name)
+        var stopped = 0
+        for instance in targets {
+            if await stopAndConfirm(instance) { stopped += 1 }
         }
-        service.stopClipboardSync()
-        clipboardSyncTargetAVD = nil
-        await refreshInstances(silent: true)
-        showToast(L10n.tr("已停止所有运行中的实例", "Stopped all running instances"), kind: .info)
+        if stopped == targets.count {
+            showToast(L10n.tr("已停止所有运行中的实例", "Stopped all running instances"), kind: .info)
+        }
     }
 
     func tileWindows(columns: Int? = nil) {
-        let result = service.tileWindowsWithReport(options: WindowTilingOptions(columns: columns))
+        let nativeWindows = mirroringWindowManager.visibleWindows
+        let options = WindowTilingOptions(columns: columns)
+        if !nativeWindows.isEmpty {
+            let result = service.windowTiler.tileNativeWindows(nativeWindows, options: options)
+            showToast(L10n.tr("已平铺 \(result.tiledCount) 个原生镜像窗口", "Tiled \(result.tiledCount) mirroring windows"), kind: .success)
+            return
+        }
+        if mirroringPreferences.displayBackend != .classicQtWindow {
+            showToast(L10n.tr("未发现可平铺的可见原生镜像窗口", "No visible mirroring windows found to tile"), kind: .info)
+            return
+        }
+        let result = service.windowTiler.tileRunningEmulatorsWithReport(options: options)
         if !result.accessibilityGranted {
             let msg = result.warning ?? L10n.tr(
                 "需要 macOS 辅助功能权限才能平铺模拟器窗口。请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Nexus Droid。",
@@ -1076,6 +1290,8 @@ final class DroidViewModel {
     func setProtection(avdName: String, protected isProtected: Bool) async {
         do {
             try service.setProtection(avdName: avdName, protected: isProtected)
+            if isProtected { closeMirroring(avdName) }
+            mirroringWindowManager.updateProtection(for: avdName, isProtected: isProtected)
             refreshDoctor()
             await refreshInstances(silent: true)
             showToast(
@@ -1194,6 +1410,9 @@ final class DroidViewModel {
         }
         await refreshInstances(silent: true)
         if ok == true {
+            if let updated = instances.first(where: { $0.name == instance.name }) {
+                mirroringWindowManager.updateDisplayName(for: instance.name, displayName: updated.effectiveDisplayName)
+            }
             let msg = instance.state == .running
                 ? L10n.tr("设备身份已持久化并应用（resetprop）", "Device identity persisted & applied (resetprop)")
                 : L10n.tr("设备身份已保存，启动并 Root 后自动生效", "Device identity saved for next rooted boot")
@@ -1620,7 +1839,7 @@ final class DroidViewModel {
         }
     }
 
-    func captureScreenshot(for instance: AVDInstance) async {
+    func captureScreenshot(for instance: AVDInstance, copyToClipboard: Bool = false) async {
         guard instance.state == .running else {
             reportError(NexusDroidError.avdNotRunning(instance.name))
             return
@@ -1629,12 +1848,23 @@ final class DroidViewModel {
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let filename = "\(instance.name)-\(formatter.string(from: Date())).png"
         let desktop = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
-        let targetURL = desktop.appendingPathComponent(filename)
+        let targetURL = copyToClipboard
+            ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+            : desktop.appendingPathComponent(filename)
+        defer { if copyToClipboard { try? FileManager.default.removeItem(at: targetURL) } }
         let ok = await withBusy(avdName: instance.name, message: L10n.tr("正在截屏…", "Capturing screenshot…")) {
             try await service.captureScreenshot(avdName: instance.name, to: targetURL)
             return true
         }
         if ok == true {
+            if copyToClipboard {
+                guard let data = try? Data(contentsOf: targetURL) else { return }
+                NSPasteboard.general.clearContents()
+                if NSPasteboard.general.setData(data, forType: .png) {
+                    showToast(L10n.tr("截图已复制", "Screenshot copied"), kind: .success)
+                }
+                return
+            }
             showToast(L10n.tr("截图已保存到桌面：\(filename)", "Screenshot saved to Desktop: \(filename)"), kind: .success)
             NSWorkspace.shared.activateFileViewerSelecting([targetURL])
         }
@@ -1705,6 +1935,10 @@ final class DroidViewModel {
 
     func setMacShortcutBridgeEnabled(_ enabled: Bool, promptForAccessibility: Bool = false) {
         macShortcutBridgePreferred = enabled
+        guard mirroringPreferences.displayBackend == .classicQtWindow else {
+            stopClassicIntegration()
+            return
+        }
         if enabled {
             let started = shortcutBridge.start(promptForAccessibility: promptForAccessibility)
             macShortcutBridgeEnabled = started

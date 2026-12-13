@@ -1447,6 +1447,45 @@ struct SettingsDoctorSheet: View {
 
     private var s: DroidStrings { localization.strings }
 
+    private func preference<Value>(_ key: WritableKeyPath<MirroringPreferences, Value>) -> Binding<Value> {
+        Binding(
+            get: { viewModel.mirroringPreferences[keyPath: key] },
+            set: { value in viewModel.updateMirroringPreferences { $0[keyPath: key] = value } }
+        )
+    }
+
+    private var mirroringCard: some View {
+        LiquidGlassCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 12) {
+                NexusSectionHeader("原生镜像窗口 · Mirroring Window", systemImage: "macwindow")
+                Picker(localization.tr("显示后端", "Display Backend"), selection: preference(\.displayBackend)) {
+                    Text(localization.tr("原生镜像窗口 (默认)", "Native Mirroring (Default)")).tag(DisplayBackendMode.nativeMirroring)
+                    Text(localization.tr("隐藏 Qt 镜像", "Hidden Qt Mirroring")).tag(DisplayBackendMode.hiddenQtMirroring)
+                    Text(localization.tr("经典 Qt 窗口 (兼容回退)", "Classic Qt Window (Compatibility)")).tag(DisplayBackendMode.classicQtWindow)
+                }
+                Picker(localization.tr("红色关闭按钮", "Red Close Button"), selection: preference(\.closeBehavior)) {
+                    Text(localization.tr("隐藏窗口，保持后台运行 (默认)", "Hide and Keep Running (Default)")).tag(MirroringCloseBehavior.hideKeepRunning)
+                    Text(localization.tr("关闭窗口同时停止实例", "Close and Stop Instance")).tag(MirroringCloseBehavior.stopInstance)
+                }
+                Picker(localization.tr("FLAG_SECURE 受保护页面", "FLAG_SECURE Protected Content"), selection: preference(\.flagSecurePolicy)) {
+                    Text(localization.tr("顶部提示条按需预览 (默认)", "Prompt in Banner (Default)")).tag(FlagSecurePreviewPolicy.bannerPrompt)
+                    Text(localization.tr("自动帧缓冲预览", "Automatic Framebuffer Preview")).tag(FlagSecurePreviewPolicy.autoFallback)
+                    Text(localization.tr("保持黑屏", "Stay Blank")).tag(FlagSecurePreviewPolicy.stayBlank)
+                }
+                Picker(localization.tr("帧率上限", "Frame Rate Cap"), selection: preference(\.maxFPS)) {
+                    ForEach([60, 90, 120], id: \.self) { fps in Text("\(fps) fps").tag(fps) }
+                }
+                Toggle(localization.tr("显示一体式右侧快捷栏（默认关闭）", "Show Integrated Right Quick Rail (Off by Default)"),
+                       isOn: preference(\.showRightQuickRail))
+                Toggle(localization.tr("音频转发 (RAW PCM)", "Forward Audio (RAW PCM)"), isOn: preference(\.enableAudio))
+                Toggle(localization.tr("窗口遮挡自动节能", "Save Power When Occluded"), isOn: preference(\.throttleWhenOccluded))
+            }
+            .pickerStyle(.menu)
+            .toggleStyle(.switch)
+            .controlSize(.small)
+        }
+    }
+
     private let downloadableImages: [String] = [
         "system-images;android-33;google_apis_playstore;arm64-v8a",
         "system-images;android-34;google_apis_playstore;arm64-v8a",
@@ -1526,6 +1565,8 @@ struct SettingsDoctorSheet: View {
                             }
                         }
                     }
+
+                    mirroringCard
 
                     // SDK Doctor Checks Card
                     LiquidGlassCard(padding: 14) {

@@ -284,53 +284,61 @@ struct DeviceControlRailView: View {
 
                 Divider().opacity(0.45)
 
-                // Cmd -> Android CGEventTap Bridge Toggle
-                HStack(spacing: 6) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(localization.tr("Cmd→Android 直通", "Cmd→Android Pass"))
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .lineLimit(1)
-                        Text(localization.tr("模拟器前台拦截 ⌘C/V/X/A/Z", "Intercept ⌘C/V/X/A/Z in Emulator"))
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { viewModel.macShortcutBridgeEnabled },
-                            set: { newVal in
-                                viewModel.setMacShortcutBridgeEnabled(newVal, promptForAccessibility: newVal)
-                            }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(NexusSwitchStyle(showsLabel: false))
-                    .disabled(instance.isProtected)
-                }
-
-                if let warning = viewModel.accessibilityNotice {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(warning)
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
-                            .fixedSize(horizontal: false, vertical: true)
-                        NexusActionButton(
-                            localization.tr("打开辅助功能设置", "Open Accessibility"),
-                            systemImage: "gearshape",
-                            variant: .subtleWarning,
-                            size: .mini,
-                            fullWidth: true
-                        ) {
-                            MacShortcutBridge.openAccessibilitySettings()
+                if viewModel.mirroringPreferences.displayBackend == .classicQtWindow {
+                    // Cmd -> Android CGEventTap Bridge Toggle
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(localization.tr("Cmd→Android 直通", "Cmd→Android Pass"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .lineLimit(1)
+                            Text(localization.tr("模拟器前台拦截 ⌘C/V/X/A/Z", "Intercept ⌘C/V/X/A/Z in Emulator"))
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
+                        Spacer(minLength: 4)
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { viewModel.macShortcutBridgeEnabled },
+                                set: { newVal in
+                                    viewModel.setMacShortcutBridgeEnabled(newVal, promptForAccessibility: newVal)
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(NexusSwitchStyle(showsLabel: false))
+                        .disabled(instance.isProtected)
                     }
-                    .padding(7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(NexusTokens.warning.opacity(colorScheme == .dark ? 0.16 : 0.12))
-                    )
+
+                    if let warning = viewModel.accessibilityNotice {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(warning)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(NexusTokens.warningForeground(for: colorScheme))
+                                .fixedSize(horizontal: false, vertical: true)
+                            NexusActionButton(
+                                localization.tr("打开辅助功能设置", "Open Accessibility"),
+                                systemImage: "gearshape",
+                                variant: .subtleWarning,
+                                size: .mini,
+                                fullWidth: true
+                            ) {
+                                MacShortcutBridge.openAccessibilitySettings()
+                            }
+                        }
+                        .padding(7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(NexusTokens.warning.opacity(colorScheme == .dark ? 0.16 : 0.12))
+                        )
+                    }
+                } else {
+                    Text(localization.tr("原生镜像支持 ⌘C/V/X/A/Z 和中文输入法，无需额外权限。",
+                                         "Native mirroring supports ⌘C/V/X/A/Z and Chinese IME without extra permissions."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Divider().opacity(0.45)
