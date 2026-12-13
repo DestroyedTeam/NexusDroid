@@ -367,7 +367,7 @@ private final class HoverRevealOverlayView: NSView {
     private var showTask: Task<Void, Never>?
     private var hideTask: Task<Void, Never>?
     private var dragEndMonitorTask: Task<Void, Never>?
-    private var dragMouseUpMonitor: Any?
+    private nonisolated(unsafe) var dragMouseUpMonitor: Any?
 
     private var isPopoverLocked = false
     private var isDraggingBar = false
@@ -421,6 +421,10 @@ private final class HoverRevealOverlayView: NSView {
         showTask?.cancel()
         hideTask?.cancel()
         dragEndMonitorTask?.cancel()
+        if let monitor = dragMouseUpMonitor {
+            NSEvent.removeMonitor(monitor)
+            dragMouseUpMonitor = nil
+        }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -560,6 +564,7 @@ private final class HoverRevealOverlayView: NSView {
         hideTask = nil
         stopDragMonitor()
         isDraggingBar = false
+        syncRevealLock()
     }
 
     /// Aligns the top bar's title cluster and action buttons vertically to match the exact center Y
@@ -1774,8 +1779,9 @@ final class MirroringWindowController: NSWindowController, NSWindowDelegate, NSP
         }
         if preferences.throttleWhenOccluded && isWindowOccluded {
             pausePollingForOcclusion()
-        } else if !isWindowOccluded && isWindowVisible {
+        } else if isWindowVisible && (!isWindowOccluded || !preferences.throttleWhenOccluded) {
             resumePollingAfterOcclusion()
+            session?.sendControl(.resetVideo)
         }
     }
 
@@ -2364,13 +2370,17 @@ final class MirroringWindowController: NSWindowController, NSWindowDelegate, NSP
 
     // MARK: - Occlusion Throttling Helpers
 
+    private var isDisplayLayerDetachedForOcclusion = false
+
     private func pausePollingForOcclusion() {
         stopBootGRPCPolling()
         stopFlagSecureFramePolling()
+        isDisplayLayerDetachedForOcclusion = true
         session?.videoDecoder.attachDisplayLayer(nil)
     }
 
     private func resumePollingAfterOcclusion() {
+        isDisplayLayerDetachedForOcclusion = false
         session?.videoDecoder.attachDisplayLayer(videoView.displayLayer)
         if !hasReceivedFirstVideoFrame && (isBooting || session != nil) {
             startBootGRPCPollingIfNeeded()
@@ -2454,6 +2464,28 @@ final class MirroringWindowController: NSWindowController, NSWindowDelegate, NSP
             width: round(phoneW + hInset),
             height: round(phoneH + vInset)
         )
+    }
+
+    /// Preserves exact phone aspect ratio + chrome insets on green Zoom button clicks (`R22-P2-01`).
+    func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame newFrame: NSRect) -> NSRect {
+        let ratio = CGFloat(currentDeviceWidth) / CGFloat(max(currentDeviceHeight, 1))
+        let hInset = horizontalChromeInset
+        let vInset = verticalChromeInset
+        let minPhone = minimumPhoneSize(for: ratio)
+        let availPhoneW = max(minPhone.width, newFrame.width - hInset - 24)
+        let availPhoneH = max(minPhone.height, newFrame.height - vInset - 24)
+
+        var targetPhoneH = availPhoneH
+        var targetPhoneW = targetPhoneH * ratio
+        if targetPhoneW > availPhoneW {
+            targetPhoneW = availPhoneW
+            targetPhoneH = targetPhoneW / ratio
+        }
+        let targetW = round(targetPhoneW + hInset)
+        let targetH = round(targetPhoneH + vInset)
+        let originX = round(newFrame.minX + (newFrame.width - targetW) * 0.5)
+        let originY = round(newFrame.minY + (newFrame.height - targetH) * 0.5)
+        return NSRect(x: originX, y: originY, width: targetW, height: targetH)
     }
 
     private func updateDeviceDimensions(width: Int, height: Int) {
@@ -2685,10 +2717,11 @@ final class MirroringWindowController: NSWindowController, NSWindowDelegate, NSP
         let wasOccluded = isWindowOccluded
         isWindowOccluded = !nowVisible
 
-        guard preferencesProvider().throttleWhenOccluded else { return }
         if !nowVisible {
-            pausePollingForOcclusion()
-        } else if wasOccluded {
+            if preferencesProvider().throttleWhenOccluded {
+                pausePollingForOcclusion()
+            }
+        } else if wasOccluded || isDisplayLayerDetachedForOcclusion {
             resumePollingAfterOcclusion()
             session?.sendControl(.resetVideo)
         }

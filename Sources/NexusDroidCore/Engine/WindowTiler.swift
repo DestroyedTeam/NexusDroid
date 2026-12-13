@@ -147,6 +147,28 @@ public final class WindowTiler: @unchecked Sendable {
                 let fittedX = (cellRect.minX + (cellRect.width - fittedW) * 0.5).rounded()
                 let fittedY = (cellRect.minY + (cellRect.height - fittedH) * 0.5).rounded()
                 fittedRect = CGRect(x: fittedX, y: fittedY, width: max(1, fittedW), height: max(1, fittedH))
+            } else if let delegate = window.delegate,
+                      let proposed = delegate.windowWillResize?(window, to: cellRect.size),
+                      proposed.width.isFinite, proposed.height.isFinite,
+                      proposed.width > 0, proposed.height > 0 {
+                // Honor delegate-computed aspect-locked size (e.g. MirroringWindowController chrome+phone geometry),
+                // clamped proportionally into `cellRect` and centered (`R22-P2-01`).
+                let clampScale = min(1.0, min(cellRect.width / proposed.width, cellRect.height / proposed.height))
+                let fittedW = (proposed.width * clampScale).rounded()
+                let fittedH = (proposed.height * clampScale).rounded()
+                let fittedX = (cellRect.minX + (cellRect.width - fittedW) * 0.5).rounded()
+                let fittedY = (cellRect.minY + (cellRect.height - fittedH) * 0.5).rounded()
+                fittedRect = CGRect(x: fittedX, y: fittedY, width: max(1, fittedW), height: max(1, fittedH))
+            } else if window.frame.width.isFinite, window.frame.height.isFinite,
+                      window.frame.width > 0, window.frame.height > 0 {
+                // Fallback to preserving the window's current frame aspect ratio inside `cellRect` (`R22-P2-01`).
+                let currentSize = window.frame.size
+                let scale = min(cellRect.width / currentSize.width, cellRect.height / currentSize.height)
+                let fittedW = (currentSize.width * scale).rounded()
+                let fittedH = (currentSize.height * scale).rounded()
+                let fittedX = (cellRect.minX + (cellRect.width - fittedW) * 0.5).rounded()
+                let fittedY = (cellRect.minY + (cellRect.height - fittedH) * 0.5).rounded()
+                fittedRect = CGRect(x: fittedX, y: fittedY, width: max(1, fittedW), height: max(1, fittedH))
             } else {
                 fittedRect = cellRect.integral
             }

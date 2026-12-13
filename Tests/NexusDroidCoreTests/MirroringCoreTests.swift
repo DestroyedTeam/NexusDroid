@@ -1188,6 +1188,8 @@ final class MirroringCoreTests: XCTestCase {
         let bracketFalseWord = """
           Window #1 Window{cafe778 u0 com.demo.app/.MainActivity}:
             mAttrs={(0,0)(fillxfill) fl=[LAYOUT_IN_SCREEN INSECURE]}
+            mTitle=com.demo.app/FLAG_SECURE isSecure=true
+            title=FLAG_SECURE fl=#81812100
           mCurrentFocus=Window{cafe778 u0 com.demo.app/.MainActivity}
         """
         XCTAssertFalse(NexusDroidService.parseFlagSecureFromWindowDump(bracketFalseWord))
@@ -1299,8 +1301,8 @@ final class MirroringCoreTests: XCTestCase {
         managedMeta.managedByNexusDroid = true
         try service.metadataStore.save(managedMeta)
 
-        // 1. Protected AVD is rejected AND deleteSourceTempFiles cleans up caller temp file on failure
-        let tempForProtected = sandbox.appendingPathComponent("paste-temp-protected.png")
+        // 1. Protected AVD is rejected AND deleteSourceTempFiles cleans up controlled `nexus-droid-paste-*` temp file inside temporaryDirectory
+        let tempForProtected = sandbox.appendingPathComponent("nexus-droid-paste-protected.png")
         try Data("temp-protected".utf8).write(to: tempForProtected)
         do {
             _ = try await service.pushFilesToInstance(
@@ -1316,15 +1318,50 @@ final class MirroringCoreTests: XCTestCase {
         }
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: tempForProtected.path),
-            "deleteSourceTempFiles must delete caller temp file even when push fails"
+            "deleteSourceTempFiles must delete controlled nexus-droid-paste-* temp file inside temporaryDirectory even when push fails"
         )
 
-        // 2. Symlink source is rejected AND deleteSourceTempFiles cleans up caller temp file while leaving symlink target intact
+        // 1b. R22-P1-01 negative guard: files/directories OUTSIDE temporaryDirectory (or lacking controlled prefix) must NEVER be deleted!
+        let outsideDir = URL(fileURLWithPath: "/tmp/nexus-r22-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outsideDir) }
+        let outsideFile = outsideDir.appendingPathComponent("nexus-droid-paste-must-survive.png")
+        try Data("precious-user-file".utf8).write(to: outsideFile)
+        let unprefixedTempFile = sandbox.appendingPathComponent("user-photo-no-prefix.png")
+        try Data("keep-me".utf8).write(to: unprefixedTempFile)
+
+        do {
+            _ = try await service.pushFilesToInstance(
+                avdName: "Pixel_9_API_36_Daily",
+                urls: [outsideFile, outsideDir, unprefixedTempFile],
+                deleteSourceTempFiles: true
+            )
+            XCTFail("Expected protectedAVD rejection")
+        } catch {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideFile.path), "File outside temporaryDirectory must NEVER be deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outsideDir.path), "Directory outside temporaryDirectory must NEVER be deleted")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unprefixedTempFile.path), "Unprefixed file inside temporaryDirectory must NEVER be deleted")
+
+        // 1c. Non-file URLs rejected explicitly (`R22-P1-01`)
+        do {
+            _ = try await service.pushFilesToInstance(
+                avdName: "AVD_Push_Managed",
+                urls: [URL(string: "https://example.com/file.png")!],
+                deleteSourceTempFiles: false
+            )
+            XCTFail("Expected invalidConfig rejection for non-file URL")
+        } catch let error as NexusDroidError {
+            guard case .invalidConfig = error else {
+                return XCTFail("Expected .invalidConfig, got \(error)")
+            }
+        }
+
+        // 2. Symlink source is rejected AND deleteSourceTempFiles cleans up controlled temp file while leaving symlink & target intact
         let secretTarget = sandbox.appendingPathComponent("secret-target.txt")
         try Data("sensitive".utf8).write(to: secretTarget)
-        let symlinkURL = sandbox.appendingPathComponent("evil-symlink.txt")
+        let symlinkURL = sandbox.appendingPathComponent("nexus-droid-paste-evil-symlink.txt")
         try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: secretTarget)
-        let tempAlongsideSymlink = sandbox.appendingPathComponent("paste-temp-fail.png")
+        let tempAlongsideSymlink = sandbox.appendingPathComponent("nexus-droid-paste-fail.png")
         try Data("temp-fail".utf8).write(to: tempAlongsideSymlink)
 
         do {
@@ -1337,10 +1374,11 @@ final class MirroringCoreTests: XCTestCase {
         } catch {}
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempAlongsideSymlink.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: secretTarget.path), "Symlink target must remain untouched")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: symlinkURL.path), "Symlink itself must not be unlinked by safeUnlinkTemporaryPasteFile (S_IFREG only)")
         XCTAssertEqual(runner.pushed.withLock { $0.count }, 0)
 
-        // 3. Valid managed push succeeds, deletes temp file when requested, and cleans staged copy
-        let validTempImage = sandbox.appendingPathComponent("pasted-shot.png")
+        // 3. Valid managed push succeeds, deletes controlled temp file when requested, and cleans staged copy
+        let validTempImage = sandbox.appendingPathComponent("nexus-droid-paste-shot.png")
         try Data([0x89, 0x50, 0x4E, 0x47]).write(to: validTempImage)
         let delivered = try await service.pushFilesToInstance(
             avdName: "AVD_Push_Managed",
@@ -1419,6 +1457,46 @@ final class MirroringCoreTests: XCTestCase {
         XCTAssertTrue(targetDisplay.contains(w2.frame))
         XCTAssertEqual(w1.frame.width / w1.frame.height, 9.0 / 20.0, accuracy: 0.02)
         XCTAssertEqual(w2.frame.width / w2.frame.height, 9.0 / 20.0, accuracy: 0.02)
+
+        // R22-P2-01 regression: window with contentAspectRatio == .zero + windowWillResize delegate
+        // (matching MirroringNSWindow chrome + phone geometry) must stay portrait and centered inside cellRect!
+        final class PortraitMirrorDelegate: NSObject, NSWindowDelegate {
+            func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+                let hInset: CGFloat = 12
+                let vInset: CGFloat = 44
+                let ratio: CGFloat = 720.0 / 1600.0
+                let phoneH = max(100, frameSize.height - vInset)
+                let phoneW = phoneH * ratio
+                return NSSize(width: round(phoneW + hInset), height: round(phoneH + vInset))
+            }
+        }
+        let mirrorDelegate = PortraitMirrorDelegate()
+        let wZeroRatio = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 372, height: 844),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        wZeroRatio.isReleasedWhenClosed = false
+        wZeroRatio.alphaValue = 0.0
+        wZeroRatio.contentAspectRatio = .zero
+        wZeroRatio.delegate = mirrorDelegate
+        wZeroRatio.orderFront(nil)
+        defer {
+            wZeroRatio.delegate = nil
+            wZeroRatio.orderOut(nil)
+            wZeroRatio.close()
+        }
+
+        let r22Result = tiler.tileNativeWindows(
+            [wZeroRatio],
+            options: WindowTilingOptions(columns: 1, padding: 16, displayFrame: targetDisplay)
+        )
+        XCTAssertEqual(r22Result.tiledCount, 1)
+        XCTAssertTrue(targetDisplay.contains(wZeroRatio.frame))
+        // Must remain portrait (~390x868, NOT stretched to wide 1168x868!)
+        XCTAssertLessThan(wZeroRatio.frame.width, 500, "Portrait mirror window must not stretch across wide cell: \(wZeroRatio.frame)")
+        XCTAssertEqual((wZeroRatio.frame.width - 12) / (wZeroRatio.frame.height - 44), 720.0 / 1600.0, accuracy: 0.03)
     }
 
     func testR21MirroringPreferencesEmptyJSONDecodesDefaults() throws {

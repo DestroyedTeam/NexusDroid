@@ -52,8 +52,14 @@ final class MirroringWindowManager {
     private var controllersByAVD: [String: MirroringWindowController] = [:]
     private var orderedAVDNames: [String] = []
     private nonisolated(unsafe) var keyWindowObserver: (any NSObjectProtocol)?
+    private nonisolated(unsafe) var resignKeyWindowObserver: (any NSObjectProtocol)?
 
     private(set) var activeAVDName: String?
+    var onFocusStateChanged: (@MainActor (Bool) -> Void)?
+
+    func window(for avdName: String) -> NSWindow? {
+        controllersByAVD[avdName]?.window
+    }
 
     init(
         service: NexusDroidService,
@@ -78,12 +84,30 @@ final class MirroringWindowManager {
                 }
             }
         }
+
+        self.resignKeyWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.notifyFocusStateChanged()
+            }
+        }
     }
 
     deinit {
         if let observer = keyWindowObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = resignKeyWindowObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func notifyFocusStateChanged() {
+        onFocusStateChanged?(hasFocusedMirroringWindow)
     }
 
     // MARK: - Queries
@@ -306,6 +330,7 @@ final class MirroringWindowManager {
             activeAVDName = nil
             service.setActiveMirroringAVDName(nil)
         }
+        notifyFocusStateChanged()
     }
 
     private func handleWindowDidBecomeKey(_ avdName: String) {
@@ -318,6 +343,7 @@ final class MirroringWindowManager {
         }
         activeAVDName = avdName
         service.setActiveMirroringAVDName(avdName)
+        notifyFocusStateChanged()
     }
 
     /// Preserves `activeAVDName` when `NSApp.keyWindow == nil` (`!NSApp.isActive`, e.g., when
@@ -326,6 +352,8 @@ final class MirroringWindowManager {
     private func handleWindowDidResignKey() {
         if let keyWindow = NSApp.keyWindow {
             handleAnyWindowDidBecomeKey(keyWindow)
+        } else {
+            notifyFocusStateChanged()
         }
         // When `NSApp.keyWindow == nil`, do NOT clear `activeAVDName` so NemessixPaste interop routing works.
     }
@@ -333,10 +361,13 @@ final class MirroringWindowManager {
     private func handleWindowHiddenOrMiniaturized(_ avdName: String) {
         if activeAVDName == avdName {
             recomputeActiveWindow(clearingIfNoKeyMirror: true)
+        } else {
+            notifyFocusStateChanged()
         }
     }
 
     private func recomputeActiveWindow(clearingIfNoKeyMirror: Bool) {
+        defer { notifyFocusStateChanged() }
         if let keyMirror = managedMirroringWindow(for: NSApp.keyWindow),
            keyMirror.isVisible,
            !keyMirror.isMiniaturized {

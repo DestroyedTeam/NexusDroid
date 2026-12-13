@@ -602,13 +602,23 @@ public final class NexusDroidService: @unchecked Sendable {
 
     /// Inspects `dumpsys window displays; dumpsys window windows` on a running AVD and returns `true`
     /// strictly when the focused window's WindowState definition block carries `FLAG_SECURE` (`R21-P1-06`).
+    private static func isValidADBSerial(_ serial: String) -> Bool {
+        guard !serial.isEmpty, serial.count <= 128, !serial.hasPrefix("-") else { return false }
+        return serial.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "a" && scalar <= "z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "." || scalar == "_" || scalar == ":" || scalar == "-"
+        }
+    }
+
     public func detectFlagSecureOnScreen(avdName: String, knownSerial: String? = nil) async -> Bool {
         guard (try? ProtectedAVDGuard.validateAVDName(avdName)) != nil else {
             return false
         }
         let serial: String
         if let trimmedKnown = knownSerial?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !trimmedKnown.isEmpty {
+           Self.isValidADBSerial(trimmedKnown) {
             serial = trimmedKnown
         } else if let exact = try? await runningSerial(for: avdName) {
             serial = exact
@@ -732,7 +742,9 @@ public final class NexusDroidService: @unchecked Sendable {
                 || trimmed.hasPrefix("mToken=")
                 || trimmed.hasPrefix("WindowToken{")
                 || trimmed.hasPrefix("ActivityRecord{")
-                || trimmed.hasPrefix("mSurfaceController=") {
+                || trimmed.hasPrefix("mSurfaceController=")
+                || trimmed.hasPrefix("mTitle=")
+                || trimmed.hasPrefix("title=") {
                 continue
             }
             let isCandidateAttrLine = trimmed.contains("mAttrs=")
@@ -1123,9 +1135,41 @@ public final class NexusDroidService: @unchecked Sendable {
         try await adb.installAPK(serial: serial, paths: apkPaths)
     }
 
-    /// Validates, `O_NOFOLLOW` FD-stages, and pushes local files to a running managed AVD (`R21-P1-07`).
-    /// Enforces `ProtectedAVDGuard` + fail-closed `isProtectedRunningAVD` and cleans up both caller temp files
-    /// (`deleteSourceTempFiles`) and private `0600` staged copies even when an error occurs.
+    /// Safely unlinks a caller-created temporary paste file ONLY if:
+    /// 1) `url.isFileURL`,
+    /// 2) `Darwin.lstat` confirms it is a regular non-symlink file (`S_IFREG`),
+    /// 3) its parent directory's canonical `realpath` is strictly inside canonical `FileManager.default.temporaryDirectory`,
+    /// 4) its filename carries the controlled `nexus-droid-paste-` prefix (`R22-P1-01`).
+    public static func safeUnlinkTemporaryPasteFile(_ url: URL) {
+        guard url.isFileURL else { return }
+        let path = url.path
+        let filename = url.lastPathComponent
+        guard filename.hasPrefix("nexus-droid-paste-") else { return }
+
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return
+        }
+
+        let tempDirPath = FileManager.default.temporaryDirectory.path
+        let parentPath = url.deletingLastPathComponent().path
+        guard let canonicalTempPtr = Darwin.realpath(tempDirPath, nil) else { return }
+        defer { free(canonicalTempPtr) }
+        guard let canonicalParentPtr = Darwin.realpath(parentPath, nil) else { return }
+        defer { free(canonicalParentPtr) }
+
+        let canonicalTemp = String(cString: canonicalTempPtr)
+        let canonicalParent = String(cString: canonicalParentPtr)
+        let tempPrefix = canonicalTemp.hasSuffix("/") ? canonicalTemp : canonicalTemp + "/"
+        guard canonicalParent == canonicalTemp || canonicalParent.hasPrefix(tempPrefix) else {
+            return
+        }
+        _ = Darwin.unlink(path)
+    }
+
+    /// Validates, `O_NOFOLLOW` FD-stages, and pushes local files to a running managed AVD (`R21-P1-07`, `R22-P1-01`).
+    /// Enforces `ProtectedAVDGuard` + fail-closed `isProtectedRunningAVD` and safely cleans up controlled
+    /// `nexus-droid-paste-*` temporary files inside `temporaryDirectory` (`deleteSourceTempFiles`) plus private `0600` staged copies.
     public func pushFilesToInstance(
         avdName: String,
         urls: [URL],
@@ -1134,7 +1178,7 @@ public final class NexusDroidService: @unchecked Sendable {
         defer {
             if deleteSourceTempFiles {
                 for url in urls {
-                    try? FileManager.default.removeItem(at: url)
+                    Self.safeUnlinkTemporaryPasteFile(url)
                 }
             }
         }
@@ -1145,6 +1189,9 @@ public final class NexusDroidService: @unchecked Sendable {
         }
         guard !urls.isEmpty else {
             throw NexusDroidError.invalidConfig("No files supplied to push")
+        }
+        guard urls.allSatisfy(\.isFileURL) else {
+            throw NexusDroidError.invalidConfig("All pushed URLs must be local file URLs")
         }
 
         return try await withProtectedBaselineGate {

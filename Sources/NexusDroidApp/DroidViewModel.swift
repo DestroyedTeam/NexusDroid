@@ -153,6 +153,7 @@ final class DroidViewModel {
     var provisioningStageText: String? = nil
     var errorBanner: String? = nil
     var toast: DroidToast? = nil
+    var isMirroringWindowFocused: Bool = false
 
     @ObservationIgnored
     private static let rightRailStorageKey = "nexusDroid.showRightControlRail"
@@ -271,6 +272,9 @@ final class DroidViewModel {
                 onToast: { [weak self] message, warning in self?.showToast(message, kind: warning ? .warning : .info) }
             )
         )
+        mirroringWindowManager.onFocusStateChanged = { [weak self] focused in
+            self?.isMirroringWindowFocused = focused
+        }
         self.shortcutBridge.onShortcut = { [weak self] avdName, shortcut in
             guard let self else { return }
             guard let inst = self.instances.first(where: { $0.name == avdName && $0.state == .running && !$0.isProtected }) else {
@@ -937,7 +941,7 @@ final class DroidViewModel {
             guard response == .alertFirstButtonReturn, let self, let current = self.managedInstance(name) else { return }
             Task { await self.installAPKs(for: current, urls: urls) }
         }
-        if let targetWindow = NSApp.keyWindow ?? NSApp.mainWindow {
+        if let targetWindow = mirroringWindowManager.window(for: name) ?? NSApp.keyWindow ?? NSApp.mainWindow {
             alert.beginSheetModal(for: targetWindow, completionHandler: confirm)
         } else {
             Task { @MainActor in confirm(alert.runModal()) }
