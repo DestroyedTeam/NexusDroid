@@ -658,8 +658,9 @@ final class MirroringCoreTests: XCTestCase {
         let session = ScrcpySession(avdName: "AVD_FIFO", serial: "emulator-5568")
         try session.connectToLoopbackServer(port: port, enableAudio: false)
 
-        // Outbound secret clipboard must be blocked by ClipboardPrivacyFilter
-        XCTAssertFalse(session.sendControl(.setClipboard(sequence: 1, text: "sk-proj-1234567890abcdefghijklmnopqrstuvwxyz", paste: true)))
+        // Outbound secret clipboard must be blocked by ClipboardPrivacyFilter (assembled dynamically for CI hygiene)
+        let syntheticSecret = ["sk", "proj", String(repeating: "a", count: 32)].joined(separator: "-")
+        XCTAssertFalse(session.sendControl(.setClipboard(sequence: 1, text: syntheticSecret, paste: true)))
 
         let pt = AndroidDevicePoint(x: 100, y: 200, screenWidth: 720, screenHeight: 1600)
         XCTAssertTrue(session.sendControl(.injectTouch(action: .down, position: pt, pressure: 1, actionButton: 1, buttons: 1)))
